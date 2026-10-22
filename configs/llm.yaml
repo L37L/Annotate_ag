@@ -1,0 +1,74 @@
+# LLM Provider 配置
+#
+# 设计要点（见方案第四节）：
+#   - DeepSeek 与本地 Qwen 都是 OpenAI 兼容接口，共用同一个客户端实现，
+#     只是 base_url / model 不同。
+#   - DeepSeek 没有视觉能力。规划、工具调用、指标分析走 DeepSeek；
+#     一切「看图」的事情交给本地视觉栈（CLIP 常开 + Qwen3-VL 按需）。
+#   - 规划与工具调用固定用 `deepseek-chat`：
+#     deepseek-reasoner（推理模型）不支持 Function Calling / JSON Output。
+
+# 注意顶层必须包一个 `llm:` —— 代码里读的是 `llm.default` / `llm.providers.<name>`。
+# 早先这个文件把 providers 写在了顶层，与读取端对不上，导致 provider 永远是空的、
+# Agent 完全不可用（冒烟测试立刻抓到了）。
+llm:
+  # 默认 provider（可选：deepseek | local_qwen）
+  # 可用 .env 的 LLM_PROVIDER 覆盖
+  default: "${LLM_PROVIDER:-deepseek}"
+
+  providers:
+    deepseek:
+      type: openai_compat
+      base_url: "${DEEPSEEK_BASE_URL:-https://api.deepseek.com}"
+      # 密钥从项目根目录的 .env（或 shell 环境变量）读取；也可以直接写在这里
+      # （不推荐，会被 git 跟踪）
+      api_key: ${DEEPSEEK_API_KEY}
+      # 支持 Function Calling + JSON Output 的对话模型
+      model: "${DEEPSEEK_MODEL:-deepseek-chat}"
+      # 若将来确认 reasoner 也支持工具调用，可切到这里做更重的推理
+      reasoning_model: "${DEEPSEEK_REASONING_MODEL:-deepseek-reasoner}"
+      max_tokens: 4096
+      temperature: 0.2
+      timeout: 120
+      max_retries: 2
+      # DeepSeek 有自动上下文缓存：稳定前缀（系统提示词 + 工具定义）必须放在最前面，
+      # 且其中不能出现时间戳 / UUID / 未排序 JSON，否则缓存全部失效。
+      context_cache: true
+
+    # 本地兜底：离线可用。也可用作纯文本模型（不启用视觉时）。
+    # 需要先启动一个 OpenAI 兼容服务（vLLM / sglang，本机已有对应 conda 环境）。
+    local_qwen:
+      type: openai_compat
+      base_url: "${LOCAL_QWEN_BASE_URL:-http://127.0.0.1:8000/v1}"
+      api_key: EMPTY
+      model: "${LOCAL_QWEN_MODEL:-Qwen3-VL-4B-Instruct}"
+      max_tokens: 4096
+      temperature: 0.2
+      timeout: 300
+      max_retries: 1
+      context_cache: false
+
+# 视觉栈（本地，与上面的文本 LLM 完全独立）
+vision:
+  # Track 1：常开，便宜，可批量。做裁剪-类别相似度打分。
+  embedding:
+    enabled: true
+    # 本机 HF cache 里已有 siglip2-base-patch16-naflex / clip-vit-base-patch16
+    model: /home/ddc/.cache/huggingface/hub/models--google--siglip2-base-patch16-naflex
+    backend: transformers
+    batch_size: 32
+    # 若本机路径不可用，回落到 HuggingFace repo id（需 HF_ENDPOINT=hf-mirror）
+    fallback_repo_id: google/siglip2-base-patch16-naflex
+
+  # Track 2：按需加载，独立进程，空闲即卸。做三视图 Accept/Reject 查验与示例框命名。
+  vlm:
+    enabled: false                       # Phase 3 再开
+    model: /media/ddc/新加卷/hys/hysnew3/model/Qwen3-VL-4B-BnB-NF4
+    fallback_model: /media/ddc/新加卷/hys/hysnew3/model/Qwen3-VL-4B-Instruct
+    quantization: nf4                    # nf4 | fp16 | none
+    device: cuda:0
+    # Turing 架构（2080 Ti）没有原生 bf16，必须用 fp16
+    dtype: fp16
+    attn_implementation: sdpa            # 不要用 flash_attention_2
+    max_new_tokens: 256
+    idle_unload_seconds: 600

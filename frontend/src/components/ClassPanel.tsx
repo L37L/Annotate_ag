@@ -1,0 +1,158 @@
+import { useState } from 'react'
+
+import { api, errorText } from '../api/client'
+import type { ClassLabel } from '../api/types'
+import { useEditor } from '../store/editorStore'
+import { colorForName } from '../utils/format'
+
+export interface ClassPanelProps {
+  projectId: string
+  classes: ClassLabel[]
+  onClassesChanged: () => void
+}
+
+export default function ClassPanel({ projectId, classes, onClassesChanged }: ClassPanelProps) {
+  const tool = useEditor((s) => s.tool)
+  const setTool = useEditor((s) => s.setTool)
+  const activeClassId = useEditor((s) => s.activeClassId)
+  const setActiveClass = useEditor((s) => s.setActiveClass)
+  const annotations = useEditor((s) => s.annotations)
+  const selected = useEditor((s) => s.selected)
+  const setAllClasses = useEditor((s) => s.setAllClasses)
+  const dirty = useEditor((s) => s.dirty)
+  const saving = useEditor((s) => s.saving)
+  const undo = useEditor((s) => s.undo)
+  const redo = useEditor((s) => s.redo)
+  const save = useEditor((s) => s.save)
+  const canUndo = useEditor((s) => s.past.length > 0)
+  const canRedo = useEditor((s) => s.future.length > 0)
+
+  const [newName, setNewName] = useState('')
+  const [newEn, setNewEn] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+
+  const counts = new Map<number, number>()
+  annotations.forEach((a) => counts.set(a.classId, (counts.get(a.classId) ?? 0) + 1))
+
+  const addClass = async () => {
+    const name = newName.trim()
+    if (!name) return
+    setBusy(true)
+    setErr('')
+    try {
+      await api.addClass(projectId, {
+        name,
+        name_en: newEn.trim() || undefined,
+        color: colorForName(name),
+      })
+      setNewName('')
+      setNewEn('')
+      onClassesChanged()
+    } catch (e) {
+      setErr(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="panel">
+      <div className="panel-section">
+        <div className="panel-title">工具</div>
+        <div className="tool-row">
+          {(
+            [
+              ['select', '选择/编辑', 'V'],
+              ['box', '画框', 'B'],
+              ['polygon', '画多边形', 'G'],
+            ] as const
+          ).map(([t, label, key]) => (
+            <button
+              type="button"
+              key={t}
+              className={`tool-btn${tool === t ? ' active' : ''}`}
+              onClick={() => setTool(t)}
+            >
+              {label}
+              <kbd>{key}</kbd>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="panel-section">
+        <div className="panel-title">
+          类别
+          <span className="muted">（新画的框用选中的类别）</span>
+        </div>
+        <div className="class-list">
+          {classes.length === 0 && <div className="empty-hint small">还没有类别</div>}
+          {classes.map((c) => (
+            <button
+              type="button"
+              key={c.id}
+              className={`class-row${activeClassId === c.id ? ' active' : ''}`}
+              onClick={() => setActiveClass(c.id)}
+            >
+              <span className="swatch" style={{ background: c.color }} />
+              <span className="class-name">{c.name}</span>
+              {c.name_en && <span className="muted small">{c.name_en}</span>}
+              <span className="count">{counts.get(c.id) ?? 0}</span>
+            </button>
+          ))}
+        </div>
+
+        {selected.length > 0 && (
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => activeClassId != null && setAllClasses(activeClassId)}
+            disabled={activeClassId == null}
+          >
+            把选中的 {selected.length} 个改为「
+            {classes.find((c) => c.id === activeClassId)?.name ?? '?'}」
+          </button>
+        )}
+
+        <div className="add-class">
+          <input
+            placeholder="类别名（可为中文）"
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && void addClass()}
+          />
+          <input
+            placeholder="英文提示词（可选）"
+            value={newEn}
+            onChange={(e) => setNewEn(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && void addClass()}
+          />
+          <button type="button" onClick={() => void addClass()} disabled={busy || !newName.trim()}>
+            添加
+          </button>
+        </div>
+        {err && <div className="err small">{err}</div>}
+      </div>
+
+      <div className="panel-section sticky-bottom">
+        <div className="tool-row">
+          <button type="button" className="btn-ghost" onClick={undo} disabled={!canUndo}>
+            撤销
+          </button>
+          <button type="button" className="btn-ghost" onClick={redo} disabled={!canRedo}>
+            重做
+          </button>
+          <button
+            type="button"
+            className={`btn-primary${dirty ? ' pulse' : ''}`}
+            onClick={() => void save()}
+            disabled={saving || !dirty}
+          >
+            {saving ? '保存中…' : dirty ? '保存 (Ctrl+S)' : '已保存'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}

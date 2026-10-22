@@ -1,0 +1,261 @@
+# Annotate_ag
+
+视觉标注 Agent —— 用自然语言驱动 SAM3 完成目标检测/分割标注，自我查验，并按需导出
+YOLO / COCO / VOC / LabelMe 数据集。
+
+---
+
+## 现在能做什么
+
+对着对话框说「把 /path/imgs 里的船只标出来」，Agent 会：
+
+1. 解析需求 → 生成 `TaskSpec`；
+2. 抽样探测几张图，拿到**统计数字**（检出数、分数分布、零检出率）；
+3. 生成一张**探测拼图**，连同可编辑的计划卡片一起给人确认；
+4. 人点头后，拆成按图的任务下发给 GPU worker 并行标注；
+5. 结果落库，低置信/零检出/极小目标的图进入**复核队列**；
+6. 按需导出（单文件夹或 train/val/test 划分；5 种格式）。
+
+也可以完全不用 Agent：手动框选、画多边形、改类别、导出。
+
+---
+
+## 快速开始
+
+```bash
+cd /media/ddc/新加卷/hys/ljf/Annotate_ag
+
+# 0) 配置环境变量（至少填入 DEEPSEEK_API_KEY）
+cp .env.example .env
+$EDITOR .env
+
+# 1) 自检（先看缺什么）
+./scripts/doctor.sh
+
+# 2) 起服务
+./scripts/start_worker.sh --device 2080      # GPU worker，端口 9101
+./scripts/start_api.sh                       # API，端口 8010
+
+# 3) 起前端
+cd frontend && npm run dev                   # http://localhost:5173
+```
+
+`.env` 会被 API、worker 与 `scripts/*.sh` 自动加载（已 export 的同名变量优先），
+常用项包括 `DEEPSEEK_API_KEY`、`LLM_PROVIDER`、`HF_ENDPOINT`、`WORKER_DEVICE`，
+完整列表见 [.env.example](.env.example)。
+
+用 Agent 功能需要模型 API key：
+
+```bash
+# 推荐：写进 .env（重启 API 后生效）
+DEEPSEEK_API_KEY=sk-...
+
+# 或临时 export（优先级高于 .env）
+export DEEPSEEK_API_KEY=sk-...
+```
+
+没配 key 时 Agent 面板会明确提示不可用，**纯人工标注完全不受影响**。
+
+---
+
+## 验证脚本
+
+每个脚本都是可独立运行的验收测试，出问题时能快速定位到哪一层坏了。
+
+| 命令 | 验证内容 | 是否需要 GPU | 上次结果 |
+|---|---|---|---|
+| `./scripts/doctor.sh` | 环境、配置、GPU 映射、依赖 | 否 | 13 通过 |
+| `./scripts/run_tests.sh` | 单测：RLE / 划分 / 导出 / 路径沙箱 | 否 | 需 pytest |
+| `./scripts/smoke_sam3.sh` | SAM3 真实推理，产出叠加图供肉眼确认 | **是** | 通过 |
+| `./scripts/smoke_sam3.sh <图> <词> --via-worker` | 走 worker HTTP 的推理 + RLE 往返 | **是** | 通过 |
+| `./scripts/smoke_tools.py` | Agent 工具层（10 个工具、沙箱、探测） | 探测需要 | **18/18** |
+| `./scripts/smoke_agent.py` | Agent 编排循环（假 provider，不联网） | 否 | **31/31** |
+| `./scripts/smoke_llm.py` | DeepSeek 连通性、function calling、JSON 模式 | 否 | 待 key |
+| `./scripts/smoke_frontend.py` | Vite 服务 + /api 代理 + 接口齐备 | 否 | **19/19** |
+| `./scripts/e2e_test.py` | 端到端：索引→标注→复核→导出 | **是** | **25/25** |
+
+端到端那一条是最有说服力的：它指向一个真实文件夹（LLVIP 3463 张），跑完整的
+MVP 链路，并校验导出产物的坐标、类别号、划分结果是否合法。
+
+---
+
+## 架构
+
+```
+┌──────────────────────────────────────────────────────────┐
+│ 前端 React+TS (Vite) :5173                                │
+│  工作台(网格+Konva画布) / 复核队列 / 导出 / Agent 对话      │
+└──────────────┬───────────────────────────────────────────┘
+               │ REST + WebSocket（vite 代理 /api → 8010）
+┌──────────────▼───────────────────────────────────────────┐
+│ API (FastAPI, 无 torch) :8010                             │
+│  项目/图片/标注 · 任务队列(SQLite) · 导出 · 复核            │
+│  Agent: planner / tools / loop  →  DeepSeek（纯文本）       │
+└──────────────┬───────────────────────────────────────────┘
+               │ worker 主动 pull（/internal/claim）
+┌──────────────▼───────────────────────────────────────────┐
+│ GPU Worker (conda `drop`) :9101                           │
+│  SAM3 (fp16/bf16) · 特征 LRU 缓存 · 空闲自动卸载            │
+└──────────────────────────────────────────────────────────┘
+```
+
+### 为什么 API 与 worker 分离
+
+worker 是**主动拉取**任务的：可随时启停、API 重启不影响在跑的任务、
+加卡只是启动参数问题（`--device A6000 --port 9102`）。
+
+### 为什么 Agent 用自研编排而不是 LangGraph
+
+LLM 只在三个固定点介入（规划、探测评述、汇报），逐图判定全是确定性代码。
+这种「确定性为主」的场景引框架只增加抽象层和版本风险。核心循环百来行，
+且**用假 provider 就能完整测试**（见 `smoke_agent.py`）。
+
+### 最关键的约束：模型看不到图
+
+DeepSeek 没有视觉能力。所以探测这一步被拆成两路：
+
+- **统计数字 → 给模型**：它据此判断提示词是否有效、阈值是否该调；
+- **探测拼图 → 给人**：确认卡片里显示，人眼判断「框的是不是目标」。
+
+两者互补：只给模型数字会漏掉「分数高但框错了」，只给人图则模型无法自动调参。
+
+---
+
+## 目录
+
+```
+Annotate_ag/
+├── .env.example        环境变量模板（cp 为 .env 后填写，自动加载）
+├── configs/            default.yaml（路径/GPU/阈值）、llm.yaml（模型）
+├── scripts/            doctor / setup_* / start_* / smoke_* / e2e_test
+├── backend/annotate_ag/
+│   ├── config.py db.py schemas.py main.py     配置、表结构、TaskSpec、应用装配
+│   ├── api/            projects images annotations tasks exports review agent internal ws
+│   ├── agent/          llm（provider）tools（10个工具）loop（编排）prompts/
+│   ├── services/       storage repository tasks exporters/
+│   └── utils/          rle polygons imageio
+├── worker/
+│   ├── device.py       按名称/UUID 选卡 + 多卡故障转移
+│   ├── runtime.py      模型常驻、显存预检、空闲卸载
+│   ├── adapters/       sam3_adapter
+│   ├── ops/            标注执行（含分块放大 + NMS）
+│   ├── pull.py         任务拉取线程
+│   └── server.py       内部 HTTP 服务
+├── frontend/src/
+│   ├── api/            client.ts types.ts
+│   ├── store/          editorStore（画布状态 + 撤销栈）
+│   ├── components/     Canvas/（Konva）ImageGrid AgentPanel ClassPanel ...
+│   ├── pages/          Projects Workspace Review Export
+│   └── utils/          rle（COCO RLE 解码）format
+└── data/               DB、缩略图、拼图、mask、导出物（全在大盘上）
+```
+
+---
+
+## 关键设计决策与踩过的坑
+
+这些都是**实测跑出来的**，不是预想的。留在这里避免以后重复踩。
+
+### 环境
+
+1. **`cuda:0` 不是 2080 Ti**。CUDA 默认按「最快的排前面」，本机 `torch:cuda:0`
+   实际是 A6000。所以配置里按**名称子串**选卡（`device: "2080"`），
+   并在 import torch 前强制 `CUDA_DEVICE_ORDER=PCI_BUS_ID`。
+
+2. **`sam3` 环境不可用**：里面 `sam3` 包是指向别人项目的 editable 安装，
+   且 pycocotools 与 numpy 2.x 的 ABI 不匹配。改用 `drop` 环境。
+
+3. **`pkg_resources` 在新版 setuptools 里被移除**，而 `sam3/model_builder.py`
+   顶层就 import 它。适配器内置了最小替身，不必降级 setuptools。
+
+4. **共享显卡会随时被占满**。worker 加载前做显存预检，首选卡不够时
+   **自动切到有空闲的卡**（安全边界不变：每张卡都要求同样的余量，
+   找不到就明确报错，绝不 OOM 影响别人）。
+
+### SAM3 的坑
+
+5. **`_setup_device_and_mode` 只在 `device == "cuda"` 时才搬模型**。
+   传 `"cuda:0"` 会被忽略，模型留在 CPU，然后报成
+   `Input type (HalfTensor) and weight type (FloatTensor)`——
+   用 dtype 的措辞描述设备不一致，极难定位。必须传精确的 `"cuda"`。
+
+6. **`state["masks"]` 是 `(N,1,H,W)` 不是 `(N,H,W)`**（interpolate 前 unsqueeze 过）。
+
+7. **`set_image` 带 `@torch.inference_mode()`**，产出的 `backbone_out` 是推理张量；
+   在开启 autograd 的上下文里用会报 `Inference tensors cannot be saved for backward`。
+
+8. **`load_from_HF` 默认 True**，会尝试联网下载权重。本机不通 huggingface.co，
+   必须显式传本地路径 + `load_from_HF=False`。
+
+9. **推理不需要激活检查点**。它是训练用的显存优化，推理只有额外开销。
+
+### 数据与导出
+
+10. **小数据集划分会把 val 饿死**。6 张图按 0.7/0.15/0.15：
+    「向下取整 + 余数全给 train」得到 4/0/2，**val 是空集**。
+    改用最大余数法得到 4/1/1。
+
+11. **过滤要在划分之前做完**。否则会出现「报告说 train 2424 张、
+    实际只写出 4 张」的自相矛盾。
+
+12. **mask 存未压缩 RLE**（`counts` 为整数列表）。COCO 规范允许，
+    pycocotools 能读，**浏览器里几十行 JS 就能解码**——
+   于是 API 进程不需要 pycocotools，前端也不需要额外依赖。
+
+13. **拼图里检测坐标必须跟着缩略图缩放**。先 `thumbnail()` 再画框，
+    坐标还停在原图尺度，所有框会画到画布外，看起来像「一个框都没检出」。
+
+14. **字体要有中文**。DejaVu 不含 CJK 字形，界面文案会全渲染成方框。
+
+### Agent
+
+15. **`llm.yaml` 的顶层必须包一层 `llm:`**，代码读的是 `llm.providers.*`。
+    结构对不上时 provider 恒为空、Agent 完全不可用。
+
+16. **`ask_human` 挂起对象必须带 `action` 字段**，否则 `loop.confirm()`
+    匹配不到分支，会把用户的回答丢掉、回一句「未知的待确认动作」。
+
+17. **拖拽期间不能每帧压撤销栈**，否则「撤销」一次只回退一个像素。
+    用 `beginTransient` / `endTransient` 把一次连续操作合并成一个撤销点。
+
+18. **`folder_stats` 成功后要把路径记进会话草稿**。否则模型确认了路径，
+    下一步探测仍会报「还不知道要标注哪个文件夹」。
+
+### 环境杂项
+
+19. **端口 8000 被别的项目占用**，本服务用 8010。
+20. **`pkill -f "pattern"` 会匹配到自己的命令行**并杀掉自身 shell。
+    用 `pkill -f "uvicorn annotate[_]ag"` 之类的写法避开。
+
+21. **`threading.Thread` 子类里不能定义 `self._stop` 属性**。`Thread` 内部有一个
+    `_stop()` 方法，线程结束后 `is_alive()` 会调用它；用同名 `Event` 覆盖后，
+    `/health` 一调 `is_alive()` 就抛 `TypeError: 'Event' object is not callable`。
+    `JobPuller` 已改名为 `_stop_event`。另外，worker 启动时 API 可能还没起来，
+    拉取线程现在会**一直等**到 API 就绪，而不是重试 60 秒后永久退出——否则按
+    README 的顺序先起 worker 再起 API，任务会永远排着没人认领。
+
+22. **`ImageOps.exif_transpose()` 会完整解码图片**。它在“不需要转正”时走
+    `image.copy()`，而 `copy()` 会加载全部像素。索引 4500 张 1920×1080 从
+    约 160 秒变为 28 秒（8 线程并行）：读尺寸只需读 Orientation 标签，
+    5~8 表示旋转 90°/270°，把宽高互换即可。
+
+23. **`db.execute()` 返回的是 lastrowid，DELETE 语句恒为 0**。`delete_project`
+    / `delete_class` 曾用它判断影响行数，结果是「数据删掉了、接口却回 404」。
+    判断删除是否生效要看 `cursor.rowcount`。
+
+24. **右侧「标注 / Agent」页签要隐藏而不是卸载**。条件渲染会让 AgentPanel
+    每次切回来都重新挂载，对话、正在进行的请求和输入全部丢失；无条件卸载
+    还会在 StrictMode 下重复建会话。现在两个页签都保持挂载，Agent 面板按
+    项目恢复最近一个非空会话。
+
+---
+
+## 尚未完成
+
+| 项 | 说明 |
+|---|---|
+| Agent 的真实模型验证 | 需要 `DEEPSEEK_API_KEY`；编排逻辑已用假 provider 全量测过（31/31） |
+| CLIP/SigLIP 视觉打分 | 方案里的 Track 1，代码未写 |
+| Qwen3-VL 三视图查验 | 方案里的 Track 2，代码未写（`name_crop` 会明确返回「不可用」而不是编造） |
+| TTA 自一致性、零检出二遍 | 复核管线目前只落了结构性检查 |
+| VOC/LabelMe 的端到端验证 | 导出器已实现，但只在单测里覆盖 |

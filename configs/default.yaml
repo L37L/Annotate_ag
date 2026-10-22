@@ -1,0 +1,105 @@
+# Annotate_ag 主配置
+# 所有路径都放在大容量盘上（根分区 / 仅剩 ~62GB，且 /home/ddc 在根分区上）
+
+app:
+  name: Annotate_ag
+  host: 127.0.0.1
+  # 注意：本机 8000 端口已被其他项目占用，改用 8010
+  port: 8010
+  # 前端开发服务器地址（CORS 白名单）
+  cors_origins:
+    - http://localhost:5173
+    - http://127.0.0.1:5173
+
+paths:
+  project_root: /media/ddc/新加卷/hys/ljf/Annotate_ag
+  data_root: /media/ddc/新加卷/hys/ljf/Annotate_ag/data
+
+  # 路径沙箱：只允许索引/标注这些根目录下的图片。
+  # API 会拒绝任何解析后不在白名单内的路径，防止误操作到系统目录。
+  allowed_roots:
+    - /media/ddc/新加卷/hys
+
+  # 模型权重（本机已有，无需下载）
+  sam3_repo: /media/ddc/新加卷/hys/ljf/sam3-main
+  sam3_checkpoint: /media/ddc/新加卷/hys/ljf/sam3-main/sam3.pt
+  # SAM3 分词器词表（在 sam3 repo 的 assets/ 下）
+  sam3_bpe: /media/ddc/新加卷/hys/ljf/sam3-main/assets/bpe_simple_vocab_16e6.txt.gz
+
+  # 本地视觉模型缓存目录（HF cache 必须指到大盘，根分区装不下）
+  hf_home: /media/ddc/新加卷/hys/ljf/Annotate_ag/data/.cache/hf
+  torch_home: /media/ddc/新加卷/hys/ljf/Annotate_ag/data/.cache/torch
+
+storage:
+  thumbnail_size: 256          # 网格缩略图边长（px）
+  thumbnail_format: WEBP
+  contact_sheet:
+    tile: 320                  # 拼图每格边长（px）
+    max_images: 16             # 单张拼图最多拼几张
+  # 图片金字塔：大图按这些缩放级别预生成，前端按缩放选层
+  pyramid_levels: [1.0, 0.5, 0.25]
+
+indexing:
+  image_extensions: [.jpg, .jpeg, .png, .bmp, .tif, .tiff, .webp]
+  # 索引时忽略的目录名
+  ignore_dirs: [.git, __pycache__, .cache, node_modules]
+  # 读文件头是 I/O 密集操作，用线程池并行；8 线程实测约 4~5×。
+  # 大盘上如果目录特别大，可调到 16；机械盘上过高反而会因随机 I/O 变慢。
+  workers: 8
+  # Agent 工具（folder_stats / probe_prompt）的目录索引缓存（秒）。
+  # 一轮对话会反复扫同一目录，缓存能省掉后续的重复扫描。
+  cache_seconds: 60
+
+worker:
+  # ⚠️ 不要用数字索引指定显卡：
+  #    nvidia-smi 按 PCI 顺序，CUDA runtime 默认按「最快的排前面」，
+  #    两者在本机不一致（torch 的 cuda:0 实际是 A6000，不是 2080 Ti）。
+  #    这里按**名称子串**选择，语义清晰且换插槽也不会绑错。
+  # Phase 0/1 只用 2080 Ti（空闲）；A6000 待确认有余量后再加一个 worker。
+  # 可用 .env 的 WORKER_DEVICE 覆盖
+  devices:
+    - "${WORKER_DEVICE:-2080}"
+  base_port: 9101
+  # 空闲多久自动从显存卸载模型（秒）。共享服务器上做「好邻居」。
+  idle_unload_seconds: 600
+  # backbone 批大小（2080 Ti 上保守；按可用显存自适应，OOM 自动减半重试）
+  batch_size: 4
+  decode_threads: 8            # 图像解码线程池（56 核，不动 GPU）
+  # auto -> 按显卡算力自动选 bf16(sm>=80) / fp16(Turing)
+  dtype: auto
+  # 首选显卡空间不足时，自动切到其它有空闲的卡。
+  # 本机三张卡是共享的，别人随时可能把某张占满——绑死一张会让整个服务不可用。
+  # 安全边界不变：对每张候选卡用同一套余量要求，找不到就明确报错，绝不 OOM。
+  allow_device_failover: true
+  # 单个 worker 进程的显存上限比例（0~1，None 表示不限制）
+  memory_fraction: null
+  # 交互式重算的 backbone 特征 LRU 缓存张数
+  feature_cache_size: 6
+
+  # 从 API 主动拉取任务（见 worker/pull.py）。
+  # worker 是「拉」而不是「被推」：可随时启停、API 重启不影响在跑的任务。
+  pull_enabled: true
+  api_base: http://127.0.0.1:8010   # 要与 app.port 一致（本机 8000 被占用）
+  # API 反向调用 worker 的地址（探测、交互式精修、裁剪查验都走这里）
+  internal_base: http://127.0.0.1:9101
+  pull_poll_interval: 2.0           # 有任务时的轮询间隔
+  pull_idle_interval: 5.0           # 空闲时的轮询间隔
+
+tasks:
+  # 单个任务最多处理的图片数（防误操作把整块盘跑光）
+  max_images_per_task: 200000
+  # 进度上报节流
+  progress_every_n_images: 10
+  progress_every_seconds: 2.0
+  job_lease_seconds: 900       # worker 认领任务后的租约；超时未心跳则回收
+
+verify:
+  low_confidence: 0.5          # SAM3 分数低于此值 -> borderline
+  clip_model: /home/ddc/.cache/huggingface/hub/models--google--siglip2-base-patch16-naflex
+  clip_high: 0.35              # CLIP 相似度高于此值 -> 通过
+  clip_low: 0.18               # 低于此值 -> 标记复核
+  presence_low: 0.3            # SAM3 presence 分数低于此值 -> 整图标记
+  zero_detection_retry_threshold: 0.15   # 零检出图片的二遍重扫阈值
+  review_score_threshold: 0.5  # 综合分超过此值进入复核队列
+  tta_enabled: false           # TTA 自一致性（成本 2x，Phase 3 默认关）
+  vlm_enabled: false           # 本地 Qwen3-VL 三视图查验（Phase 3 按需开）

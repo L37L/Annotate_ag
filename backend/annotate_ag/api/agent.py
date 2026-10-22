@@ -1,0 +1,131 @@
+"""Agent 对话接口。
+
+会话状态在库里，所以 API 重启不会丢对话；一次 `send` 可能跑好几轮工具调用
+（分钟级），因此这里是同步端点——FastAPI 会把同步端点丢到线程池，不阻塞事件循环。
+真正的流式推送由 `/ws/sessions/{id}` 负责（工具调用与挂起事件都会通过它广播）。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from ..agent.loop import AgentLoop
+from ..agent.llm import LLMError, get_provider
+from ..services import repository as repo
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+
+class SessionIn(BaseModel):
+    title: str = ""
+
+
+class MessageIn(BaseModel):
+    content: str = Field(min_length=1, description="用户消息")
+
+
+class ConfirmIn(BaseModel):
+    approved: bool = True
+    # 用户可以在确认卡片上直接改参数（提示词、阈值、张数）
+    spec: dict[str, Any] | None = None
+    # 对 ask_human 的回答
+    answer: str = ""
+
+
+@router.post("/projects/{project_id}/agent/sessions")
+def create_session(project_id: str, body: SessionIn | None = None) -> dict:
+    if repo.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    session = repo.create_session(project_id=project_id,
+                                 title=(body.title if body else "") or "新对话")
+    return {"session": session}
+
+
+@router.get("/projects/{project_id}/agent/sessions")
+def list_sessions(project_id: str, limit: int = 30) -> dict:
+    return {"sessions": repo.list_sessions(project_id, limit=limit)}
+
+
+@router.get("/agent/sessions/{session_id}")
+def get_session(session_id: str) -> dict:
+    session = repo.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return {
+        "session": session,
+        "messages": repo.list_messages(session_id),
+        # 前端据此决定要不要弹确认卡片
+        "pending": session.get("pending_json"),
+    }
+
+
+@router.get("/agent/health")
+def agent_health() -> dict:
+    """Agent 依赖的外部服务状态，前端启动时探一次。
+
+    没有配置 key 时明确告诉用户「Agent 不可用」，但**不要**影响纯标注流程——
+    Phase 1 的手动标注完全不依赖 DeepSeek。
+    """
+    try:
+        provider = get_provider()
+        info = provider.health()
+        return {"available": bool(info.get("has_key")), **info}
+    except LLMError as exc:
+        return {"available": False, "error": str(exc)}
+
+
+@router.post("/agent/sessions/{session_id}/messages")
+def send_message(session_id: str, body: MessageIn) -> dict:
+    """发一条消息，跑到 Agent 停下（说完 或 挂起等确认）。"""
+    if repo.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    try:
+        loop = AgentLoop(session_id)
+    except LLMError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    result = loop.send(body.content)
+    if result.error:
+        # 模型调用失败：把错误如实返回，前端展示给用户
+        logger.warning("会话 %s 出错：%s", session_id, result.error)
+    return _result_payload(session_id, result)
+
+
+@router.post("/agent/sessions/{session_id}/confirm")
+def confirm(session_id: str, body: ConfirmIn) -> dict:
+    """用户对挂起的请求作出回应（确认计划卡片 / 回答提问）。"""
+    session = repo.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if session.get("state") != "awaiting_confirm":
+        raise HTTPException(
+            status_code=409,
+            detail=f"当前会话没有待确认的事项（状态：{session.get('state')}）",
+        )
+
+    try:
+        loop = AgentLoop(session_id)
+    except LLMError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    result = loop.confirm(approved=body.approved, spec=body.spec, answer=body.answer)
+    return _result_payload(session_id, result)
+
+
+def _result_payload(session_id: str, result) -> dict:
+    """统一返回结构，并把最新的会话状态带上，前端不必再查一次。"""
+    return {
+        "reply": result.reply,
+        "paused": result.paused,
+        "pending": result.pending,
+        "tool_trace": result.tool_trace,
+        "usage": result.usage,
+        "error": result.error,
+        "session": repo.get_session(session_id),
+    }

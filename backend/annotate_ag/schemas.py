@@ -1,0 +1,181 @@
+"""跨模块共享的数据契约。
+
+`TaskSpec` 是核心：它是 LLM 规划出的「标注任务说明书」，也是任务执行器唯一的输入。
+把它做成严格的 pydantic 模型（而不是裸 dict）有两个好处：
+  1. LLM 输出的 JSON 能被校验并给出可读的错误，便于让它自我修正；
+  2. 前端可以拿同一份 schema 渲染「计划确认卡片」的可编辑表单。
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+from .services.exporters.split import SplitOptions
+
+
+class ClassSpec(BaseModel):
+    """一个待标注的类别。"""
+
+    name: str = Field(description="显示名与导出名，可以是中文，如「船只」")
+    name_en: str = Field(default="", description="送给 SAM3 的英文提示词，如 ship")
+    synonyms_en: list[str] = Field(
+        default_factory=list,
+        description="同义词，用于零检出二遍重扫，如 ['boat','vessel']",
+    )
+    color: str = "#22d3ee"
+
+    @field_validator("name")
+    @classmethod
+    def _non_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("类别名不能为空")
+        return v.strip()
+
+    def prompt_terms(self) -> list[str]:
+        """所有可用于文本提示的词（主提示词在前）。"""
+        terms = [self.name_en or self.name]
+        terms.extend(self.synonyms_en)
+        seen, out = set(), []
+        for t in terms:
+            t = t.strip()
+            if t and t.lower() not in seen:
+                seen.add(t.lower())
+                out.append(t)
+        return out
+
+
+class TilingSpec(BaseModel):
+    """分块放大。
+
+    SAM3 内部把输入缩放到 1008×1008，4K 图里的小目标会被缩没。
+    水面/USV 场景里小船很多，这个开关经常是能否可用的关键。
+    """
+
+    enabled: bool = False
+    grid: tuple[int, int] = (2, 2)
+    overlap: float = Field(0.2, ge=0.0, le=0.5)
+
+    @field_validator("grid")
+    @classmethod
+    def _reasonable(cls, v: tuple[int, int]) -> tuple[int, int]:
+        c, r = int(v[0]), int(v[1])
+        if not (1 <= c <= 8 and 1 <= r <= 8):
+            raise ValueError("grid 的每个维度需在 1..8 之间")
+        return (c, r)
+
+
+class MethodSpec(BaseModel):
+    """怎么标。"""
+
+    type: Literal["text_prompt", "exemplar", "hybrid"] = "text_prompt"
+    prompt: str = Field(default="", description="主提示词（英文更稳）")
+    confidence: float = Field(0.35, ge=0.01, le=1.0)
+    nms_iou: float = Field(0.6, ge=0.0, le=1.0)
+    tiling: TilingSpec = Field(default_factory=TilingSpec)
+    smooth_level: Literal["none", "low", "medium", "high", "ultra"] = "medium"
+    max_polygon_points: int = Field(200, ge=3, le=2000)
+
+
+class ExemplarSpec(BaseModel):
+    """来自「一张已标注示例图」的示例。
+
+    ⚠️ boxes 是**示例图自身**的归一化坐标，只在同机位序列下才能跨图搬运；
+    常规跨图迁移靠 text_prompt（文本概念），不靠坐标。
+    """
+
+    image_path: str
+    boxes: list[list[float]] = Field(default_factory=list)
+    class_name: str = ""
+    note: str = ""
+
+
+class ImageSelection(BaseModel):
+    """选哪些图。"""
+
+    source: str = Field(description="图片文件夹绝对路径")
+    glob: str = "**/*"
+    limit: int | None = None
+    # 若给出，则只处理这些 image_id（用于「只重跑受影响子集」）
+    image_ids: list[int] | None = None
+
+
+class VerificationSpec(BaseModel):
+    enabled: bool = True
+    level: Literal["off", "basic", "standard", "strict"] = "standard"
+    tta: bool = False
+    vlm: bool = False
+    zero_detection_retry: bool = True
+
+
+class ExportSpec(BaseModel):
+    format: Literal["yolo-detect", "yolo-segment", "coco", "voc", "labelme"] = "yolo-detect"
+    split_mode: Literal["none", "ratios", "quantities", "by_file", "by_source"] = "none"
+    ratios: tuple[float, float, float] = (0.8, 0.1, 0.1)
+    quantities: tuple[int, int, int] | None = None
+    split_file: str | None = None
+    seed: int = 42
+    stratified: bool = True
+    image_mode: Literal["copy", "symlink", "none"] = "symlink"
+    only_verified: bool = False
+    include_empty: bool = True
+
+    def to_split_options(self) -> SplitOptions:
+        return SplitOptions(
+            mode=self.split_mode, ratios=self.ratios, quantities=self.quantities,
+            split_file=self.split_file, seed=self.seed, stratified=self.stratified,
+        )
+
+
+class TaskSpec(BaseModel):
+    """一个完整标注任务的说明书。"""
+
+    intent: Literal["annotate", "annotate_and_export", "export_only", "reannotate"] = "annotate"
+    project_id: str = ""
+    images: ImageSelection | None = None
+    classes: list[ClassSpec] = Field(default_factory=list)
+    method: MethodSpec = Field(default_factory=MethodSpec)
+    exemplars: list[ExemplarSpec] = Field(default_factory=list)
+    granularity: Literal["bbox", "mask+polygon"] = "mask+polygon"
+    verification: VerificationSpec = Field(default_factory=VerificationSpec)
+    export: ExportSpec | None = None
+
+    # 执行前必须由人确认的点（前端渲染成待确认项）
+    needs_confirmation: list[str] = Field(default_factory=list)
+    # Agent 的说明，展示在确认卡片上
+    rationale: str = ""
+
+    def primary_class(self) -> ClassSpec | None:
+        return self.classes[0] if self.classes else None
+
+    def resolved_prompt(self) -> str:
+        if self.method.prompt:
+            return self.method.prompt
+        c = self.primary_class()
+        return c.prompt_terms()[0] if c else ""
+
+    def prompt_variants(self) -> list[str]:
+        """探测与零检出二遍用的候选提示词。"""
+        c = self.primary_class()
+        if not c:
+            return [self.method.prompt] if self.method.prompt else []
+        terms = c.prompt_terms()
+        return terms
+
+    def summary(self) -> dict[str, Any]:
+        """给前端确认卡片与 LLM 汇报用的简明摘要。"""
+        c = self.primary_class()
+        return {
+            "intent": self.intent,
+            "classes": [c.name for c in self.classes],
+            "prompt": self.resolved_prompt(),
+            "confidence": self.method.confidence,
+            "tiling": self.method.tiling.enabled,
+            "tiling_grid": list(self.method.tiling.grid) if self.method.tiling.enabled else None,
+            "images": self.images.source if self.images else "",
+            "limit": self.images.limit if self.images else None,
+            "export": self.export.format if self.export else None,
+            "split": self.export.split_mode if self.export else None,
+            "verification": self.verification.level,
+        }

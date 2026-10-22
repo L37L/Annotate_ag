@@ -1,0 +1,167 @@
+"""标注的读取与保存。"""
+
+from __future__ import annotations
+
+import logging
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from ..services import repository as repo
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+
+class AnnotationIn(BaseModel):
+    """单条标注的写入格式。坐标一律是**原图像素**（EXIF 转正后）。"""
+
+    class_id: int
+    bbox: list[float]                      # x1, y1, x2, y2
+    polygon: list[list[float]] = Field(default_factory=list)
+    mask_index: int = -1
+    area: float = 0.0
+    score: float = 0.0
+    clip_score: float = 0.0
+    source: str = "manual"
+    model: str = ""
+    prompt: str = ""
+
+
+class ReplaceIn(BaseModel):
+    """整图替换。
+
+    前端的保存语义是「这张图的标注现在长这样」。整图替换比逐条 diff 简单可靠，
+    也天然避开了逐条版本冲突；代价是每次保存会软删除旧标注再插入新的，
+    对单张图的标注量（几十条）来说开销可忽略。
+    """
+
+    annotations: list[AnnotationIn]
+    expected_version: int | None = None    # 可选：整图版本号（用最大的标注版本）
+
+
+class PatchIn(BaseModel):
+    class_id: int | None = None
+    bbox: list[float] | None = None
+    polygon: list[list[float]] | None = None
+    score: float | None = None
+    expected_version: int | None = None
+
+
+@router.get("/images/{image_id}/annotations")
+def get_annotations(image_id: int) -> dict:
+    """取一张图的所有标注。
+
+    同时把 mask 的 RLE 一并返回：前端拿到后可以在 JS 里直接解码绘制，
+    比每张 mask 单独请求一张 PNG 少很多往返。未压缩 RLE 解码只要几十行 JS。
+    """
+    img = repo.get_image(image_id)
+    if img is None:
+        raise HTTPException(status_code=404, detail="图片不存在")
+
+    anns = repo.list_annotations(image_id)
+    masks = repo.read_masks(img["project_id"], image_id)
+
+    # 附上类别名，前端画布就不必再查一次类别表
+    classes = {c["id"]: c for c in repo.list_classes(img["project_id"])}
+    for a in anns:
+        c = classes.get(a["class_id"])
+        a["class_name"] = c["name"] if c else "?"
+        a["color"] = c["color"] if c else "#888888"
+
+    return {
+        "image": img,
+        "annotations": anns,
+        "masks": masks,
+        "classes": list(classes.values()),
+    }
+
+
+@router.put("/images/{image_id}/annotations")
+def replace_annotations(image_id: int, body: ReplaceIn) -> dict:
+    """整图替换标注。"""
+    img = repo.get_image(image_id)
+    if img is None:
+        raise HTTPException(status_code=404, detail="图片不存在")
+
+    # 版本冲突检测：前端提交时带上它看到的版本，若期间被 Agent 改过就拒绝
+    if body.expected_version is not None:
+        current = repo.list_annotations(image_id)
+        current_max = max((a["version"] for a in current), default=0)
+        if current_max != body.expected_version:
+            raise HTTPException(
+                status_code=409,
+                detail=f"标注已被其他操作修改（期望版本 {body.expected_version}，"
+                       f"当前 {current_max}）。请重新加载后再保存。",
+            )
+
+    valid_classes = {c["id"] for c in repo.list_classes(img["project_id"])}
+    items = []
+    for a in body.annotations:
+        if a.class_id not in valid_classes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"标注引用了不属于本项目的类别 id={a.class_id}",
+            )
+        if len(a.bbox) < 4:
+            raise HTTPException(status_code=400, detail="bbox 需要 4 个数值")
+        items.append({
+            "class_id": a.class_id, "bbox": a.bbox, "polygon": a.polygon,
+            "mask_index": a.mask_index, "area": a.area, "score": a.score,
+            "clip_score": a.clip_score, "source": a.source,
+            "model": a.model, "prompt": a.prompt,
+        })
+
+    n = repo.replace_annotations(image_id, items)
+
+    # 人工编辑过的图不再需要复核
+    repo.resolve_pending_reviews(image_id)
+
+    return {"ok": True, "count": n}
+
+
+@router.patch("/annotations/{annotation_id}")
+def patch_annotation(annotation_id: int, body: PatchIn) -> dict:
+    """单条更新（带乐观锁）。画布上拖动/改类别走这个接口，报文更小。"""
+    fields: dict = {}
+    if body.class_id is not None:
+        fields["class_id"] = body.class_id
+    if body.bbox is not None:
+        if len(body.bbox) < 4:
+            raise HTTPException(status_code=400, detail="bbox 需要 4 个数值")
+        x1, y1, x2, y2 = body.bbox[:4]
+        fields.update({"bbox_x1": x1, "bbox_y1": y1, "bbox_x2": x2, "bbox_y2": y2})
+    if body.polygon is not None:
+        fields["polygon"] = body.polygon
+    if body.score is not None:
+        fields["score"] = body.score
+    fields["source"] = "manual"
+
+    ok, reason = repo.update_annotation(
+        annotation_id, expected_version=body.expected_version, **fields
+    )
+    if not ok:
+        status = 409 if "版本冲突" in reason else 404
+        raise HTTPException(status_code=status, detail=reason)
+    return {"ok": True}
+
+
+@router.delete("/annotations/{annotation_id}")
+def delete_annotation(annotation_id: int) -> dict:
+    """软删除（可撤销）。"""
+    if not repo.soft_delete_annotation(annotation_id):
+        raise HTTPException(status_code=404, detail="标注不存在")
+    return {"ok": True}
+
+
+@router.post("/annotations/{annotation_id}/restore")
+def restore_annotation(annotation_id: int) -> dict:
+    if not repo.restore_annotation(annotation_id):
+        raise HTTPException(status_code=404, detail="标注不存在")
+    return {"ok": True}
+
+
+@router.get("/images/{image_id}/annotations/deleted")
+def list_deleted(image_id: int) -> dict:
+    """取回软删除的标注——撤销栈用。"""
+    return {"annotations": repo.list_annotations(image_id, include_deleted=True)}

@@ -1,0 +1,364 @@
+import { useCallback, useEffect, useState } from 'react'
+import { Link, useParams } from 'react-router-dom'
+
+import { api, errorText } from '../api/client'
+import type { ExportPreview, ExportResult, ExportSpecPayload, Project } from '../api/types'
+import { formatBytes, formatTime } from '../utils/format'
+
+const FORMAT_LABEL: Record<string, string> = {
+  'yolo-detect': 'YOLO 检测（class cx cy w h）',
+  'yolo-segment': 'YOLO 分割（class x1 y1 … 多边形）',
+  coco: 'COCO（bbox + segmentation）',
+  voc: 'Pascal VOC（XML）',
+  labelme: 'LabelMe（JSON）',
+}
+
+const DEFAULT: ExportSpecPayload = {
+  format: 'yolo-detect',
+  split_mode: 'none',
+  ratios: [0.8, 0.1, 0.1],
+  seed: 42,
+  stratified: true,
+  image_mode: 'symlink',
+  only_verified: false,
+  include_empty: true,
+}
+
+export default function ExportPage() {
+  const { projectId = '' } = useParams()
+  const [project, setProject] = useState<Project | null>(null)
+  const [spec, setSpec] = useState<ExportSpecPayload>(DEFAULT)
+  const [preview, setPreview] = useState<ExportPreview | null>(null)
+  const [result, setResult] = useState<ExportResult | null>(null)
+  const [outName, setOutName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [existing, setExisting] = useState<{ name: string; size_bytes: number; modified: number }[]>([])
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const data = await api.getProject(projectId)
+        setProject(data.project)
+        setOutName(`${data.project.name}_${spec.format}`)
+      } catch (e) {
+        setError(errorText(e))
+      }
+      try {
+        const e = await api.listExports()
+        setExisting(e.exports)
+      } catch {
+        /* 导出记录拿不到不影响主流程 */
+      }
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId])
+
+  // 选项一变就重新预览——这是这个页面的意义所在：
+  // 用户能在勾选的同时看到划分后每个 split 有多少图、类别分布是否均衡，
+  // 而不是导完了才发现 val 里一个目标都没有。
+  const refreshPreview = useCallback(async () => {
+    try {
+      const p = await api.previewExport(projectId, { export: spec })
+      setPreview(p)
+      setError('')
+    } catch (e) {
+      setError(errorText(e))
+      setPreview(null)
+    }
+  }, [projectId, spec])
+
+  useEffect(() => {
+    const t = window.setTimeout(() => void refreshPreview(), 200)
+    return () => window.clearTimeout(t)
+  }, [refreshPreview])
+
+  const runExport = async () => {
+    setBusy(true)
+    setError('')
+    try {
+      const r = await api.runExport(projectId, { export: spec, output_name: outName })
+      setResult(r)
+      const e = await api.listExports()
+      setExisting(e.exports)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const set = <K extends keyof ExportSpecPayload>(k: K, v: ExportSpecPayload[K]) =>
+    setSpec((s) => ({ ...s, [k]: v }))
+
+  return (
+    <div className="page">
+      <header className="page-head">
+        <div>
+          <Link to={`/p/${projectId}`} className="muted">
+            ← 返回工作台
+          </Link>
+          <h1>导出数据集</h1>
+          <p className="muted small">{project?.name}</p>
+        </div>
+      </header>
+
+      {error && <div className="err">{error}</div>}
+
+      <div className="export-layout">
+        <section className="export-options">
+          <div className="field">
+            <label>导出格式</label>
+            <div className="option-list">
+              {Object.keys(FORMAT_LABEL).map((f) => (
+                <label key={f} className={`option${spec.format === f ? ' active' : ''}`}>
+                  <input
+                    type="radio"
+                    name="fmt"
+                    checked={spec.format === f}
+                    onChange={() => set('format', f)}
+                  />
+                  <span>{FORMAT_LABEL[f]}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div className="field">
+            <label>数据集划分</label>
+            <div className="option-list">
+              <label className={`option${spec.split_mode === 'none' ? ' active' : ''}`}>
+                <input
+                  type="radio"
+                  name="split"
+                  checked={spec.split_mode === 'none'}
+                  onChange={() => set('split_mode', 'none')}
+                />
+                <span>单文件夹（不划分）</span>
+              </label>
+              <label className={`option${spec.split_mode === 'ratios' ? ' active' : ''}`}>
+                <input
+                  type="radio"
+                  name="split"
+                  checked={spec.split_mode === 'ratios'}
+                  onChange={() => set('split_mode', 'ratios')}
+                />
+                <span>按比例划分 train / val / test</span>
+              </label>
+            </div>
+          </div>
+
+          {spec.split_mode === 'ratios' && (
+            <>
+              <div className="field row-3">
+                <label>
+                  train
+                  <input
+                    type="number"
+                    step={0.05}
+                    min={0}
+                    max={1}
+                    value={spec.ratios[0]}
+                    onChange={(e) =>
+                      set('ratios', [Number(e.target.value), spec.ratios[1], spec.ratios[2]])
+                    }
+                  />
+                </label>
+                <label>
+                  val
+                  <input
+                    type="number"
+                    step={0.05}
+                    min={0}
+                    max={1}
+                    value={spec.ratios[1]}
+                    onChange={(e) =>
+                      set('ratios', [spec.ratios[0], Number(e.target.value), spec.ratios[2]])
+                    }
+                  />
+                </label>
+                <label>
+                  test
+                  <input
+                    type="number"
+                    step={0.05}
+                    min={0}
+                    max={1}
+                    value={spec.ratios[2]}
+                    onChange={(e) =>
+                      set('ratios', [spec.ratios[0], spec.ratios[1], Number(e.target.value)])
+                    }
+                  />
+                </label>
+              </div>
+              <div className="field row-2">
+                <label>
+                  随机种子
+                  <input
+                    type="number"
+                    value={spec.seed}
+                    onChange={(e) => set('seed', Number(e.target.value))}
+                  />
+                </label>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={spec.stratified}
+                    onChange={(e) => set('stratified', e.target.checked)}
+                  />
+                  按类别分层（保证稀有类别在各 split 都出现）
+                </label>
+              </div>
+            </>
+          )}
+
+          <div className="field">
+            <label>图片处理</label>
+            <div className="option-list inline">
+              {(
+                [
+                  ['symlink', '软链接（省空间）'],
+                  ['copy', '复制'],
+                  ['none', '只出标签'],
+                ] as const
+              ).map(([v, label]) => (
+                <label key={v} className={`option${spec.image_mode === v ? ' active' : ''}`}>
+                  <input
+                    type="radio"
+                    name="imgmode"
+                    checked={spec.image_mode === v}
+                    onChange={() => set('image_mode', v)}
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div className="field">
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={spec.only_verified}
+                onChange={(e) => set('only_verified', e.target.checked)}
+              />
+              只导出人工确认过的标注（训练集质量更高）
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={spec.include_empty}
+                onChange={(e) => set('include_empty', e.target.checked)}
+              />
+              包含无标注的图片（作为背景负样本）
+            </label>
+          </div>
+
+          <div className="field">
+            <label>输出目录名</label>
+            <input value={outName} onChange={(e) => setOutName(e.target.value)} />
+          </div>
+
+          <button type="button" className="btn-primary wide" disabled={busy} onClick={() => void runExport()}>
+            {busy ? '导出中…' : '开始导出'}
+          </button>
+        </section>
+
+        <section className="export-preview">
+          <h2>预览</h2>
+          {!preview ? (
+            <div className="empty-hint small">正在计算…</div>
+          ) : (
+            <>
+              <div className="preview-counts">
+                <div>
+                  <strong>{preview.counts.images ?? 0}</strong>
+                  <span className="muted small">张图片</span>
+                </div>
+                <div>
+                  <strong>{preview.counts.annotations ?? 0}</strong>
+                  <span className="muted small">条标注</span>
+                </div>
+              </div>
+
+              {Object.keys(preview.split_counts).length > 1 && (
+                <div className="split-table">
+                  <div className="split-head">
+                    <span>split</span>
+                    <span>图片数</span>
+                    <span>标注数</span>
+                  </div>
+                  {Object.entries(preview.split_counts).map(([s, n]) => {
+                    const anns = Object.values(preview.class_distribution[s] ?? {}).reduce(
+                      (a, b) => a + b,
+                      0,
+                    )
+                    return (
+                      <div key={s} className="split-row">
+                        <span>{s}</span>
+                        <span>{n}</span>
+                        <span className={anns === 0 ? 'err-inline' : ''}>{anns}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+
+              {preview.warnings.length > 0 && (
+                <div className="warn-box">
+                  {preview.warnings.map((w, i) => (
+                    <div key={i}>⚠️ {w}</div>
+                  ))}
+                </div>
+              )}
+
+              <details className="tree-box">
+                <summary>产物结构</summary>
+                <pre>{preview.tree.join('\n')}</pre>
+              </details>
+            </>
+          )}
+
+          {result && (
+            <div className="result-box">
+              <h3>导出完成</h3>
+              <div>
+                输出目录：<code>{result.out_dir}</code>
+              </div>
+              {result.counts_by_split && (
+                <div className="muted small">
+                  实际写入：
+                  {Object.entries(result.counts_by_split)
+                    .map(([k, v]) => `${k}=${v}`)
+                    .join('，')}
+                </div>
+              )}
+              {result.warnings.map((w, i) => (
+                <div key={i} className="warn small">
+                  ⚠️ {w}
+                </div>
+              ))}
+              <details>
+                <summary>产物文件（前 {result.sample_files.length} 个）</summary>
+                <pre>{result.sample_files.join('\n')}</pre>
+              </details>
+            </div>
+          )}
+
+          {existing.length > 0 && (
+            <div className="exports-history">
+              <h3>历史导出</h3>
+              {existing.map((e) => (
+                <div key={e.name} className="history-row">
+                  <span className="ellipsis">{e.name}</span>
+                  <span className="muted small">{formatBytes(e.size_bytes)}</span>
+                  <span className="muted small">{formatTime(e.modified)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  )
+}

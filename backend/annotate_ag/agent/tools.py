@@ -1,0 +1,777 @@
+"""Agent 的工具集。
+
+这是 LLM 与确定性代码之间**唯一的接口**。设计原则：
+
+1. **工具参数与返回值都是纯 JSON**，不含图像张量；
+2. **顺序必须稳定**（`schemas()` 返回的列表顺序就是提示词里工具定义的顺序），
+   否则每次请求前缀都变，DeepSeek 的上下文缓存全部失效；
+3. **看图的事不在这里**。DeepSeek 没有视觉能力，所以：
+   - 探测把**统计数字**返回给模型，
+   - 同一批抽样的**拼图**存盘并返回 URL，交给**人**在确认卡片里看。
+   这个分工是方案第四节定下的，不要在工具层偷偷把图像喂给文本模型。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from ..config import get_config
+from ..services import repository as repo
+from ..services import storage
+from ..services import tasks as task_service
+from .llm import tool_schema
+
+logger = logging.getLogger(__name__)
+
+
+class ToolError(RuntimeError):
+    """工具执行失败。错误信息会回灌给 LLM，所以要写得可操作。"""
+
+
+#: 目录索引的短 TTL 缓存（仅 Agent 工具使用）。
+#: 一轮对话里 `folder_stats` + 多次 `probe_prompt` 会扫同一个目录；
+#: 4500 张图每次重扫要 10~30 秒，缓存能把后续调用降到 0。
+#: TTL 不宜太长：用户可能在对话期间往目录里加图，默认 60 秒。
+_FOLDER_CACHE: dict[str, tuple[float, list[Any]]] = {}
+
+
+def _cached_refs(resolved: Path) -> list[Any]:
+    """取目录索引（带短 TTL 缓存）。调用方必须先做路径沙箱校验。"""
+    key = str(resolved)
+    ttl = float(get_config().get("indexing.cache_seconds", 60))
+    now = time.time()
+    hit = _FOLDER_CACHE.get(key)
+    if hit is not None and now - hit[0] <= ttl:
+        return hit[1]
+    refs = storage.index_folder(key)
+    _FOLDER_CACHE[key] = (now, refs)
+    return refs
+
+
+@dataclass
+class ToolContext:
+    """一次 Agent 会话的工具执行上下文。"""
+
+    project_id: str
+    session_id: str = ""
+    # 已确认的 TaskSpec（供 create_task 缺省用）
+    draft_spec: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def worker_base(self) -> str:
+        return str(get_config().get("worker.internal_base", "http://127.0.0.1:9101"))
+
+
+# --------------------------------------------------------------------------- #
+# 注册表
+# --------------------------------------------------------------------------- #
+
+# 工具顺序固定，不要按需排序或过滤
+_TOOL_ORDER = (
+    "folder_stats",
+    "list_images_sample",
+    "read_annotation_file",
+    "probe_prompt",
+    "name_crop",
+    "list_tasks",
+    "get_task_status",
+    "create_task",
+    "export_dataset",
+    "ask_human",
+)
+
+
+def tool_schemas() -> list[dict[str, Any]]:
+    """返回全部工具定义（顺序稳定）。"""
+    return [
+        tool_schema(
+            "folder_stats",
+            "统计一个文件夹里有多少张图片、尺寸分布、总大小。"
+            "只读元信息，不解码像素，几万张图也能秒回。",
+            {
+                "path": {"type": "string", "description": "文件夹绝对路径"},
+                "recursive": {"type": "boolean", "description": "是否递归子目录，默认 true"},
+            },
+            required=["path"],
+        ),
+        tool_schema(
+            "list_images_sample",
+            "列出文件夹里若干张图片的相对路径，用于确认目录选对了没有。",
+            {
+                "path": {"type": "string", "description": "文件夹绝对路径"},
+                "n": {"type": "integer", "description": "抽样张数，默认 8"},
+            },
+            required=["path"],
+        ),
+        tool_schema(
+            "read_annotation_file",
+            "读取一张已标注图片的标注文件，解析出其中的类别与框。"
+            "用于「这是一张标好的示例图，把其余图片标出同类物体」这种需求。",
+            {
+                "image_path": {"type": "string", "description": "示例图片的绝对路径"},
+                "annotation_path": {
+                    "type": "string",
+                    "description": "标注文件路径；留空则在图片同目录自动寻找同名 .txt/.json/.xml",
+                },
+            },
+            required=["image_path"],
+        ),
+        tool_schema(
+            "probe_prompt",
+            "【关键】抽样试跑：用指定提示词在若干张图上跑一次 SAM3，"
+            "返回每张图的检出数、分数分布、框尺寸分布等**统计数字**，"
+            "并生成一张拼图供人查看。用于判断提示词是否有效、阈值是否合适。"
+            "成本与图片总量无关，只与抽样数有关。",
+            {
+                "prompt": {"type": "string", "description": "英文提示词，如 ship / person"},
+                "n": {"type": "integer", "description": "抽样张数，默认 12"},
+                "confidence": {"type": "number", "description": "置信度阈值，默认 0.35"},
+                "tiling": {"type": "boolean", "description": "是否启用分块放大（小目标用）"},
+            },
+            required=["prompt"],
+        ),
+        tool_schema(
+            "name_crop",
+            "给出一张图和其中一个框，让视觉模型说出框里是什么物体，"
+            "返回中英文类别名。用于从示例图推断类别。",
+            {
+                "image_path": {"type": "string", "description": "图片绝对路径"},
+                "box": {
+                    "type": "array", "items": {"type": "number"},
+                    "description": "框 [x1, y1, x2, y2]（原图像素）",
+                },
+            },
+            required=["image_path", "box"],
+        ),
+        tool_schema(
+            "list_tasks",
+            "列出本项目已有的标注任务及其进度。",
+            {"limit": {"type": "integer", "description": "最多返回几条，默认 10"}},
+        ),
+        tool_schema(
+            "get_task_status",
+            "查询某个标注任务的进度与失败原因分布。",
+            {"task_id": {"type": "string", "description": "任务 id"}},
+            required=["task_id"],
+        ),
+        tool_schema(
+            "create_task",
+            "生成一张「标注计划卡片」等用户确认。**不会立刻开工**——用户在前端点头后"
+            "任务才真正创建。调用前应先用 probe_prompt 确认提示词有效。"
+            "调用后请把「要处理多少张图、什么提示词、什么阈值」清楚地告诉用户。",
+            {
+                "prompt": {"type": "string", "description": "英文提示词"},
+                "class_name": {"type": "string", "description": "中文类别名，用于显示与导出"},
+                "confidence": {"type": "number", "description": "置信度阈值"},
+                "limit": {"type": "integer", "description": "最多处理多少张；不填则全部"},
+                "tiling": {"type": "boolean", "description": "是否启用分块放大"},
+            },
+            required=["prompt", "class_name"],
+        ),
+        tool_schema(
+            "export_dataset",
+            "把当前项目的标注导出成数据集。",
+            {
+                "format": {
+                    "type": "string",
+                    "enum": ["yolo-detect", "yolo-segment", "coco", "voc", "labelme"],
+                    "description": "导出格式",
+                },
+                "split_mode": {
+                    "type": "string",
+                    "enum": ["none", "ratios"],
+                    "description": "none=单文件夹；ratios=按比例分 train/val/test",
+                },
+                "ratios": {
+                    "type": "array", "items": {"type": "number"},
+                    "description": "train/val/test 比例，如 [0.8, 0.1, 0.1]",
+                },
+                "only_verified": {
+                    "type": "boolean",
+                    "description": "是否只导出人工确认过的标注",
+                },
+            },
+            required=["format"],
+        ),
+        tool_schema(
+            "ask_human",
+            "向用户提问并等待答复。遇到路径不明确、类别名有歧义、"
+            "或需要人在拼图上确认时使用。**调用后会话会挂起**，直到用户答复。",
+            {
+                "question": {"type": "string", "description": "要问用户的问题"},
+                "options": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "可选项，供用户点选；也可以不提供让用户自由输入",
+                },
+            },
+            required=["question"],
+        ),
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# 执行
+# --------------------------------------------------------------------------- #
+
+class ToolRegistry:
+    """把工具名映射到确定性实现。"""
+
+    def __init__(self, ctx: ToolContext):
+        self.ctx = ctx
+        self._impl = {
+            "folder_stats": self._folder_stats,
+            "list_images_sample": self._list_images_sample,
+            "read_annotation_file": self._read_annotation_file,
+            "probe_prompt": self._probe_prompt,
+            "name_crop": self._name_crop,
+            "list_tasks": self._list_tasks,
+            "get_task_status": self._get_task_status,
+            "create_task": self._create_task,
+            "export_dataset": self._export_dataset,
+            "ask_human": self._ask_human,
+        }
+
+    def schemas(self) -> list[dict[str, Any]]:
+        return tool_schemas()
+
+    def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """执行一个工具。异常被转成结构化错误，便于回灌给 LLM 让它改。"""
+        impl = self._impl.get(name)
+        if impl is None:
+            return {"ok": False, "error": f"未知工具 {name!r}",
+                    "available": sorted(self._impl)}
+        try:
+            result = impl(**arguments)
+            if isinstance(result, dict) and "ok" not in result:
+                result["ok"] = True
+            return result
+        except ToolError as exc:
+            return {"ok": False, "error": str(exc)}
+        except TypeError as exc:
+            # 参数不匹配是最常见的失败（LLM 少给/多给了字段）
+            return {"ok": False, "error": f"参数不匹配：{exc}",
+                    "hint": "请检查必填字段是否齐全"}
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("工具 %s 执行异常", name)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    # ------------------------------------------------------------------ #
+    # 查询类
+    # ------------------------------------------------------------------ #
+
+    def _folder_stats(self, path: str, recursive: bool = True) -> dict[str, Any]:
+        try:
+            resolved = storage.resolve_dir(path)
+        except storage.PathNotAllowed as exc:
+            raise ToolError(f"路径不在允许范围内：{exc}") from exc
+        except storage.PathNotFound as exc:
+            raise ToolError(str(exc)) from exc
+
+        summary = storage.folder_summary(
+            str(resolved), sample=6, refs=_cached_refs(resolved)
+        )
+        # 顺带给出「是否已经在项目里索引过」，便于判断要不要先索引
+        summary["already_indexed"] = repo.count_images(self.ctx.project_id)
+        self._remember_folder(str(resolved))
+        return summary
+
+    def _list_images_sample(self, path: str, n: int = 8) -> dict[str, Any]:
+        try:
+            resolved = storage.resolve_dir(path)
+        except (storage.PathNotAllowed, storage.PathNotFound) as exc:
+            raise ToolError(str(exc)) from exc
+        refs = _cached_refs(resolved)
+        if not refs:
+            raise ToolError(f"文件夹里没有找到图片：{path}")
+        self._remember_folder(str(resolved))
+        picked = storage.sample_refs(refs, max(1, min(int(n), 50)), seed=0)
+        return {
+            "count": len(refs),
+            "sample": [
+                {"rel_path": r.rel_path, "width": r.width, "height": r.height}
+                for r in picked
+            ],
+        }
+
+    def _remember_folder(self, path: str) -> None:
+        """把已确认的文件夹记进会话草稿。
+
+        为什么需要：`probe_prompt` 与 `create_task` 都要知道「标哪个文件夹」，
+        它们从 `ctx.draft_spec["images"]["source"]` 读。而会话刚建时 spec 是空的——
+        如果没有这一笔，模型调完 folder_stats 确认了路径，下一步探测仍会报
+        「还不知道要标注哪个文件夹」，整条链路走不下去。
+        `folder_stats` / `list_images_sample` 正是模型用来确认路径的工具，
+        所以在这里落库最自然。
+        """
+        if not self.ctx.session_id:
+            return
+        session = repo.get_session(self.ctx.session_id)
+        if session is None:
+            return
+        spec = dict(session.get("spec_json") or {})
+        images = dict(spec.get("images") or {})
+        if images.get("source") == path:
+            return
+        images["source"] = path
+        spec["images"] = images
+        repo.update_session(self.ctx.session_id, spec=spec)
+        # 同一轮 _run() 里的后续工具调用也要立刻看到，不能等下一轮读库
+        self.ctx.draft_spec = spec
+
+    def _read_annotation_file(self, image_path: str,
+                              annotation_path: str = "") -> dict[str, Any]:
+        """解析示例图的标注文件。
+
+        支持 YOLO(.txt) / COCO(.json) / LabelMe(.json) / VOC(.xml) 四种——
+        用户手上的示例图标注格式不确定，自动识别比让他指定更省事。
+        """
+        img = Path(image_path)
+        if not img.exists():
+            raise ToolError(f"图片不存在：{img}")
+        try:
+            storage.resolve_under_roots(img)
+        except storage.PathNotAllowed as exc:
+            raise ToolError(str(exc)) from exc
+
+        candidates: list[Path] = []
+        if annotation_path:
+            candidates.append(Path(annotation_path))
+        else:
+            for ext in (".txt", ".json", ".xml"):
+                candidates.append(img.with_suffix(ext))
+            candidates.append(img.parent / "annotations" / f"{img.stem}.json")
+
+        found = next((c for c in candidates if c.exists()), None)
+        if found is None:
+            return {
+                "found": False,
+                "tried": [str(c) for c in candidates],
+                "hint": "没找到标注文件。可以改用 name_crop 让视觉模型识别框内物体，"
+                        "或直接问用户类别名。",
+            }
+
+        from ..utils import imageio
+
+        width, height = imageio.image_size(img)
+        boxes = _parse_annotation(found, width, height)
+        return {
+            "found": True,
+            "annotation_path": str(found),
+            "image_size": [width, height],
+            "box_count": len(boxes),
+            "boxes": boxes[:50],
+            "hint": "这些框是**示例图自身**的坐标。跨图迁移请用类别名做文本提示，"
+                    "不要把框直接搬到别的图上（除非是同机位序列）。",
+        }
+
+    def _list_tasks(self, limit: int = 10) -> dict[str, Any]:
+        return {"tasks": repo.list_tasks(self.ctx.project_id, limit=int(limit))}
+
+    def _get_task_status(self, task_id: str) -> dict[str, Any]:
+        try:
+            return task_service.summarize(task_id)
+        except task_service.TaskError as exc:
+            raise ToolError(str(exc)) from exc
+
+    # ------------------------------------------------------------------ #
+    # 探测（最关键的一步）
+    # ------------------------------------------------------------------ #
+
+    def _probe_prompt(self, prompt: str, n: int = 12, confidence: float = 0.35,
+                      tiling: bool = False) -> dict[str, Any]:
+        """抽样试跑并把**数字**返回给模型、**拼图**留给用户看。
+
+        这是「DeepSeek 看不见图」这一约束下最重要的设计：
+        模型拿统计量做判断，人拿拼图做判断，两者互补。
+        """
+        source = (self.ctx.draft_spec.get("images") or {}).get("source")
+        if not source:
+            raise ToolError("还不知道要标注哪个文件夹。请先用 folder_stats 确认路径，"
+                            "或调用 ask_human 问用户。")
+
+        try:
+            resolved_source = storage.resolve_dir(source)
+        except (storage.PathNotAllowed, storage.PathNotFound) as exc:
+            raise ToolError(str(exc)) from exc
+        refs = _cached_refs(resolved_source)
+        if not refs:
+            raise ToolError(f"文件夹里没有图片：{source}")
+
+        n = max(1, min(int(n), 32))
+        sampled = storage.sample_refs(refs, n, seed=0)
+
+        from ..utils import imageio
+
+        per_image: list[dict[str, Any]] = []
+        sheet_items: list[tuple[str, list | None]] = []
+        errors: list[str] = []
+
+        with httpx.Client(timeout=300.0) as cli:
+            for ref in sampled:
+                try:
+                    resp = cli.post(f"{self.ctx.worker_base}/annotate", json={
+                        "image_path": str(ref.abs_path),
+                        "text": prompt,
+                        "label": prompt,
+                        "confidence": float(confidence),
+                        "tiling": {"enabled": bool(tiling)},
+                        "return_masks": True,
+                    })
+                    resp.raise_for_status()
+                    data = resp.json()
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{ref.rel_path}: {exc}")
+                    continue
+
+                dets = data.get("detections", [])
+                masks = data.get("masks", [])
+                scores = [float(d.get("score", 0)) for d in dets]
+                boxes = [d.get("bbox", [0, 0, 0, 0]) for d in dets]
+                ws = [float(b[2]) - float(b[0]) for b in boxes]
+                hs = [float(b[3]) - float(b[1]) for b in boxes]
+
+                per_image.append({
+                    "name": ref.rel_path,
+                    "count": len(dets),
+                    "score_min": round(min(scores), 3) if scores else None,
+                    "score_median": round(sorted(scores)[len(scores) // 2], 3) if scores else None,
+                    "score_max": round(max(scores), 3) if scores else None,
+                    "box_w_median": round(sorted(ws)[len(ws) // 2], 1) if ws else None,
+                    "box_h_median": round(sorted(hs)[len(hs) // 2], 1) if hs else None,
+                    "presence": data.get("presence"),
+                })
+
+                # 拼图用的检测（带上 mask，画出来才是真实效果）
+                viz = []
+                for i, d in enumerate(dets):
+                    mi = int(d.get("mask_index", -1))
+                    viz.append({
+                        "bbox": d["bbox"], "score": d.get("score", 0), "label": prompt,
+                        "mask": _decode_mask(masks[mi]) if 0 <= mi < len(masks) else None,
+                    })
+                sheet_items.append((str(ref.abs_path), viz or None))
+
+        total_det = sum(p["count"] for p in per_image)
+        zero = sum(1 for p in per_image if p["count"] == 0)
+        all_scores = [p["score_median"] for p in per_image if p["score_median"] is not None]
+
+        stats = {
+            "prompt": prompt,
+            "confidence": confidence,
+            "tiling": tiling,
+            "sampled": len(per_image),
+            "total_detections": total_det,
+            "images_with_zero_detection": zero,
+            "zero_rate": round(zero / len(per_image), 3) if per_image else None,
+            "mean_per_image": round(total_det / len(per_image), 2) if per_image else None,
+            "median_of_medians_score": (
+                round(sorted(all_scores)[len(all_scores) // 2], 3) if all_scores else None
+            ),
+            "per_image": per_image,
+        }
+
+        # 拼图：给人看的。模型看不到图，必须让用户在确认卡片里能扫一眼。
+        sheet_url = None
+        if sheet_items:
+            try:
+                safe = "".join(c if c.isalnum() else "_" for c in prompt)[:24] or "probe"
+                name = f"probe_{self.ctx.project_id}_{safe}_{len(sheet_items)}.jpg"
+                out = storage.sheet_path(name)
+                imageio.make_contact_sheet(
+                    sheet_items, out, tile=320, cols=4,
+                    title=f"探测：{prompt}（{len(sheet_items)} 张抽样，"
+                          f"阈值 {confidence}）",
+                )
+                sheet_url = f"/api/sheets/{name}"
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("生成拼图失败：%s", exc)
+                errors.append(f"拼图生成失败: {exc}")
+
+        stats["contact_sheet_url"] = sheet_url
+        stats["note"] = (
+            "拼图仅供**人**查看（当前文本模型无视觉能力）。"
+            "若 zero_rate 高且 mean_per_image 很低，通常说明提示词不对或目标太小"
+            "（后者可试 tiling=true）。"
+        )
+        if errors:
+            stats["errors"] = errors[:5]
+        return stats
+
+    # ------------------------------------------------------------------ #
+    # 视觉（依赖本地视觉栈）
+    # ------------------------------------------------------------------ #
+
+    def _name_crop(self, image_path: str, box: list[float]) -> dict[str, Any]:
+        """让视觉模型说出框里是什么。
+
+        视觉栈（Qwen3-VL）尚未接入时，明确返回「不可用 + 建议怎么做」，
+        而不是编一个名字出来——编名字会让 LLM 基于假信息继续规划。
+        """
+        cfg = get_config()
+        if not cfg.get("verify.vlm_enabled", False):
+            return {
+                "available": False,
+                "reason": "本地视觉栈（Qwen3-VL）尚未启用或未接入",
+                "suggestions": [
+                    "直接问用户类别名（用 ask_human）",
+                    "或让用户在确认卡片里填写类别名",
+                ],
+            }
+        raise ToolError("视觉栈已在配置中启用但尚未实现，请先完成 Phase 3")
+
+    # ------------------------------------------------------------------ #
+    # 动作类
+    # ------------------------------------------------------------------ #
+
+    def _create_task(self, prompt: str, class_name: str, confidence: float = 0.35,
+                     limit: int | None = None, tiling: bool = False,
+                     name_en: str = "") -> dict[str, Any]:
+        """**不直接建任务**，而是生成一张「计划确认卡片」等用户点头。
+
+        为什么：建任务是全流程里唯一有真实副作用的昂贵动作（可能跑几万张图）。
+        提示词理解偏一点，代价就是几小时的 GPU 时间和一堆要返工的标注。
+        所以这里只把将要执行的内容整理成可审阅、可编辑的形式，
+        由前端渲染成卡片（含探测拼图），用户确认后才真正执行——
+        真正的执行在 loop 的确认环节（见 agent/loop.py 的 confirm 处理）。
+        """
+        from ..schemas import TaskSpec
+
+        source = (self.ctx.draft_spec.get("images") or {}).get("source")
+        if not source:
+            raise ToolError("还不知道要标注哪个文件夹，请先用 folder_stats 确认路径，"
+                            "或用 ask_human 问用户")
+
+        spec = {
+            "intent": "annotate",
+            "project_id": self.ctx.project_id,
+            "images": {"source": source, "limit": limit} if limit else {"source": source},
+            "classes": [{"name": class_name, "name_en": name_en or prompt}],
+            "method": {
+                "type": "text_prompt",
+                "prompt": prompt,
+                "confidence": float(confidence),
+                "tiling": {"enabled": bool(tiling)},
+            },
+            "granularity": "mask+polygon",
+            "verification": {"enabled": True, "level": "basic"},
+        }
+        try:
+            validated = TaskSpec.model_validate(spec)
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(f"任务参数不合法：{exc}") from exc
+
+        # 预演：会处理多少张图（这个数字用户最需要知道，是他判断代价的依据）
+        preview: dict[str, Any] = {"summary": validated.summary()}
+        try:
+            ids = task_service.resolve_image_ids(self.ctx.project_id, validated)
+            preview["image_count"] = len(ids)
+            preview["estimated_minutes"] = _estimate_minutes(len(ids))
+        except Exception as exc:  # noqa: BLE001
+            preview["image_count_error"] = str(exc)
+
+        return {
+            "needs_confirmation": True,
+            "action": "create_task",
+            "spec": spec,
+            "preview": preview,
+            "note": "已生成计划，等待用户确认。请把要处理多少张图、用什么提示词和阈值"
+                    "清楚地告诉用户，并提醒他查看探测拼图。",
+        }
+
+    def _export_dataset(self, format: str, split_mode: str = "none",
+                        ratios: list[float] | None = None,
+                        only_verified: bool = False) -> dict[str, Any]:
+        # 导出是有副作用的动作，但产物在 data/exports 下、可重复执行，
+        # 所以这里直接做，不需要额外的人工确认环节。
+        from ..api.exports import _build_snapshot  # 复用同一套快照逻辑
+        from ..services.exporters import (
+            ExportOptions,
+            export_dataset as run_export,
+        )
+        from ..services.exporters.split import SplitOptions, assign_splits
+
+        spec = {
+            "format": format,
+            "split_mode": split_mode,
+            "ratios": ratios or [0.8, 0.1, 0.1],
+            "only_verified": only_verified,
+            "image_mode": "symlink",
+        }
+        include_empty = not only_verified
+        images, classes = _build_snapshot(
+            self.ctx.project_id, None, only_verified, include_empty
+        )
+        if not images:
+            raise ToolError("没有可导出的图片（可能还没有标注）")
+
+        split_opts = SplitOptions(
+            mode=split_mode,
+            ratios=tuple(ratios or [0.8, 0.1, 0.1]),
+            stratified=True,
+        )
+        items = [(img.image_id, [a.class_id for a in img.annotations]) for img in images]
+        split_result = assign_splits(
+            items, split_opts,
+            rel_paths={img.image_id: img.rel_path for img in images},
+        )
+        for img in images:
+            img.split = split_result.assignment.get(img.image_id, "")
+
+        out_name = storage.safe_export_name(
+            f"{self.ctx.project_id}_{format}"
+        )
+        out_dir = storage.export_dir(out_name)
+        result = run_export(
+            out_dir=out_dir, classes=classes, images=images,
+            options=ExportOptions(
+                fmt=format, split=split_opts, image_mode="symlink",
+                only_verified=only_verified, include_empty=include_empty,
+            ),
+        )
+        payload = result.to_dict()
+        payload["note"] = "导出完成。产物在 data/exports 下。"
+        return payload
+
+    def _ask_human(self, question: str, options: list[str] | None = None) -> dict[str, Any]:
+        """挂起会话等用户答复。
+
+        这里只返回一个标记，真正的「挂起」由 loop 层处理——
+        工具本身不该知道会话状态机怎么运转。
+        """
+        return {
+            # action 必须显式给出：loop.confirm() 靠它决定怎么处理这次挂起。
+            # 早先漏了这个字段，导致用户回答之后 loop 匹配不到分支、
+            # 回灌给模型的是「未知的待确认动作：None」，用户的答案被丢掉。
+            "action": "ask_human",
+            "awaiting_human": True,
+            "question": question,
+            "options": options or [],
+            "note": "会话已挂起，等待用户答复。",
+        }
+
+
+# --------------------------------------------------------------------------- #
+# 辅助
+# --------------------------------------------------------------------------- #
+
+def _estimate_minutes(n_images: int, seconds_per_image: float = 3.5) -> float:
+    """粗略估计标注耗时，用于让用户判断代价。
+
+    实测（2080 Ti / fp16 / 1280x1024）：模型加载完成后约 3~4 秒一张。
+    这是量级估计，不是承诺——开启分块放大（tiling）会按块数成倍增加，
+    多 worker 并行则相应缩短。
+    """
+    return round(n_images * seconds_per_image / 60, 1)
+
+
+def _decode_mask(rle: dict):
+    """把 worker 返回的 RLE 解码成布尔 mask（用于画拼图）。"""
+    from ..utils import rle as rle_utils
+
+    try:
+        return rle_utils.decode(rle)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _parse_annotation(path: Path, width: int, height: int) -> list[dict[str, Any]]:
+    """解析标注文件，统一成像素坐标的框列表。"""
+    boxes: list[dict[str, Any]] = []
+    suffix = path.suffix.lower()
+
+    try:
+        if suffix == ".txt":
+            # YOLO：`cls cx cy w h`（归一化）或 `cls x1 y1 x2 y2 ...`（分割）
+            for line in path.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                cls = int(float(parts[0]))
+                vals = [float(v) for v in parts[1:]]
+                if len(vals) == 4:
+                    cx, cy, w, h = vals
+                    boxes.append({
+                        "class_id": cls,
+                        "bbox": [(cx - w / 2) * width, (cy - h / 2) * height,
+                                 (cx + w / 2) * width, (cy + h / 2) * height],
+                    })
+                elif len(vals) >= 6:
+                    xs = vals[0::2]
+                    ys = vals[1::2]
+                    boxes.append({
+                        "class_id": cls,
+                        "bbox": [min(xs) * width, min(ys) * height,
+                                 max(xs) * width, max(ys) * height],
+                        "polygon_points": len(xs),
+                    })
+        elif suffix == ".json":
+            data = json.loads(path.read_text(encoding="utf-8"))
+            boxes.extend(_parse_json_annotation(data, width, height))
+        elif suffix == ".xml":
+            from xml.etree import ElementTree as ET
+
+            root = ET.parse(path).getroot()
+            for obj in root.findall("object"):
+                name = obj.findtext("name", "")
+                bb = obj.find("bndbox")
+                if bb is None:
+                    continue
+                boxes.append({
+                    "class_name": name,
+                    "bbox": [float(bb.findtext("xmin", 0)), float(bb.findtext("ymin", 0)),
+                             float(bb.findtext("xmax", 0)), float(bb.findtext("ymax", 0))],
+                })
+    except Exception as exc:  # noqa: BLE001
+        raise ToolError(f"解析标注文件失败：{exc}") from exc
+
+    return boxes
+
+
+def _parse_json_annotation(data: Any, width: int, height: int) -> list[dict[str, Any]]:
+    """COCO / LabelMe 两种 JSON 都认。"""
+    boxes: list[dict[str, Any]] = []
+
+    if isinstance(data, dict) and "shapes" in data:
+        # LabelMe
+        for sh in data["shapes"]:
+            pts = sh.get("points") or []
+            if not pts:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            boxes.append({
+                "class_name": sh.get("label", ""),
+                "bbox": [min(xs), min(ys), max(xs), max(ys)],
+                "shape_type": sh.get("shape_type", "polygon"),
+            })
+        return boxes
+
+    if isinstance(data, dict) and "annotations" in data:
+        # COCO：类别 id -> 名字
+        cats = {c["id"]: c.get("name", "") for c in data.get("categories", [])}
+        for ann in data["annotations"]:
+            b = ann.get("bbox")
+            if not b:
+                continue
+            x, y, w, h = b
+            boxes.append({
+                "class_id": ann.get("category_id"),
+                "class_name": cats.get(ann.get("category_id"), ""),
+                "bbox": [x, y, x + w, y + h],
+            })
+        return boxes
+
+    # 退一步：可能是我们自己导出的 annotation 数组
+    if isinstance(data, list):
+        for ann in data:
+            b = ann.get("bbox")
+            if b:
+                boxes.append({"class_id": ann.get("class_id"), "bbox": list(b)})
+    return boxes

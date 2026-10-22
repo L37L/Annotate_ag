@@ -1,0 +1,217 @@
+"""标注任务的状态机与创建逻辑。
+
+从 api/tasks.py 抽出来，因为**两个入口**都要用它：
+  - HTTP 路由（前端直接建任务）
+  - Agent 工具（LLM 通过 create_task 工具建任务）
+放在 service 层可以避免两边各写一份、慢慢长歪。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Sequence
+
+from .. import db
+from ..config import get_config
+from ..schemas import TaskSpec
+from . import repository as repo
+
+logger = logging.getLogger(__name__)
+
+
+class TaskError(ValueError):
+    """创建任务时的可预期错误（路径非法、图片为空、超上限等）。"""
+
+
+def max_images_per_task() -> int:
+    """单任务图片数上限。
+
+    存在的意义是防误操作：Agent 把路径理解错、或用户说了「标注这个盘」，
+    没有上限就会把整块盘扫一遍。
+    """
+    return int(get_config().get("tasks.max_images_per_task", 200000))
+
+
+def resolve_image_ids(project_id: str, spec: TaskSpec) -> list[int]:
+    """按 spec 找出要处理的图片 id。
+
+    如果指定了 source 目录而库里还没索引过，会先索引一次——
+    用户直接说「标注 /path 里的船」时不应该要求他先去点一次「索引」。
+    """
+    if spec.images and spec.images.source:
+        from . import storage
+
+        before = repo.count_images(project_id)
+        try:
+            refs = storage.index_folder(spec.images.source)
+        except storage.PathNotAllowed as exc:
+            raise TaskError(str(exc)) from exc
+        except storage.PathNotFound as exc:
+            raise TaskError(str(exc)) from exc
+
+        repo.upsert_images(project_id, refs)
+        if before == 0:
+            logger.info("按 TaskSpec 自动索引了 %d 张图", len(refs))
+
+    rows = repo.list_images(project_id, limit=max_images_per_task())
+    ids = [int(r["id"]) for r in rows]
+
+    if spec.images and spec.images.limit:
+        ids = ids[: int(spec.images.limit)]
+    return ids
+
+
+def create_annotation_task(
+    project_id: str,
+    spec: TaskSpec | dict[str, Any],
+    *,
+    name: str = "",
+    image_ids: Sequence[int] | None = None,
+    ensure_classes: bool = True,
+) -> dict[str, Any]:
+    """建任务并为每张图拆一个作业。
+
+    Raises:
+        TaskError: 项目不存在、spec 非法、图片为空或超上限。
+    """
+    project = repo.get_project(project_id)
+    if project is None:
+        raise TaskError(f"项目不存在：{project_id}")
+
+    if isinstance(spec, dict):
+        try:
+            spec = TaskSpec.model_validate({**spec, "project_id": project_id})
+        except Exception as exc:  # noqa: BLE001
+            raise TaskError(f"TaskSpec 校验失败：{exc}") from exc
+
+    if not spec.classes and spec.intent != "export_only":
+        raise TaskError("TaskSpec 里至少要有一个类别")
+
+    ids = list(image_ids) if image_ids else (
+        list(spec.images.image_ids) if spec.images and spec.images.image_ids else None
+    )
+    if not ids:
+        ids = resolve_image_ids(project_id, spec)
+
+    if not ids:
+        raise TaskError(
+            "没有匹配到任何图片。请检查图片目录路径是否正确、"
+            "以及该目录下是否确实有图片。"
+        )
+
+    limit = max_images_per_task()
+    if len(ids) > limit:
+        raise TaskError(
+            f"图片数 {len(ids)} 超过单任务上限 {limit}。"
+            f"请分批处理，或调大 configs/default.yaml 的 tasks.max_images_per_task。"
+        )
+
+    if ensure_classes:
+        # 类别可能来自 LLM 生成的新名字，先落库，后续结果才有类别可挂
+        for c in spec.classes:
+            repo.find_or_create_class(project_id, name=c.name, name_en=c.name_en)
+
+    task = repo.create_task(
+        project_id=project_id,
+        spec=spec.model_dump(mode="json"),
+        name=name or "、".join(c.name for c in spec.classes) or "标注任务",
+        image_ids=ids,
+    )
+    db.emit_event("task_created", {"task_id": task["id"], "total": len(ids)},
+                  task_id=task["id"])
+    return task
+
+
+def task_status(task_id: str) -> dict[str, Any] | None:
+    """任务详情 + 进度；若所有作业都结束则顺手把任务收尾。"""
+    task = repo.get_task(task_id)
+    if task is None:
+        return None
+    task["progress"] = repo.task_progress(task_id)
+    if task["state"] in ("pending", "running"):
+        maybe_finish(task_id)
+        task = repo.get_task(task_id)
+        task["progress"] = repo.task_progress(task_id)
+    return task
+
+
+def maybe_finish(task_id: str) -> None:
+    """所有作业都结束时把任务置为完成。
+
+    放在这里而不是 worker 里：worker 可能中途消失，任务状态最终要由
+    持有队列的一方判定，否则会出现「任务永远显示 running」。
+    """
+    p = repo.task_progress(task_id)
+    if not p["total"] or p["done"] + p["failed"] < p["total"]:
+        return
+    repo.update_task(
+        task_id,
+        state="done" if p["failed"] == 0 else "partial",
+        done=p["done"], failed=p["failed"], finished_at=db.now(),
+    )
+    db.emit_event("task_finished", p, task_id=task_id)
+
+
+def cancel_task(task_id: str) -> dict[str, Any]:
+    """取消任务：已认领的作业会跑完当前那张图，未认领的直接作废。"""
+    task = repo.get_task(task_id)
+    if task is None:
+        raise TaskError(f"任务不存在：{task_id}")
+
+    with db.transaction() as conn:
+        cur = conn.execute(
+            "UPDATE job SET state = 'failed', error = 'cancelled', updated_at = ? "
+            "WHERE task_id = ? AND state = 'queued'",
+            (db.now(), task_id),
+        )
+        cancelled = cur.rowcount
+
+    repo.update_task(task_id, state="cancelled", finished_at=db.now(), error="用户取消")
+    db.emit_event("task_cancelled", {"cancelled": cancelled}, task_id=task_id)
+    return {"cancelled": cancelled}
+
+
+def retry_failed(task_id: str) -> dict[str, Any]:
+    """重跑失败的作业。"""
+    if repo.get_task(task_id) is None:
+        raise TaskError(f"任务不存在：{task_id}")
+    n = repo.reset_failed_jobs(task_id)
+    repo.update_task(task_id, state="running", finished_at=None, error="")
+    return {"requeued": n}
+
+
+def summarize(task_id: str) -> dict[str, Any]:
+    """给 Agent 汇报用的紧凑摘要（**只有数字，没有图**）。
+
+    DeepSeek 看不到图，所以汇报里必须是它能用来推理的定量信息：
+    进度、失败数、可能的失败原因分布。
+    """
+    task = repo.get_task(task_id)
+    if task is None:
+        raise TaskError(f"任务不存在：{task_id}")
+    p = repo.task_progress(task_id)
+
+    failed_jobs = repo.jobs_for_task(task_id, state="failed")
+    reasons: dict[str, int] = {}
+    for j in failed_jobs:
+        key = (j.get("error") or "未知")[:80]
+        reasons[key] = reasons.get(key, 0) + 1
+
+    spec = task.get("spec_json") or {}
+    method = spec.get("method") or {}
+    classes = [c.get("name") for c in (spec.get("classes") or [])]
+
+    return {
+        "task_id": task_id,
+        "state": task["state"],
+        "classes": classes,
+        "prompt": method.get("prompt"),
+        "confidence": method.get("confidence"),
+        "progress": p,
+        "percent": round((p["done"] + p["failed"]) / p["total"] * 100, 1) if p["total"] else 0.0,
+        "failure_reasons": reasons,
+        "elapsed_seconds": (
+            round((task.get("finished_at") or db.now()) - (task.get("started_at") or 0), 1)
+            if task.get("started_at") else None
+        ),
+    }
