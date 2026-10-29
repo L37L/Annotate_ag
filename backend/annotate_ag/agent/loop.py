@@ -179,13 +179,27 @@ class AgentLoop:
 
                 # 工具要求人工介入 → 落库 + 挂起
                 if result.get("needs_confirmation") or result.get("awaiting_human"):
+                    # 探测和建任务常常不在同一轮：Agent 探完先问用户「框对不对」，
+                    # 用户下一条消息才触发 create_task。此时本轮局部变量是空的，
+                    # 要从已落库的工具消息里找回最近一次探测，否则确认卡片没有拼图。
+                    sheet_url, sheet_stats = probe_sheet, probe_stats
+                    if sheet_url is None or sheet_stats is None:
+                        spec = result.get("spec") or {}
+                        want_prompt = str(
+                            (spec.get("method") or {}).get("prompt") or ""
+                        )
+                        found_url, found_stats = self._latest_probe(want_prompt)
+                        if sheet_url is None:
+                            sheet_url = found_url
+                        if sheet_stats is None:
+                            sheet_stats = found_stats
                     pending = {
                         **result,
                         "tool_call_id": tc.id,
                         "tool_name": tc.name,
                         # 让确认卡片能显示探测拼图与统计（模型看不到，人能看到）
-                        "probe_sheet_url": probe_sheet,
-                        "probe_stats": probe_stats,
+                        "probe_sheet_url": sheet_url,
+                        "probe_stats": sheet_stats,
                     }
                     repo.update_session(
                         self.session_id, state="awaiting_confirm", pending=pending
@@ -261,6 +275,39 @@ class AgentLoop:
     # ------------------------------------------------------------------ #
     # 消息组装
     # ------------------------------------------------------------------ #
+
+    def _latest_probe(self, prompt: str = "") -> tuple[str | None, dict[str, Any] | None]:
+        """从已落库的工具消息里找回最近一次探测结果。
+
+        `probe_sheet` / `probe_stats` 只是 `_run()` 的局部变量，只在
+        「探测 + create_task 同一轮」时有值。而 Agent 更常见的流程是：先探测，
+        再用文字问用户「框对不对」，用户下一条消息才触发建任务——这时本轮
+        变量为空，确认卡片就丢了拼图。工具消息本来就落库了，直接按时间倒序
+        找最近一次 probe_prompt 即可。
+
+        `prompt` 非空时只认同一个提示词的探测，避免会话中途换目标后把旧拼图
+        贴到新计划上；找不到匹配的就返回空，让卡片保持无图也不误导。
+        """
+        rows = db.query_all(
+            "SELECT content FROM agent_message "
+            "WHERE session_id = ? AND role = 'tool' AND name = 'probe_prompt' "
+            "ORDER BY id DESC LIMIT 20",
+            (self.session_id,),
+        )
+        for row in rows:
+            try:
+                payload = json.loads(row["content"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            url = payload.get("contact_sheet_url")
+            if not (isinstance(url, str) and url):
+                continue
+            if prompt and str(payload.get("prompt") or "") != prompt:
+                continue
+            return url, payload
+        return None, None
 
     def _build_messages(self) -> list[dict[str, Any]]:
         """把库里的对话还原成 OpenAI 兼容消息。
