@@ -37,7 +37,10 @@ class ReplaceIn(BaseModel):
     """
 
     annotations: list[AnnotationIn]
-    expected_version: int | None = None    # 可选：整图版本号（用最大的标注版本）
+    # 可选：整图内容指纹（打开图片时拿到，保存时带回）。
+    # 比 expected_version 可靠——任务写入/人工修改都会改变指纹。
+    expected_fingerprint: str | None = None
+    expected_version: int | None = None    # 兼容旧客户端
 
 
 class PatchIn(BaseModel):
@@ -74,6 +77,8 @@ def get_annotations(image_id: int) -> dict:
         "annotations": anns,
         "masks": masks,
         "classes": list(classes.values()),
+        # 保存时带回，用于检测「打开之后被任务/其他操作改过」
+        "fingerprint": repo.annotations_fingerprint(image_id),
     }
 
 
@@ -84,7 +89,14 @@ def replace_annotations(image_id: int, body: ReplaceIn) -> dict:
     if img is None:
         raise HTTPException(status_code=404, detail="图片不存在")
 
-    # 版本冲突检测：前端提交时带上它看到的版本，若期间被 Agent 改过就拒绝
+    # 内容指纹优先；expected_version 保留给旧客户端
+    current_fp = repo.annotations_fingerprint(image_id)
+    if body.expected_fingerprint is not None and body.expected_fingerprint != current_fp:
+        raise HTTPException(
+            status_code=409,
+            detail="标注已被其他操作修改（任务/Agent/另一个窗口）。"
+                   "请重新加载本图后再保存，避免覆盖新结果。",
+        )
     if body.expected_version is not None:
         current = repo.list_annotations(image_id)
         current_max = max((a["version"] for a in current), default=0)
@@ -112,12 +124,22 @@ def replace_annotations(image_id: int, body: ReplaceIn) -> dict:
             "model": a.model, "prompt": a.prompt,
         })
 
+    # 内容完全没变：不软删重建、不重写 mask、不清复核队列
+    if repo.annotations_equal(image_id, items):
+        return {
+            "ok": True, "count": len(items), "unchanged": True,
+            "fingerprint": current_fp,
+        }
+
     n = repo.replace_annotations(image_id, items)
 
-    # 人工编辑过的图不再需要复核
+    # 只有真的改动了标注，才把这张图的待复核项标为已修正
     repo.resolve_pending_reviews(image_id)
 
-    return {"ok": True, "count": n}
+    return {
+        "ok": True, "count": n, "unchanged": False,
+        "fingerprint": repo.annotations_fingerprint(image_id),
+    }
 
 
 @router.patch("/annotations/{annotation_id}")

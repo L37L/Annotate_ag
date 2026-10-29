@@ -196,36 +196,113 @@ class JobPuller(threading.Thread):
 
         task_spec = TaskSpec.model_validate(spec)
         method = task_spec.method
-        prompt = task_spec.resolved_prompt()
-        if not prompt:
-            raise ValueError("TaskSpec 没有可用的提示词")
+        if not task_spec.classes:
+            raise ValueError("TaskSpec 没有类别")
 
         image = load_image_rgb(image_path)
         width, height = image.size
 
         adapter = self.runtime.get("sam3")
+        precision = getattr(method, "precision", "standard")
+        refine_crops = 12 if precision == "precise" else 0
+        smooth_level = method.smooth_level
+        max_points = method.max_polygon_points
+        if precision == "precise":
+            # 精确模式优先保留边缘：默认的 medium 平滑会把锯齿磨圆
+            if smooth_level == "medium":
+                smooth_level = "low"
+            max_points = max(max_points, 400)
+
+        # 单类别保持原有语义（method.prompt 可覆盖类别的提示词）；
+        # 多类别则每个类别用自己的 name_en/synonyms 各跑一次，结果带上类别名。
+        if len(task_spec.classes) == 1:
+            cls = task_spec.classes[0]
+            plans = [(cls, task_spec.resolved_prompt(), task_spec.prompt_variants())]
+        else:
+            plans = []
+            for cls in task_spec.classes:
+                terms = cls.prompt_terms()
+                plans.append((cls, terms[0] if terms else cls.name, terms))
+
+        # 多类别时复用 backbone 编码：每个类别都要跑 decoder，但没有必要
+        # 重复跑几百毫秒的 image encoder。单类别仍不占缓存，避免挤掉交互式缓存。
+        job_cache_key = f"{image_path}#job" if len(plans) > 1 else None
+
+        all_records: list[dict[str, Any]] = []
+        all_rles: list[dict] = []
+        presence: float | None = None
+        times: dict[str, Any] = {"classes": {}}
+        t0 = time.time()
+
         with self.runtime.inference(), self.runtime.oom_guard():
-            dets, times = annotate_image(
-                adapter,
-                image,
-                text=prompt,
-                confidence=method.confidence,
-                label=prompt,
-                cache_key=None,  # 批量任务不走特征缓存，避免把缓存冲掉
-                tiling=method.tiling.model_dump(),
-                nms_iou=method.nms_iou,
-            )
+            for cls, prompt, variants in plans:
+                if not prompt:
+                    raise ValueError(f"类别 {cls.name!r} 没有可用的提示词")
+                tried_prompts: list[str] = [prompt]
+                dets: list = []
+                class_times: dict[str, Any] = {}
+                dets, class_times = annotate_image(
+                    adapter,
+                    image,
+                    text=prompt,
+                    confidence=method.confidence,
+                    label=prompt,
+                    cache_key=job_cache_key,
+                    tiling=method.tiling.model_dump(),
+                    nms_iou=method.nms_iou,
+                    nms_containment=method.nms_containment,
+                    precision=precision,
+                    refine_crop_count=refine_crops,
+                )
+                # 零检出时用同义词兜底：只在这一张图上多跑，成本可控。
+                if not dets and len(variants) > 1:
+                    for alt in variants[1:]:
+                        tried_prompts.append(alt)
+                        dets, alt_times = annotate_image(
+                            adapter,
+                            image,
+                            text=alt,
+                            confidence=method.confidence,
+                            label=alt,
+                            cache_key=job_cache_key,
+                            tiling=method.tiling.model_dump(),
+                            nms_iou=method.nms_iou,
+                            nms_containment=method.nms_containment,
+                            precision=precision,
+                            refine_crop_count=refine_crops,
+                        )
+                        class_times = {**alt_times, "fallback_of": prompt}
+                        if dets:
+                            prompt = alt
+                            break
 
-        records, rles = serialize_detections(
-            dets, width=width, height=height,
-            smooth_level=method.smooth_level,
-            max_points=method.max_polygon_points,
-        )
-        presence = next((d.presence for d in dets if d.presence is not None), None)
+                records, rles = serialize_detections(
+                    dets, width=width, height=height,
+                    smooth_level=smooth_level,
+                    max_points=max_points,
+                )
+                base = len(all_rles)
+                for rec in records:
+                    rec["class_name"] = cls.name
+                    mi = int(rec.get("mask_index", -1))
+                    if mi >= 0:
+                        rec["mask_index"] = base + mi
+                all_records.extend(records)
+                all_rles.extend(rles)
+                if presence is None:
+                    presence = next(
+                        (d.presence for d in dets if d.presence is not None), None
+                    )
+                class_times["prompt_variants_tried"] = tried_prompts
+                class_times["precision"] = precision
+                class_times["detections"] = len(records)
+                times["classes"][cls.name] = class_times
 
+        times["total"] = round(time.time() - t0, 3)
+        times["precision"] = precision
         return {
-            "detections": records,
-            "masks": rles,
+            "detections": all_records,
+            "masks": all_rles,
             "presence": presence,
             "timings": times,
         }

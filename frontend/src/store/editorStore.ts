@@ -4,7 +4,7 @@ import { api, errorText } from '../api/client'
 import type { ClassLabel, EditAnnotation, ImageRow, Rle } from '../api/types'
 import { nextUid } from '../utils/format'
 
-export type ToolMode = 'select' | 'box' | 'polygon' | 'point'
+export type ToolMode = 'select' | 'box' | 'polygon' | 'point' | 'prompt_box'
 
 /** 撤销栈深度上限。标注一张图的操作量不大，50 步足够且不会吃内存。 */
 const HISTORY_LIMIT = 50
@@ -16,6 +16,8 @@ interface EditorState {
   classes: ClassLabel[]
   annotations: EditAnnotation[]
   masks: Rle[]
+  /** 打开图片时的标注内容指纹，保存时带回做并发校验 */
+  fingerprint: string
 
   /** 选中的标注 uid 集合 */
   selected: string[]
@@ -73,7 +75,12 @@ interface EditorState {
   redo: () => void
 
   // ---- 持久化 ----
-  save: () => Promise<boolean>
+  /**
+   * 保存当前图。
+   * @param reload 是否在保存后回读标注（拿新 id/版本号）。默认 true；
+   *   切换图片前可以传 false——马上要换图了，回读当前图是浪费一次往返。
+   */
+  save: (reload?: boolean) => Promise<boolean>
 }
 
 function snapshot(state: EditorState): EditAnnotation[] {
@@ -92,6 +99,7 @@ export const useEditor = create<EditorState>((set, get) => ({
   classes: [],
   annotations: [],
   masks: [],
+  fingerprint: '',
   selected: [],
   tool: 'select',
   activeClassId: null,
@@ -135,7 +143,10 @@ export const useEditor = create<EditorState>((set, get) => ({
           maskIndex: a.mask_index,
           score: a.score,
           source: a.source,
+          version: a.version,
+          dirty: false,
         })),
+        fingerprint: data.fingerprint ?? '',
         selected: [],
         dirty: false,
         past: [],
@@ -187,7 +198,9 @@ export const useEditor = create<EditorState>((set, get) => ({
   appendPolygonPoint: (uid, point) =>
     set((s) => ({
       annotations: s.annotations.map((a) =>
-        a.uid === uid ? { ...a, polygon: [...a.polygon, point] } : a,
+        a.uid === uid
+          ? { ...a, polygon: [...a.polygon, point], dirty: true }
+          : a,
       ),
       dirty: true,
     })),
@@ -215,14 +228,18 @@ export const useEditor = create<EditorState>((set, get) => ({
     set((s) => ({
       past: [...s.past, snapshot(s)].slice(-HISTORY_LIMIT),
       future: [],
-      annotations: s.annotations.map((a) => (a.uid === uid ? { ...a, ...patch } : a)),
+      annotations: s.annotations.map((a) =>
+        a.uid === uid ? { ...a, ...patch, dirty: true } : a,
+      ),
       dirty: true,
     })),
 
   updateAnnotationLive: (uid, patch) =>
     set((s) => ({
       // 刻意不动 past：连续拖拽期间的每一步都不该成为独立的撤销点
-      annotations: s.annotations.map((a) => (a.uid === uid ? { ...a, ...patch } : a)),
+      annotations: s.annotations.map((a) =>
+        a.uid === uid ? { ...a, ...patch, dirty: true } : a,
+      ),
       dirty: true,
     })),
 
@@ -272,7 +289,9 @@ export const useEditor = create<EditorState>((set, get) => ({
       future: [],
       // 只改选中的；没选中就全改
       annotations: s.annotations.map((a) =>
-        s.selected.length === 0 || s.selected.includes(a.uid) ? { ...a, classId } : a,
+        s.selected.length === 0 || s.selected.includes(a.uid)
+          ? { ...a, classId, dirty: true }
+          : a,
       ),
       dirty: true,
     })),
@@ -307,25 +326,36 @@ export const useEditor = create<EditorState>((set, get) => ({
 
   // ------------------------------------------------------------------ //
 
-  save: async () => {
-    const { imageId, annotations } = get()
+  save: async (reload = true) => {
+    const { imageId, annotations, fingerprint } = get()
     if (imageId == null) return false
     set({ saving: true, error: '' })
     try {
-      await api.replaceAnnotations(imageId, {
+      const r = await api.replaceAnnotations(imageId, {
         annotations: annotations.map((a) => ({
           class_id: a.classId,
           bbox: a.bbox,
           polygon: a.polygon,
           mask_index: a.maskIndex,
           score: a.score,
-          // 人工在画布上改过的一律标 manual——这是导出时「只要已确认」
-          // 那类筛选的依据，也是复核队列判断的依据
-          source: a.source === 'auto' ? 'edited' : 'manual',
+          // 只把「真正被用户改过」的 auto/verified 降级为 edited。
+          // 没动过的保持原来源，避免一次保存把整图的来源统计洗成 manual。
+          source:
+            a.source === 'auto'
+              ? (a.dirty ? 'edited' : 'auto')
+              : a.source === 'verified'
+                ? (a.dirty ? 'edited' : 'verified')
+                : a.source,
         })),
+        expected_fingerprint: fingerprint || null,
       })
-      // 重新拉一次拿到后端的新 id / 版本号，避免后续保存撞乐观锁
-      await get().loadImage(imageId)
+      // 重新拉一次拿到后端的新 id / 版本号 / 指纹。
+      // 切换图片时调用方会传 false：马上要换图，这次回读没有意义。
+      if (reload) {
+        await get().loadImage(imageId)
+      } else if (r.fingerprint) {
+        set({ fingerprint: r.fingerprint })
+      }
       set({ saving: false, dirty: false })
       return true
     } catch (err) {

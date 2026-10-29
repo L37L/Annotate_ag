@@ -18,6 +18,7 @@ export default function ReviewPage() {
   const nav = useNavigate()
 
   const [items, setItems] = useState<ReviewItem[]>([])
+  const [counts, setCounts] = useState<Record<string, number>>({})
   const [index, setIndex] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -27,6 +28,7 @@ export default function ReviewPage() {
     try {
       const data = await api.listReview(projectId, 'pending', 500)
       setItems(data.items)
+      setCounts(data.counts ?? {})
       setIndex(0)
       setError('')
     } catch (e) {
@@ -46,10 +48,12 @@ export default function ReviewPage() {
     async (state: 'accepted' | 'fixed' | 'ignored') => {
       if (!current) return
       try {
-        await api.resolveReview(current.id, state)
+        const res = await api.resolveReview(current.id, state)
         // 本地先移除，避免等一次完整重载——复核时节奏很重要
         setItems((prev) => prev.filter((i) => i.id !== current.id))
         setIndex((i) => Math.min(i, Math.max(0, items.length - 2)))
+        // 后端已同步图片状态，这里把最新计数带回来，返回工作台时数字一致
+        setCounts(res.counts ?? {})
       } catch (e) {
         setError(errorText(e))
       }
@@ -89,7 +93,35 @@ export default function ReviewPage() {
             剩余 <strong>{items.length}</strong> 项 · 快捷键：A 接受 · I 忽略 · F 去修改 · ←/→ 切换
           </p>
         </div>
+        <div className="review-head-actions">
+          <span className="chip">待复核 {counts.pending ?? items.length}</span>
+          <span className="chip">已接受 {counts.accepted ?? 0}</span>
+          <span className="chip">已修正 {counts.fixed ?? 0}</span>
+          <span className="chip">已忽略 {counts.ignored ?? 0}</span>
+          <button type="button" className="btn-ghost tiny" onClick={() => void load()}>
+            刷新
+          </button>
+        </div>
       </header>
+
+      <details className="review-help">
+        <summary>复核队列是做什么的？</summary>
+        <ul>
+          <li>
+            系统会自动把「模型不太确定」的图挑进来：低置信目标、极小目标、
+            异常长宽比、零检出、概念存在性低等。每项的分数与原因都在右侧列出。
+          </li>
+          <li>
+            <strong>接受 (A)</strong>：保留自动标注，把这张图标记为「已确认」。
+            <strong>忽略 (I)</strong>：保留标注，但不再提示。
+          </li>
+          <li>
+            <strong>去修改 (F)</strong>：回到工作台直接打开这张图手工调整；
+            保存后该图的待复核项会自动标记为「已修正」。
+          </li>
+          <li>复核只改变状态，不会修改标注本身；清空队列不代表标注质量自动变好。</li>
+        </ul>
+      </details>
 
       {error && <div className="err">{error}</div>}
 

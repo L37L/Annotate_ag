@@ -1,12 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 
-import { api, errorText } from '../api/client'
-import type { AgentMessage, AgentPending, AgentSession, ProbeStats } from '../api/types'
+import { ApiError, api, errorText } from '../api/client'
+import type {
+  AgentMessage,
+  AgentPending,
+  AgentSession,
+  ProbeStats,
+  Task,
+  TaskSummary,
+} from '../api/types'
 
 export interface AgentPanelProps {
   projectId: string
   /** 任务创建后通知外层刷新任务列表 */
   onTaskCreated?: (taskId: string) => void
+  /** 在中央图片区打开拼图（不跳新页面） */
+  onOpenSheet?: (url: string) => void
+  /** 丢弃/重跑等操作后让工作台刷新图片与标注 */
+  onDataChanged?: () => void
 }
 
 interface RestoredSession {
@@ -26,6 +38,56 @@ interface RestoredSession {
  */
 const restoreCache = new Map<string, Promise<RestoredSession>>()
 
+/**
+ * 已经答过的 pending（按 tool_call_id）。
+ *
+ * 服务端在确认请求处理期间可能仍返回旧 pending（慢请求）或历史 pending
+ * 没清干净，前端就会出现「明明点了选项，卡片又回来了」。把答过的 id 记下来，
+ * 只有**新的** tool_call_id 才允许弹出新卡片。
+ * 存在 sessionStorage：切页签/短暂刷新后仍然有效。
+ */
+function answeredKey(sessionId: string): string {
+  return `annotate.agent.answered.${sessionId}`
+}
+
+function loadAnswered(sessionId: string): Set<string> {
+  try {
+    const raw = window.sessionStorage.getItem(answeredKey(sessionId))
+    const list = raw ? (JSON.parse(raw) as unknown) : []
+    return new Set(Array.isArray(list) ? list.map(String) : [])
+  } catch {
+    return new Set()
+  }
+}
+
+function saveAnswered(sessionId: string, ids: Set<string>): void {
+  try {
+    window.sessionStorage.setItem(answeredKey(sessionId), JSON.stringify([...ids]))
+  } catch {
+    /* 隐私模式忽略 */
+  }
+}
+
+const DISMISSED_TASKS_KEY = 'annotate.agent.dismissedTasks'
+
+function loadDismissedTasks(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_TASKS_KEY)
+    const list = raw ? (JSON.parse(raw) as unknown) : []
+    return new Set(Array.isArray(list) ? list.map(String) : [])
+  } catch {
+    return new Set()
+  }
+}
+
+function saveDismissedTasks(ids: Set<string>): void {
+  try {
+    window.localStorage.setItem(DISMISSED_TASKS_KEY, JSON.stringify([...ids]))
+  } catch {
+    /* 隐私模式忽略 */
+  }
+}
+
 function restoreSession(projectId: string): Promise<RestoredSession> {
   const cached = restoreCache.get(projectId)
   if (cached) return cached
@@ -39,7 +101,11 @@ function restoreSession(projectId: string): Promise<RestoredSession> {
       return {
         session: data.session,
         messages: data.messages,
-        pending: (data.pending as AgentPending | null) ?? null,
+        // 只有会话确实处于等待确认状态时才恢复卡片，避免陈旧 pending 残留
+        pending:
+          data.session.state === 'awaiting_confirm'
+            ? ((data.pending as AgentPending | null) ?? null)
+            : null,
       }
     }
     const { session } = await api.createSession(projectId)
@@ -62,18 +128,70 @@ function restoreSession(projectId: string): Promise<RestoredSession> {
  * 两者互补，缺一不可——只给模型数字会漏掉「框错了但分数很高」这类错误，
  * 只给人图则模型无法自动调参。
  */
-export default function AgentPanel({ projectId, onTaskCreated }: AgentPanelProps) {
+export default function AgentPanel({
+  projectId,
+  onTaskCreated,
+  onOpenSheet,
+  onDataChanged,
+}: AgentPanelProps) {
+  const nav = useNavigate()
   const [session, setSession] = useState<AgentSession | null>(null)
   const [messages, setMessages] = useState<AgentMessage[]>([])
   const [pending, setPending] = useState<AgentPending | null>(null)
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
+  const [stopping, setStopping] = useState(false)
   const [error, setError] = useState('')
   const [available, setAvailable] = useState<boolean | null>(null)
   const [healthNote, setHealthNote] = useState('')
   const [elapsed, setElapsed] = useState(0)
+  // 当前会话关联的任务：用于在小批量任务完成后展示结果与下一步选项
+  const [taskId, setTaskId] = useState<string | null>(null)
+  const [taskInfo, setTaskInfo] = useState<Task | null>(null)
+  const [taskSummary, setTaskSummary] = useState<TaskSummary | null>(null)
+  // 选项卡片可以收起；新的 pending / 新任务出现时自动展开
+  const [pendingCollapsed, setPendingCollapsed] = useState(false)
+  const [taskCollapsed, setTaskCollapsed] = useState(false)
+  // 用户主动关闭过的任务结果卡；持久化，避免每次打开项目都重新弹出旧任务
+  const [taskDismissed, setTaskDismissed] = useState(false)
 
   const listRef = useRef<HTMLDivElement | null>(null)
+  const answeredRef = useRef<Set<string>>(new Set())
+  const answeredSessionRef = useRef<string>('')
+  // Workspace 传的是内联函数，直接放进 effect 依赖会每帧重启轮询；
+  // 用 ref 保存最新回调，任务结束时只调一次。
+  const onDataChangedRef = useRef(onDataChanged)
+  useEffect(() => {
+    onDataChangedRef.current = onDataChanged
+  }, [onDataChanged])
+
+  const isAnswered = useCallback(
+    (p: AgentPending | null | undefined): boolean =>
+      Boolean(p?.tool_call_id && answeredRef.current.has(p.tool_call_id)),
+    [],
+  )
+
+  /** 只展示「没答过」的 pending；已答过的一律不弹。 */
+  const applyPending = useCallback(
+    (p: AgentPending | null | undefined) => {
+      setPending(p && !isAnswered(p) ? p : null)
+    },
+    [isAnswered],
+  )
+
+  const markAnswered = useCallback((p: AgentPending | null | undefined) => {
+    const sid = answeredSessionRef.current
+    if (!p?.tool_call_id || !sid) return
+    answeredRef.current.add(p.tool_call_id)
+    saveAnswered(sid, answeredRef.current)
+  }, [])
+
+  const unmarkAnswered = useCallback((p: AgentPending | null | undefined) => {
+    const sid = answeredSessionRef.current
+    if (!p?.tool_call_id || !sid) return
+    answeredRef.current.delete(p.tool_call_id)
+    saveAnswered(sid, answeredRef.current)
+  }, [])
 
   // ---- 初始化：健康检查 + 恢复（或新建）会话 ----
   useEffect(() => {
@@ -96,9 +214,12 @@ export default function AgentPanel({ projectId, onTaskCreated }: AgentPanelProps
       try {
         const restored = await restoreSession(projectId)
         if (cancelled) return
+        answeredSessionRef.current = restored.session.id
+        answeredRef.current = loadAnswered(restored.session.id)
         setSession(restored.session)
         setMessages(restored.messages)
-        setPending(restored.pending)
+        applyPending(restored.pending)
+        setTaskId(restored.session.task_id ?? null)
       } catch (e) {
         if (!cancelled) setError(errorText(e))
       }
@@ -106,7 +227,7 @@ export default function AgentPanel({ projectId, onTaskCreated }: AgentPanelProps
     return () => {
       cancelled = true
     }
-  }, [projectId])
+  }, [applyPending, projectId])
 
   // ---- 处理中计时：让“正在处理”看起来是活的，而不是卡死 ----
   useEffect(() => {
@@ -123,25 +244,89 @@ export default function AgentPanel({ projectId, onTaskCreated }: AgentPanelProps
     return () => window.clearInterval(timer)
   }, [busy])
 
+  useEffect(() => {
+    setPendingCollapsed(false)
+  }, [pending?.tool_call_id])
+
+  useEffect(() => {
+    setTaskCollapsed(false)
+    setTaskDismissed(taskId ? loadDismissedTasks().has(taskId) : false)
+  }, [taskId])
+
+  // ---- 小批量任务轮询：完成后取结果统计 ----
+  useEffect(() => {
+    if (!taskId) {
+      setTaskInfo(null)
+      setTaskSummary(null)
+      return
+    }
+    let cancelled = false
+    let timer: number | null = null
+    // 只有本次面板里真正观察到「运行 → 结束」才触发工作台刷新；
+    // 恢复一个几天前的已完成任务时不该无端重载当前图片。
+    let sawRunning = false
+
+    const tick = async () => {
+      try {
+        const { task } = await api.getTask(taskId)
+        if (cancelled) return
+        setTaskInfo(task)
+        if (['pending', 'running'].includes(task.state)) sawRunning = true
+        if (['done', 'partial', 'failed', 'cancelled'].includes(task.state)) {
+          try {
+            const { summary } = await api.taskSummary(taskId)
+            if (!cancelled) setTaskSummary(summary)
+          } catch {
+            /* 统计失败不影响任务状态展示 */
+          }
+          if (!cancelled && sawRunning) {
+            // 任务刚结束时刷新当前图和网格状态（工作台会在 dirty 时跳过回读）
+            onDataChangedRef.current?.()
+          }
+          return
+        }
+      } catch {
+        /* 轮询期间的瞬时错误忽略，下一轮再试 */
+      }
+      if (!cancelled) timer = window.setTimeout(() => void tick(), 2000)
+    }
+
+    void tick()
+    return () => {
+      cancelled = true
+      if (timer != null) window.clearTimeout(timer)
+    }
+  }, [taskId])
+
   const refresh = useCallback(async () => {
     if (!session) return
     const data = await api.getSession(session.id)
     setMessages(data.messages)
-    setPending(data.pending)
+    applyPending(
+      data.session.state === 'awaiting_confirm'
+        ? ((data.pending as AgentPending | null) ?? null)
+        : null,
+    )
     setSession(data.session)
-  }, [session])
+    if (data.session.task_id) setTaskId(data.session.task_id)
+  }, [applyPending, session])
 
   useEffect(() => {
     const el = listRef.current
     if (el) el.scrollTop = el.scrollHeight
   }, [messages, pending])
 
-  const send = async () => {
-    const text = input.trim()
+  const send = async (textArg?: string) => {
+    const text = (textArg ?? input).trim()
     if (!text || !session || busy) return
+    const previousPending = pending
+    // 用户用文字回复时，旧选项卡就作废了；立刻收起，直到 Agent 给出新的问题
+    markAnswered(previousPending)
+    setPending(null)
     setBusy(true)
+    setStopping(false)
     setError('')
-    setInput('')
+    if (textArg === undefined) setInput('')
     // 乐观显示用户消息，不等服务端返回（一轮工具调用可能跑几十秒）
     setMessages((prev) => [
       ...prev,
@@ -157,38 +342,119 @@ export default function AgentPanel({ projectId, onTaskCreated }: AgentPanelProps
     ])
     try {
       const r = await api.sendMessage(session.id, text)
-      setPending(r.paused ? r.pending : null)
+      applyPending(r.paused ? r.pending : null)
       if (r.error) setError(r.error)
       await refresh()
+      if (r.session?.task_id) setTaskId(r.session.task_id)
     } catch (e) {
+      // 请求没送达时旧选项仍然有效，放回来方便重试
+      unmarkAnswered(previousPending)
+      setPending(previousPending)
       setError(errorText(e))
     } finally {
       setBusy(false)
+      setStopping(false)
+    }
+  }
+
+  const stopAgent = async () => {
+    if (!session || stopping) return
+    setStopping(true)
+    try {
+      await api.cancelAgentSession(session.id)
+    } catch (e) {
+      setStopping(false)
+      setError(errorText(e))
     }
   }
 
   const confirm = async (body: { approved?: boolean; spec?: Record<string, unknown>; answer?: string }) => {
     if (!session || busy) return
+    const previous = pending
+    // 立刻收起卡片：任务创建/回答已经提交，继续占着面板会挡住任务进度。
+    // 同时记住这个 tool_call_id，之后服务端再返回同一个旧 pending 也不会弹出。
+    markAnswered(previous)
+    setPending(null)
     setBusy(true)
+    setStopping(false)
     setError('')
     try {
       const r = await api.confirmSession(session.id, body)
-      setPending(r.paused ? r.pending : null)
+      applyPending(r.paused ? r.pending : null)
       if (r.error) setError(r.error)
       await refresh()
       const tid = (r.session as AgentSession | undefined)?.task_id
-      if (tid) onTaskCreated?.(tid)
+      if (tid) {
+        setTaskId(tid)
+        onTaskCreated?.(tid)
+      }
     } catch (e) {
       setError(errorText(e))
+      if (e instanceof ApiError) {
+        // 409/404 说明服务端已经不在等待这个 pending：以服务端状态为准
+        try {
+          await refresh()
+        } catch {
+          setPending(null)
+        }
+      } else {
+        // 网络错误：请求可能根本没到服务端，旧卡片仍可重试
+        unmarkAnswered(previous)
+        setPending(previous)
+      }
     } finally {
       setBusy(false)
+      setStopping(false)
     }
   }
 
-  const visible = useMemo(
-    () => messages.filter((m) => m.role !== 'tool' || m.content.length < 400),
-    [messages],
-  )
+  const refreshTaskSummary = useCallback(async () => {
+    if (!taskId) return
+    try {
+      const { summary } = await api.taskSummary(taskId)
+      setTaskSummary(summary)
+    } catch {
+      /* 忽略 */
+    }
+  }, [taskId])
+
+  /** 换方案时明确丢弃本批自动标注（保留人工修改），再让 Agent 重新规划。 */
+  const retryDiscard = async () => {
+    setTaskCollapsed(true)
+    if (!taskId || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await api.discardTaskResults(taskId)
+      await refreshTaskSummary()
+      onDataChanged?.()
+    } catch (e) {
+      setError(errorText(e))
+      setBusy(false)
+      return
+    }
+    setBusy(false)
+    await send('这批结果不满意，已丢弃本批自动标注。请换一个方案重新探测，再给我方案。')
+  }
+
+  const dismissTask = () => {
+    if (!taskInfo) return
+    const ids = loadDismissedTasks()
+    ids.add(taskInfo.id)
+    saveDismissedTasks(ids)
+    setTaskDismissed(true)
+  }
+
+  const showTask = () => {
+    if (!taskInfo) return
+    const ids = loadDismissedTasks()
+    ids.delete(taskInfo.id)
+    saveDismissedTasks(ids)
+    setTaskDismissed(false)
+  }
+
+  // 工具消息不再按长度丢弃：探测统计里带着拼图 URL，正是用户要看的
+  const visible = useMemo(() => messages.filter((m) => m.role !== 'system'), [messages])
 
   if (available === false) {
     return (
@@ -226,13 +492,24 @@ export default function AgentPanel({ projectId, onTaskCreated }: AgentPanelProps
           </div>
         )}
         {visible.map((m) => (
-          <ChatBubble key={m.id} message={m} />
+          <ChatBubble key={m.id} message={m} onOpenSheet={onOpenSheet} />
         ))}
         {busy && (
           <div className="chat-busy">
-            <div>
-              Agent 正在处理…
-              {elapsed > 0 && <span className="muted"> {elapsed}s</span>}
+            <div className="chat-busy-head">
+              <span>
+                Agent 正在处理…
+                {elapsed > 0 && <span className="muted"> {elapsed}s</span>}
+              </span>
+              <button
+                type="button"
+                className="btn-ghost tiny"
+                disabled={stopping}
+                onClick={() => void stopAgent()}
+                title="当前 LLM 请求或工具步骤结束后停止"
+              >
+                {stopping ? '正在停止…' : '停止'}
+              </button>
             </div>
             {elapsed >= 15 && (
               <div className="muted small">
@@ -244,8 +521,66 @@ export default function AgentPanel({ projectId, onTaskCreated }: AgentPanelProps
         )}
       </div>
 
-      {pending && (
-        <PendingCard pending={pending} busy={busy} onConfirm={confirm} />
+      {/* 处理中时不显示选项卡：避免旧卡片在请求返回前继续占着面板 */}
+      {pending && !busy && (
+        <PendingCard
+          pending={pending}
+          busy={busy}
+          collapsed={pendingCollapsed}
+          onToggle={() => setPendingCollapsed((v) => !v)}
+          onConfirm={confirm}
+          onOpenSheet={onOpenSheet}
+        />
+      )}
+
+      {taskInfo && taskDismissed && (
+        <button type="button" className="task-card-restore" onClick={showTask}>
+          上次任务：{TASK_STATE_TEXT[taskInfo.state]} · 查看结果
+        </button>
+      )}
+
+      {taskInfo && !taskDismissed && (
+        <TaskResultCard
+          task={taskInfo}
+          summary={taskSummary}
+          busy={busy}
+          collapsed={taskCollapsed}
+          onToggle={() => setTaskCollapsed((v) => !v)}
+          onDismiss={dismissTask}
+          onOpenImage={(id) => {
+            setTaskCollapsed(true)
+            nav(`/p/${projectId}?task=${taskInfo.id}&focus=${id}`)
+          }}
+          onOpenBatch={() => {
+            setTaskCollapsed(true)
+            nav(`/p/${projectId}?task=${taskInfo.id}`)
+          }}
+          onOpenExport={() => {
+            setTaskCollapsed(true)
+            nav(`/p/${projectId}/export`)
+          }}
+          onSatisfied={(isBatch: boolean) => {
+            setTaskCollapsed(true)
+            void send(
+              isBatch
+                ? '这批小批量结果我看过了，满意。请继续处理全部图片。'
+                : '这批标注结果我看过了，满意。',
+            )
+          }}
+          onRetryKeep={() => {
+            setTaskCollapsed(true)
+            void send('这批结果不满意。请换一个方案重新探测，保留本批已有标注。')
+          }}
+          onRetryDiscard={() => void retryDiscard()}
+          onFeedback={() => {
+            setTaskCollapsed(true)
+            void send(
+              '我已手动调整了部分标注。请对比当前结果与自动结果，' +
+                '并检查有没有重复标注或边缘问题，给出优化建议。',
+            )
+          }}
+          onRefresh={() => void refreshTaskSummary()}
+        />
       )}
 
       {error && <div className="err small pad">{error}</div>}
@@ -274,19 +609,72 @@ export default function AgentPanel({ projectId, onTaskCreated }: AgentPanelProps
 
 // --------------------------------------------------------------------------- //
 
-function ChatBubble({ message }: { message: AgentMessage }) {
+/** 不在聊天文本里直接显示拼图路径，统一改成“见下方拼图”。 */
+function cleanSheetUrls(text: string): string {
+  return text.replace(/`?\/api\/sheets\/[^\s`，。；：、)]+`?/g, '（拼图见下方）')
+}
+
+/** 把文本里的 URL / 拼图路径变成可点击链接。 */
+function renderWithLinks(text: string) {
+  // 中文标点也要作为 URL 的结束符，否则「/api/sheets/x.jpg，框住的是…」
+  // 会把逗号一起吞进链接里
+  const parts = text.split(/(https?:\/\/[^\s)，。；：、]+|\/api\/[^\s)，。；：、]+)/g)
+  return parts.map((part, i) =>
+    /^(https?:\/\/|\/api\/)/.test(part) ? (
+      <a key={i} href={part} target="_blank" rel="noreferrer">
+        {part}
+      </a>
+    ) : (
+      <span key={i}>{part}</span>
+    ),
+  )
+}
+
+function ChatBubble({
+  message,
+  onOpenSheet,
+}: {
+  message: AgentMessage
+  onOpenSheet?: (url: string) => void
+}) {
   if (message.role === 'tool') {
-    // 工具结果很长（统计数字），折叠展示；模型自己会读全文
+    // 工具结果很长（统计数字），折叠展示；但探测拼图要露出来给人看
+    let data: Record<string, unknown> | null = null
+    try {
+      const parsed = JSON.parse(message.content)
+      if (parsed && typeof parsed === 'object') data = parsed as Record<string, unknown>
+    } catch {
+      /* 非 JSON 结果保持原样 */
+    }
+    const sheet = typeof data?.contact_sheet_url === 'string' ? data.contact_sheet_url : ''
+    const stats = data && 'sampled' in data ? (data as unknown as ProbeStats) : null
     return (
-      <details className="chat-tool">
-        <summary>工具结果</summary>
-        <pre>{message.content.slice(0, 4000)}</pre>
-      </details>
+      <div className="chat-tool-block">
+        {sheet && (
+          <ProbeSheet
+            url={sheet}
+            stats={stats}
+            title="探测拼图（请确认框住的是目标物体）"
+            onOpen={onOpenSheet}
+          />
+        )}
+        <details className="chat-tool">
+          <summary>
+            工具结果
+            {typeof data?.prompt === 'string' ? ` · ${data.prompt}` : ''}
+          </summary>
+          <pre>{message.content.slice(0, 4000)}</pre>
+        </details>
+      </div>
     )
   }
   return (
     <div className={`chat-bubble ${message.role}`}>
-      {message.content || <em className="muted">（无文字）</em>}
+      {message.content ? (
+        renderWithLinks(cleanSheetUrls(message.content))
+      ) : (
+        <em className="muted">（无文字）</em>
+      )}
       {message.tool_calls_json && (message.tool_calls_json as unknown[]).length > 0 && (
         <div className="chat-tools-used">
           {((message.tool_calls_json as { function?: { name?: string } }[]) ?? []).map((tc, i) => (
@@ -300,51 +688,379 @@ function ChatBubble({ message }: { message: AgentMessage }) {
   )
 }
 
+/** 探测拼图 + 关键数字。ask_human / PlanCard / 工具结果共用。 */
+function ProbeSheet({
+  url,
+  stats,
+  title,
+  onOpen,
+}: {
+  url: string
+  stats?: ProbeStats | null
+  title?: string
+  onOpen?: (url: string) => void
+}) {
+  return (
+    <div className="probe-sheet">
+      <div className="stats-title">{title ?? '探测拼图'}</div>
+      <button
+        type="button"
+        className="probe-sheet-open"
+        title="在中央图片区查看"
+        onClick={() => onOpen?.(url)}
+      >
+        <img src={url} alt="探测拼图" />
+      </button>
+      {stats && (
+        <div className="probe-numbers small muted">
+          抽样 {stats.sampled} 张 · 检出 {stats.total_detections} · 零检出{' '}
+          {stats.images_with_zero_detection}
+          {stats.median_of_medians_score != null &&
+            ` · 分数中位数 ${stats.median_of_medians_score}`}
+        </div>
+      )}
+      <div className="muted small">点击图片在中央区域查看</div>
+    </div>
+  )
+}
+
+const TASK_STATE_TEXT: Record<Task['state'], string> = {
+  pending: '等待中',
+  running: '进行中',
+  done: '已完成',
+  partial: '部分失败',
+  failed: '失败',
+  cancelled: '已取消',
+}
+
+/**
+ * 任务结果卡片（小批量 / 全量共用）。
+ *
+ * 任务跑完后除了「完成了」，用户最需要的是：检出情况、可疑图片在哪、
+ * 以及接下来能做什么。这里把三者放在一起，按钮直接给 Agent 发预设消息，
+ * 不需要用户再想怎么措辞。标题按任务类型显示，避免全量任务被叫成「小批量」。
+ */
+function TaskResultCard({
+  task,
+  summary,
+  busy,
+  collapsed,
+  onToggle,
+  onDismiss,
+  onOpenImage,
+  onOpenBatch,
+  onOpenExport,
+  onSatisfied,
+  onRetryKeep,
+  onRetryDiscard,
+  onFeedback,
+  onRefresh,
+}: {
+  task: Task
+  summary: TaskSummary | null
+  busy: boolean
+  collapsed: boolean
+  onToggle: () => void
+  onDismiss: () => void
+  onOpenImage: (imageId: number) => void
+  onOpenBatch: () => void
+  onOpenExport: () => void
+  onSatisfied: (isBatch: boolean) => void
+  onRetryKeep: () => void
+  onRetryDiscard: () => void
+  onFeedback: () => void
+  onRefresh: () => void
+}) {
+  const [retryAsk, setRetryAsk] = useState(false)
+  const progress = task.progress ?? {
+    total: task.total,
+    done: task.done,
+    failed: task.failed,
+    running: 0,
+  }
+  const finished = progress.done + progress.failed
+  const pct = progress.total ? Math.round((finished / progress.total) * 100) : 0
+  const terminal = ['done', 'partial', 'failed', 'cancelled'].includes(task.state)
+  const results = summary?.results
+
+  // 任务类型：完成时以 summary 为准（后端按「实际张数 < 项目总图数」判断）；
+  // 运行中优先看后端生成的任务名（新建任务会写「全量/小批量」），
+  // 老任务再退回到 spec 里有没有写 limit。不要再把全量任务叫「小批量」。
+  const spec = task.spec_json as { images?: { limit?: number | null } } | undefined
+  const nameSaysBatch = task.name.includes('小批量')
+  const nameSaysFull = task.name.includes('全量')
+  const isBatch = summary
+    ? summary.task_kind === 'batch'
+    : nameSaysBatch
+      ? true
+      : nameSaysFull
+        ? false
+        : Boolean(spec?.images?.limit)
+
+  // 收起卡片 / 换任务时，把「换方案」的二选一子框也收掉
+  useEffect(() => {
+    setRetryAsk(false)
+  }, [task.id, collapsed])
+
+  return (
+    <div className="task-result-card">
+      <div className="pending-head">
+        <span>
+          {isBatch ? '小批量任务' : '标注任务'}：{TASK_STATE_TEXT[task.state]}
+          <span className="muted small">
+            {' '}
+            · {finished}/{progress.total}（{pct}%）
+          </span>
+        </span>
+        <span className="card-head-actions">
+          <CollapseButton collapsed={collapsed} onToggle={onToggle} />
+          <button
+            type="button"
+            className="card-toggle"
+            title="关闭结果卡片；需要时可在 Agent 面板重新打开"
+            onClick={onDismiss}
+          >
+            关闭
+          </button>
+        </span>
+      </div>
+
+      {!collapsed && (
+        <>
+      {!terminal && (
+        <div className="progress-bar">
+          <div className="progress-fill" style={{ width: `${pct}%` }} />
+        </div>
+      )}
+
+      {terminal && !results && (
+        <div className="muted small">
+          任务已结束，正在读取结果统计…
+          <button type="button" className="btn-ghost tiny" onClick={onRefresh}>
+            刷新
+          </button>
+        </div>
+      )}
+
+      {terminal && results && (
+        <>
+          <div className="task-result-stats">
+            <span>
+              检出 <strong>{results.detections}</strong>
+            </span>
+            <span>
+              有检出 <strong>{results.images_with_detections}</strong> 张
+            </span>
+            <span>
+              零检出 <strong>{results.images_empty}</strong> 张
+            </span>
+            <span>
+              待复核 <strong>{results.review_pending}</strong>
+            </span>
+            {progress.failed > 0 && (
+              <span className="err-inline">失败 {progress.failed}</span>
+            )}
+          </div>
+
+          {results.sample.length > 0 && (
+            <div className="result-thumbs">
+              {results.sample.map((s) => (
+                <button
+                  type="button"
+                  key={s.image_id}
+                  title={`${s.rel_path} · ${s.written} 个检出`}
+                  onClick={() => onOpenImage(s.image_id)}
+                >
+                  <img src={api.thumbnailUrl(s.image_id)} alt={s.rel_path} loading="lazy" />
+                  <span>{s.written}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="result-actions">
+            {isBatch ? (
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy}
+                onClick={() => onSatisfied(true)}
+              >
+                满意，继续全量
+              </button>
+            ) : (
+              <button type="button" className="btn-primary" disabled={busy} onClick={onOpenExport}>
+                去导出数据集
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={busy}
+              onClick={() => setRetryAsk(true)}
+            >
+              换个方案重试
+            </button>
+            <button type="button" className="btn-ghost" disabled={busy} onClick={onFeedback}>
+              手动改完了，请对比
+            </button>
+            <button type="button" className="btn-ghost" disabled={busy} onClick={onOpenBatch}>
+              {isBatch ? '在左侧查看本批图片' : '在左侧查看本任务图片'}
+            </button>
+          </div>
+          {/* 复核队列是最后检查手段，不在小批量结果卡片里引导；
+              用户需要时从顶栏进入。 */}
+
+          {retryAsk && (
+            <div className="retry-choice">
+              <div className="small">
+                换方案前，这批自动标注要保留吗？人工修改过的标注不会被丢弃。
+              </div>
+              <div className="retry-choice-actions">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={busy}
+                  onClick={() => {
+                    setRetryAsk(false)
+                    onRetryKeep()
+                  }}
+                >
+                  保留本批标注
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost danger"
+                  disabled={busy}
+                  onClick={() => {
+                    setRetryAsk(false)
+                    onRetryDiscard()
+                  }}
+                >
+                  丢弃本批自动标注
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={busy}
+                  onClick={() => setRetryAsk(false)}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+
+          {Object.keys(results.source_counts).length > 0 && (
+            <div className="muted small">
+              当前标注来源：
+              {Object.entries(results.source_counts)
+                .map(([source, n]) => `${source} ${n}`)
+                .join(' · ')}
+            </div>
+          )}
+        </>
+      )}
+        </>
+      )}
+    </div>
+  )
+}
+
 // --------------------------------------------------------------------------- //
+
+function CollapseButton({
+  collapsed,
+  onToggle,
+}: {
+  collapsed: boolean
+  onToggle: () => void
+}) {
+  return (
+    <button type="button" className="card-toggle" onClick={onToggle}>
+      {collapsed ? '展开' : '收起'}
+    </button>
+  )
+}
 
 function PendingCard({
   pending,
   busy,
+  collapsed,
+  onToggle,
   onConfirm,
+  onOpenSheet,
 }: {
   pending: AgentPending
   busy: boolean
+  collapsed: boolean
+  onToggle: () => void
   onConfirm: (body: { approved?: boolean; spec?: Record<string, unknown>; answer?: string }) => void
+  onOpenSheet?: (url: string) => void
 }) {
   if (pending.action === 'ask_human' || pending.awaiting_human) {
     return (
       <div className="pending-card">
-        <div className="pending-head">Agent 想确认一件事</div>
-        <p className="pending-q">{pending.question}</p>
-        {pending.options && pending.options.length > 0 ? (
-          <div className="option-row">
-            {pending.options.map((opt) => (
-              <button
-                type="button"
-                key={opt}
-                className="btn-ghost"
-                disabled={busy}
-                onClick={() => onConfirm({ answer: opt })}
-              >
-                {opt}
-              </button>
-            ))}
-          </div>
-        ) : (
-          <FreeAnswer disabled={busy} onAnswer={(a) => onConfirm({ answer: a })} />
+        <div className="pending-head">
+          <span>Agent 想确认一件事</span>
+          <CollapseButton collapsed={collapsed} onToggle={onToggle} />
+        </div>
+        {!collapsed && (
+          <>
+            <p className="pending-q">{cleanSheetUrls(pending.question ?? '')}</p>
+            {pending.options && pending.options.length > 0 ? (
+              <div className="option-row">
+                {pending.options.map((opt) => (
+                  <button
+                    type="button"
+                    key={opt}
+                    className="btn-ghost"
+                    disabled={busy}
+                    onClick={() => onConfirm({ answer: opt })}
+                  >
+                    {opt}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <FreeAnswer disabled={busy} onAnswer={(a) => onConfirm({ answer: a })} />
+            )}
+            {pending.probe_sheet_url && (
+              <ProbeSheet
+                url={pending.probe_sheet_url}
+                stats={pending.probe_stats}
+                title="探测拼图（请核查框住的是不是目标）"
+                onOpen={onOpenSheet}
+              />
+            )}
+          </>
         )}
       </div>
     )
   }
 
   if (pending.action === 'create_task') {
-    return <PlanCard pending={pending} busy={busy} onConfirm={onConfirm} />
+    return (
+      <PlanCard
+        pending={pending}
+        busy={busy}
+        collapsed={collapsed}
+        onToggle={onToggle}
+        onConfirm={onConfirm}
+        onOpenSheet={onOpenSheet}
+      />
+    )
   }
 
   return (
     <div className="pending-card">
-      <div className="pending-head">等待确认</div>
-      <pre className="small">{JSON.stringify(pending, null, 2).slice(0, 1200)}</pre>
+      <div className="pending-head">
+        <span>等待确认</span>
+        <CollapseButton collapsed={collapsed} onToggle={onToggle} />
+      </div>
+      {!collapsed && (
+        <pre className="small">{JSON.stringify(pending, null, 2).slice(0, 1200)}</pre>
+      )}
     </div>
   )
 }
@@ -379,16 +1095,27 @@ function FreeAnswer({ disabled, onAnswer }: { disabled: boolean; onAnswer: (a: s
 function PlanCard({
   pending,
   busy,
+  collapsed,
+  onToggle,
   onConfirm,
+  onOpenSheet,
 }: {
   pending: AgentPending
   busy: boolean
+  collapsed: boolean
+  onToggle: () => void
   onConfirm: (body: { approved?: boolean; spec?: Record<string, unknown> }) => void
+  onOpenSheet?: (url: string) => void
 }) {
   const spec = (pending.spec ?? {}) as {
     images?: { source?: string; limit?: number }
-    classes?: { name: string; name_en: string }[]
-    method?: { prompt?: string; confidence?: number; tiling?: { enabled: boolean } }
+    classes?: { name: string; name_en: string; synonyms_en?: string[] }[]
+    method?: {
+      prompt?: string
+      confidence?: number
+      tiling?: { enabled: boolean }
+      precision?: 'fast' | 'standard' | 'precise'
+    }
   }
 
   const [prompt, setPrompt] = useState(spec.method?.prompt ?? '')
@@ -396,16 +1123,30 @@ function PlanCard({
   const [limit, setLimit] = useState<number | ''>(spec.images?.limit ?? '')
   const [className, setClassName] = useState(spec.classes?.[0]?.name ?? '')
   const [tiling, setTiling] = useState(spec.method?.tiling?.enabled ?? false)
+  const [precision, setPrecision] = useState<'fast' | 'standard' | 'precise'>(
+    spec.method?.precision ?? 'standard',
+  )
+  const [synonyms, setSynonyms] = useState(
+    (spec.classes?.[0]?.synonyms_en ?? []).join(', '),
+  )
 
   const stats: ProbeStats | null = pending.probe_stats ?? null
 
   const buildSpec = () => ({
     ...spec,
-    classes: [{ name: className, name_en: prompt }],
+    classes: [{
+      name: className,
+      name_en: prompt,
+      synonyms_en: synonyms
+        .split(/[,，;；]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    }],
     method: {
       ...(spec.method ?? {}),
       prompt,
       confidence,
+      precision,
       tiling: { enabled: tiling },
     },
     images: {
@@ -416,8 +1157,13 @@ function PlanCard({
 
   return (
     <div className="pending-card plan-card">
-      <div className="pending-head">计划已生成，确认后开始全量标注</div>
+      <div className="pending-head">
+        <span>计划已生成，确认后开始全量标注</span>
+        <CollapseButton collapsed={collapsed} onToggle={onToggle} />
+      </div>
 
+      {!collapsed && (
+        <>
       <div className="plan-fields">
         <label>
           类别名
@@ -451,6 +1197,22 @@ function PlanCard({
         <label className="check">
           <input type="checkbox" checked={tiling} onChange={(e) => setTiling(e.target.checked)} />
           分块放大（小目标建议开）
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={precision === 'precise'}
+            onChange={(e) => setPrecision(e.target.checked ? 'precise' : 'standard')}
+          />
+          精确边缘（逐个检出裁剪放大，明显更慢）
+        </label>
+        <label style={{ gridColumn: 'span 2' }}>
+          同义词（逗号分隔；主提示词零检出的图会兜底重跑）
+          <input
+            value={synonyms}
+            placeholder="boat, vessel"
+            onChange={(e) => setSynonyms(e.target.value)}
+          />
         </label>
       </div>
 
@@ -493,13 +1255,12 @@ function PlanCard({
       )}
 
       {pending.probe_sheet_url ? (
-        <div className="plan-sheet">
-          <div className="stats-title">探测拼图（请确认框住的是目标物体）</div>
-          <a href={pending.probe_sheet_url} target="_blank" rel="noreferrer">
-            <img src={pending.probe_sheet_url} alt="探测拼图" />
-          </a>
-          <div className="muted small">点开可看大图</div>
-        </div>
+        <ProbeSheet
+          url={pending.probe_sheet_url}
+          stats={stats}
+          title="探测拼图（请确认框住的是目标物体）"
+          onOpen={onOpenSheet}
+        />
       ) : (
         <div className="warn small">
           这次没有生成探测拼图——建议先让 Agent 探测一次，人眼确认提示词是否有效再跑全量。
@@ -519,6 +1280,8 @@ function PlanCard({
           取消
         </button>
       </div>
+        </>
+      )}
     </div>
   )
 }

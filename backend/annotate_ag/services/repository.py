@@ -5,13 +5,46 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
+import os
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from .. import db
 from ..utils import rle as rle_utils
+
+# --------------------------------------------------------------------------- #
+# 每图 mask 文件锁
+#
+# mask 是「读 JSON -> 改 -> 写回」的读改写操作。人工保存、交互 refine、
+# worker 回传结果都可能同时发生；没有锁时两个请求会互相覆盖。
+# 锁只在本 API 进程内有效——所有 mask 写入都发生在 API 进程，worker 只回传
+# RLE，不直接写文件，因此进程内锁足够。
+# --------------------------------------------------------------------------- #
+
+_MASK_LOCKS: dict[tuple[str, int], threading.RLock] = {}
+_MASK_LOCKS_GUARD = threading.Lock()
+
+
+def mask_lock(project_id: str, image_id: int) -> threading.RLock:
+    key = (project_id, int(image_id))
+    with _MASK_LOCKS_GUARD:
+        lock = _MASK_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _MASK_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def locked_masks(project_id: str, image_id: int):
+    with mask_lock(project_id, image_id):
+        yield
+
 
 # --------------------------------------------------------------------------- #
 # 项目
@@ -192,6 +225,24 @@ def list_images(
     return db.rows_to_dicts(db.query_all(sql, params))
 
 
+def annotation_counts(image_ids: Sequence[int]) -> dict[int, int]:
+    """批量统计每张图的标注数（一次 SQL，避免 N+1）。"""
+    if not image_ids:
+        return {}
+    out: dict[int, int] = {}
+    for start in range(0, len(image_ids), 500):
+        chunk = list(image_ids[start:start + 500])
+        marks = ",".join("?" for _ in chunk)
+        rows = db.query_all(
+            f"SELECT image_id, COUNT(*) AS n FROM annotation "
+            f"WHERE image_id IN ({marks}) AND deleted_at IS NULL GROUP BY image_id",
+            chunk,
+        )
+        for r in rows:
+            out[int(r["image_id"])] = int(r["n"])
+    return out
+
+
 def count_images(project_id: str, status: str | None = None) -> int:
     if status:
         return int(db.query_scalar(
@@ -334,12 +385,92 @@ def delete_annotations_for_image(image_id: int) -> int:
                      "image_id = ? AND deleted_at IS NULL", (image_id,))
 
 
+def _norm_bbox(value: Sequence[float]) -> tuple[float, ...]:
+    return tuple(round(float(v), 3) for v in value[:4])
+
+
+def _norm_polygon(points: Sequence[Sequence[float]] | None) -> tuple:
+    return tuple(
+        (round(float(p[0]), 2), round(float(p[1]), 2))
+        for p in (points or []) if len(p) >= 2
+    )
+
+
+def annotations_fingerprint(image_id: int) -> str:
+    """当前标注内容的指纹，用于乐观并发控制。
+
+    为什么不用 annotation.version：整图替换会 soft-delete 再插入新行，新行
+    version 恒为 1；用「最大 version」做乐观锁在并发写入时几乎永远相等，
+    等于没有锁。指纹包含 id/几何/类别/mask 下标/分数/来源，任何一方改写都会变。
+    """
+    rows = db.query_all(
+        "SELECT id, class_id, bbox_x1, bbox_y1, bbox_x2, bbox_y2, polygon_json, "
+        "mask_index, score, source FROM annotation "
+        "WHERE image_id = ? AND deleted_at IS NULL ORDER BY id",
+        (image_id,),
+    )
+    payload = []
+    for r in rows:
+        try:
+            polygon = json.loads(r["polygon_json"] or "[]")
+        except (TypeError, json.JSONDecodeError):
+            polygon = []
+        payload.append([
+            int(r["id"]), int(r["class_id"]),
+            *[round(float(r[k]), 3) for k in
+              ("bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2")],
+            _norm_polygon(polygon),
+            int(r["mask_index"]), round(float(r["score"]), 4),
+            str(r["source"]),
+        ])
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def annotations_equal(image_id: int, items: Sequence[dict[str, Any]]) -> bool:
+    """提交内容与库里是否一致（忽略来源/ID，只看人真正改了什么）。
+
+    一致时保存直接返回：不软删重建、不重写 mask、不把复核项标成已修正。
+    """
+    existing = list_annotations(image_id)
+    if len(existing) != len(items):
+        return False
+
+    def sig_existing(a: dict[str, Any]) -> tuple:
+        return (
+            int(a["class_id"]),
+            _norm_bbox((a["bbox_x1"], a["bbox_y1"], a["bbox_x2"], a["bbox_y2"])),
+            _norm_polygon(a.get("polygon_json") or []),
+            int(a.get("mask_index", -1)),
+            round(float(a.get("score", 0.0)), 4),
+        )
+
+    def sig_item(it: dict[str, Any]) -> tuple:
+        return (
+            int(it["class_id"]),
+            _norm_bbox(it.get("bbox") or ()),
+            _norm_polygon(it.get("polygon") or []),
+            int(it.get("mask_index", -1)),
+            round(float(it.get("score", 0.0)), 4),
+        )
+
+    return sorted(sig_existing(a) for a in existing) == sorted(
+        sig_item(it) for it in items
+    )
+
+
 def replace_annotations(image_id: int, items: Sequence[dict[str, Any]]) -> int:
     """整图替换：把该图现有标注软删除，再写入新的一批。
 
     前端的保存语义是「这张图的标注现在长这样」，整图替换比逐条 diff 简单可靠，
     也天然避免了逐条版本冲突。
+
+    mask 压缩：交互式 SAM 辅助每点一次就会往 mask 文件里追加一批结果，
+    用户不采用的那些会变成孤儿。保存时按「本次提交实际引用的 mask」重建文件，
+    顺带把旧下标重映射到新下标，避免 mask 文件无限增长。
     """
+    items = _compact_masks(image_id, items)
     delete_annotations_for_image(image_id)
     n = 0
     for it in items:
@@ -356,6 +487,39 @@ def replace_annotations(image_id: int, items: Sequence[dict[str, Any]]) -> int:
     if n:
         set_image_status(image_id, "manual")
     return n
+
+
+def _compact_masks(
+    image_id: int, items: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """只保留本次提交引用到的 mask，并重映射 mask_index。"""
+    img = get_image(image_id)
+    if img is None:
+        return list(items)
+    project_id = img["project_id"]
+    with locked_masks(project_id, image_id):
+        masks = read_masks(project_id, image_id)
+        if not masks:
+            return [
+                {**it, "mask_index": -1} if int(it.get("mask_index", -1)) >= 0 else it
+                for it in items
+            ]
+
+        mapping: dict[int, int] = {}
+        compact: list[dict] = []
+        out: list[dict[str, Any]] = []
+        for it in items:
+            old = int(it.get("mask_index", -1))
+            if 0 <= old < len(masks):
+                if old not in mapping:
+                    mapping[old] = len(compact)
+                    compact.append(masks[old])
+                out.append({**it, "mask_index": mapping[old]})
+            else:
+                out.append({**it, "mask_index": -1} if old >= 0 else it)
+
+        write_masks(project_id, image_id, compact)
+        return out
 
 
 # --------------------------------------------------------------------------- #
@@ -378,20 +542,30 @@ def write_masks(project_id: str, image_id: int, masks: Sequence[dict]) -> str:
     """写 mask 文件。返回路径。
 
     存的是**未压缩 RLE**（见 utils/rle.py 的说明）。
+    先写同目录临时文件再 os.replace：避免进程在写一半时被杀，留下半个 JSON
+    让整张图的标注都读不出来。
     """
     from .storage import mask_file
 
     path = mask_file(project_id, image_id)
-    path.write_text(json.dumps(list(masks), ensure_ascii=False), encoding="utf-8")
+    tmp = path.with_name(
+        f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    )
+    with locked_masks(project_id, image_id):
+        tmp.write_text(
+            json.dumps(list(masks), ensure_ascii=False), encoding="utf-8"
+        )
+        os.replace(tmp, path)
     return str(path)
 
 
 def append_mask(project_id: str, image_id: int, mask_rle: dict) -> int:
     """追加一个 mask，返回它的下标（写进 annotation.mask_index）。"""
-    masks = read_masks(project_id, image_id)
-    masks.append(mask_rle)
-    write_masks(project_id, image_id, masks)
-    return len(masks) - 1
+    with locked_masks(project_id, image_id):
+        masks = read_masks(project_id, image_id)
+        masks.append(mask_rle)
+        write_masks(project_id, image_id, masks)
+        return len(masks) - 1
 
 
 def load_annotation_masks(project_id: str, image_id: int,
@@ -478,6 +652,69 @@ def task_progress(task_id: str) -> dict[str, int]:
     }
 
 
+def task_result_stats(task_id: str) -> dict[str, Any]:
+    """任务完成后的结果统计，供 Agent 汇报与前端结果卡片使用。
+
+    `written` 是 worker 回传时 `/internal/result` 写进 `job.result_json` 的
+    「这张图实际写入了多少条标注」——比事后 join annotation 更准确：
+    图片上可能还留着上一次任务的标注。
+    """
+    row = db.query_one(
+        """
+        SELECT COUNT(*) AS images_done,
+               COALESCE(SUM(CASE WHEN COALESCE(json_extract(result_json, '$.written'), 0) > 0
+                                 THEN 1 ELSE 0 END), 0) AS images_with_detections,
+               COALESCE(SUM(CASE WHEN COALESCE(json_extract(result_json, '$.written'), 0) = 0
+                                 THEN 1 ELSE 0 END), 0) AS images_empty,
+               COALESCE(SUM(COALESCE(json_extract(result_json, '$.written'), 0)), 0) AS detections
+          FROM job
+         WHERE task_id = ? AND state = 'done'
+        """,
+        (task_id,),
+    )
+
+    review_pending = int(db.query_scalar(
+        "SELECT COUNT(*) FROM review_item WHERE task_id = ? AND state = 'pending'",
+        (task_id,), default=0,
+    ))
+
+    # 抽查几张检出最多的图给前端做缩略图；顺带让 Agent 知道结果长什么样
+    samples = db.query_all(
+        """
+        SELECT j.image_id, i.rel_path, i.width, i.height,
+               COALESCE(json_extract(j.result_json, '$.written'), 0) AS written
+          FROM job j JOIN image i ON i.id = j.image_id
+         WHERE j.task_id = ? AND j.state = 'done'
+               AND COALESCE(json_extract(j.result_json, '$.written'), 0) > 0
+         ORDER BY written DESC, j.id
+         LIMIT 8
+        """,
+        (task_id,),
+    )
+
+    # 人工改过多少：用户手动调整后，Agent 可以据此比较自动结果与人工结果
+    sources = db.query_all(
+        """
+        SELECT a.source, COUNT(*) AS n
+          FROM annotation a
+          JOIN job j ON j.image_id = a.image_id
+         WHERE j.task_id = ? AND a.deleted_at IS NULL
+         GROUP BY a.source
+        """,
+        (task_id,),
+    )
+
+    return {
+        "images_done": int(row["images_done"] or 0) if row else 0,
+        "images_with_detections": int(row["images_with_detections"] or 0) if row else 0,
+        "images_empty": int(row["images_empty"] or 0) if row else 0,
+        "detections": int(row["detections"] or 0) if row else 0,
+        "review_pending": review_pending,
+        "source_counts": {str(r["source"]): int(r["n"]) for r in sources},
+        "sample": [dict(r) for r in samples],
+    }
+
+
 def claim_job(worker_id: str, lease_seconds: int = 900) -> dict[str, Any] | None:
     """认领一个待处理的作业（worker 主动拉取）。
 
@@ -545,6 +782,84 @@ def jobs_for_task(task_id: str, state: str | None = None) -> list[dict[str, Any]
     return db.rows_to_dicts(rows, json_fields=["result_json", "payload_json"])
 
 
+def list_task_images(task_id: str, *, cursor: int = 0, limit: int = 300) -> list[dict[str, Any]]:
+    """任务批次的图片列表（按 image id 游标分页）。
+
+    前端“查看并手动调整”需要能在左侧网格里浏览这一批图的全部结果，
+    而不是只跳到结果卡片里的第一张。
+    """
+    rows = db.query_all(
+        """
+        SELECT i.*
+          FROM job j JOIN image i ON i.id = j.image_id
+         WHERE j.task_id = ? AND i.id > ?
+         ORDER BY i.id
+         LIMIT ?
+        """,
+        (task_id, int(cursor), int(limit)),
+    )
+    return db.rows_to_dicts(rows)
+
+
+def count_task_images(task_id: str) -> int:
+    return int(db.query_scalar(
+        "SELECT COUNT(*) FROM job WHERE task_id = ?", (task_id,), default=0,
+    ))
+
+
+def discard_task_results(task_id: str) -> dict[str, int]:
+    """丢弃一个任务的自动标注（保留人工修改）。
+
+    用于「换方案重试」时用户明确选择不保留这批结果。只软删除 source='auto'
+    的标注；manual/edited 是人手动改过的，不能被这次丢弃带走。
+    """
+    rows = db.query_all("SELECT image_id FROM job WHERE task_id = ?", (task_id,))
+    image_ids = sorted({int(r["image_id"]) for r in rows})
+    if not image_ids:
+        return {"annotations": 0, "images": 0, "review_items": 0}
+
+    ts = db.now()
+    removed = 0
+    for start in range(0, len(image_ids), 500):
+        chunk = image_ids[start:start + 500]
+        marks = ",".join("?" for _ in chunk)
+        with db.transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE annotation SET deleted_at = ?, updated_at = ? "
+                f"WHERE image_id IN ({marks}) AND source = 'auto' AND deleted_at IS NULL",
+                [ts, ts, *chunk],
+            )
+            removed += cur.rowcount
+
+    # 图片状态、复核项同步：没有剩余标注就回到未标注；待复核项一并忽略。
+    # 用一条 UPDATE + EXISTS 完成，避免几万张图时逐张开关事务。
+    for start in range(0, len(image_ids), 500):
+        chunk = image_ids[start:start + 500]
+        marks = ",".join("?" for _ in chunk)
+        with db.transaction() as conn:
+            conn.execute(
+                f"""
+                UPDATE image
+                   SET status = CASE WHEN EXISTS (
+                         SELECT 1 FROM annotation a
+                          WHERE a.image_id = image.id AND a.deleted_at IS NULL
+                       ) THEN 'manual' ELSE 'unlabeled' END,
+                       review_score = 0.0
+                 WHERE id IN ({marks})
+                """,
+                chunk,
+            )
+    with db.transaction() as conn:
+        cur = conn.execute(
+            "UPDATE review_item SET state = 'ignored', resolved_at = ? "
+            "WHERE task_id = ? AND state = 'pending'",
+            (ts, task_id),
+        )
+        review_items = cur.rowcount
+
+    return {"annotations": removed, "images": len(image_ids), "review_items": review_items}
+
+
 def reset_failed_jobs(task_id: str) -> int:
     """把失败作业重置为待处理，用于重跑。"""
     with db.transaction() as conn:
@@ -601,6 +916,13 @@ def list_review_items(project_id: str, *, state: str = "pending",
         (project_id, state, limit),
     )
     return db.rows_to_dicts(rows, json_fields=["signals_json"])
+
+
+def get_review_item(review_id: int) -> dict[str, Any] | None:
+    return db.row_to_dict(
+        db.query_one("SELECT * FROM review_item WHERE id = ?", (review_id,)),
+        json_fields=["signals_json"],
+    )
 
 
 def resolve_review_item(review_id: int, state: str) -> bool:

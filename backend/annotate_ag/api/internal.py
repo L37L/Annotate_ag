@@ -122,36 +122,46 @@ def submit_result(body: ResultIn) -> dict:
     project_id = image["project_id"]
     spec = TaskSpec.model_validate(task["spec_json"])
 
-    # 单类别任务：所有检测都归到主类别。
-    # 多类别任务需要逐类别跑一次推理，目前 worker 侧还未实现，这里显式拒绝，
-    # 避免把 A 类的框静默写进 B 类。
-    if len(spec.classes) > 1:
-        logger.warning("任务 %s 有多个类别，当前仅支持单类别任务", task["id"])
-    cls = spec.primary_class()
-    if cls is None:
+    # worker 会按类别逐次推理，并在每条检测上带 class_name。
+    # 这里按类别映射落库；单类别任务行为与以前一致。
+    if not spec.classes:
         repo.complete_job(body.job_id, {}, state="failed", error="TaskSpec 没有类别")
         _bump_task(task["id"])
         return {"ok": False, "error": "TaskSpec 没有类别"}
 
-    class_row = repo.find_or_create_class(
-        project_id, name=cls.name, name_en=cls.name_en
-    )
-    class_id = int(class_row["id"])
+    class_rows: dict[str, int] = {}
+    for c in spec.classes:
+        row = repo.find_or_create_class(
+            project_id, name=c.name, name_en=c.name_en
+        )
+        class_rows[c.name] = int(row["id"])
+    primary = spec.primary_class()
+    primary_id = class_rows[primary.name] if primary else next(iter(class_rows.values()))
 
-    # 覆盖式写入：重跑同一张图时先清掉该图此前的自动标注，
+    # 覆盖式写入：重跑同一张图时先清掉该图所有任务类别的自动标注，
     # 但**保留人工标注**（source 为 manual/edited），否则重跑会抹掉人的修正
-    _clear_auto_annotations(body.image_id, class_id)
+    for cid in set(class_rows.values()):
+        _clear_auto_annotations(body.image_id, cid)
 
-    mask_index_base = len(repo.read_masks(project_id, body.image_id))
-    if body.masks:
-        existing = repo.read_masks(project_id, body.image_id)
-        repo.write_masks(project_id, body.image_id, [*existing, *body.masks])
+    with repo.locked_masks(project_id, body.image_id):
+        mask_index_base = len(repo.read_masks(project_id, body.image_id))
+        if body.masks:
+            existing = repo.read_masks(project_id, body.image_id)
+            repo.write_masks(project_id, body.image_id, [*existing, *body.masks])
 
     written = 0
+    class_counts: dict[str, int] = {}
     for det in body.detections:
         bbox = det.get("bbox") or []
         if len(bbox) < 4:
             continue
+        cname = str(det.get("class_name") or (primary.name if primary else ""))
+        class_id = class_rows.get(cname, primary_id)
+        if cname not in class_rows:
+            logger.warning(
+                "任务 %s 的检测带了未知类别 %r，归到主类别", task["id"], cname
+            )
+            cname = primary.name if primary else cname
         mi = int(det.get("mask_index", -1))
         if mi >= 0:
             mi += mask_index_base
@@ -163,6 +173,7 @@ def submit_result(body: ResultIn) -> dict:
             source="auto", model="sam3", prompt=str(det.get("label", "")),
         )
         written += 1
+        class_counts[cname] = class_counts.get(cname, 0) + 1
 
     # 图片状态：有检出且置信度都还行 -> auto；零检出 -> 保持 unlabeled 但记一笔
     if written:
@@ -183,6 +194,7 @@ def submit_result(body: ResultIn) -> dict:
 
     result = {
         "written": written,
+        "class_counts": class_counts,
         "review_score": signals["review_score"],
         "timings": body.timings,
     }

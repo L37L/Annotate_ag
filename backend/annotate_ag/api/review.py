@@ -39,17 +39,40 @@ def list_review(project_id: str, state: str = "pending", limit: int = 200) -> di
 
 @router.post("/review/{review_id}/resolve")
 def resolve_review(review_id: int, body: ResolveIn) -> dict:
-    """人对某张图作出结论。
+    """人对某张图作出结论，并同步图片状态。
 
-    注意：这里只改复核项的状态。**标注本身的修改走 PUT /images/{id}/annotations**，
-    而且那条路径会顺带把该图所有待复核项标成 fixed（见 annotations.py 的
-    `resolve_pending_reviews`）——因为人一旦动手改过，原来那些疑点就都处理过了。
+    复核只改状态、不碰标注内容；标注本身的修改走
+    `PUT /images/{id}/annotations`，那条路径会把该图所有待复核项标成 fixed。
+
+    同步规则（让工作台的图片状态与复核结果一致）：
+      - accepted：保留自动标注，图片标记为 `verified`；
+      - ignored：保留自动标注，只清掉复核分；
+      - fixed：图片标记为 `manual`（人已经改过）。
     """
     if body.state not in _REVIEW_STATES:
         raise HTTPException(
             status_code=400,
             detail=f"state 必须是 {_REVIEW_STATES} 之一，收到 {body.state!r}",
         )
+
+    item = repo.get_review_item(review_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="复核项不存在")
     if not repo.resolve_review_item(review_id, body.state):
         raise HTTPException(status_code=404, detail="复核项不存在")
-    return {"ok": True, "state": body.state}
+
+    image_id = int(item["image_id"])
+    if body.state == "accepted":
+        repo.set_image_status(image_id, "verified")
+    elif body.state == "fixed":
+        repo.set_image_status(image_id, "manual")
+    repo.set_image_review_score(image_id, 0.0)
+
+    image = repo.get_image(image_id)
+    counts = repo.review_counts(image["project_id"]) if image else {}
+    return {
+        "ok": True,
+        "state": body.state,
+        "image_id": image_id,
+        "counts": counts,
+    }

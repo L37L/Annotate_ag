@@ -33,6 +33,11 @@ paths:
 storage:
   thumbnail_size: 256          # 网格缩略图边长（px）
   thumbnail_format: WEBP
+  # 索引完成后后台预热多少张缩略图（避免第一次滚网格时逐张同步解码）
+  # 索引后后台预生成缩略图的上限（按图片顺序扫描，已存在的会跳过）。
+  # 4500 张的项目滚到后半段时，未预热的图会临时同步生成，造成滚动卡顿；
+  # 调到 10000 覆盖常见的几千张项目。几十万张的大盘可按需调回。
+  thumbnail_warmup_limit: 10000
   contact_sheet:
     tile: 320                  # 拼图每格边长（px）
     max_images: 16             # 单张拼图最多拼几张
@@ -61,7 +66,10 @@ worker:
     - "${WORKER_DEVICE:-2080}"
   base_port: 9101
   # 空闲多久自动从显存卸载模型（秒）。共享服务器上做「好邻居」。
-  idle_unload_seconds: 600
+  # 注意：Agent 一轮对话可能持续几分钟，600 秒（10 分钟）会让模型在两次
+  # probe 之间被卸载，下一次又要重新加载 SAM3（几十秒）。默认改为 1 小时；
+  # 显存紧张时再调小，或设为 0 表示永不自动卸载。
+  idle_unload_seconds: 3600
   # backbone 批大小（2080 Ti 上保守；按可用显存自适应，OOM 自动减半重试）
   batch_size: 4
   decode_threads: 8            # 图像解码线程池（56 核，不动 GPU）
@@ -73,8 +81,9 @@ worker:
   allow_device_failover: true
   # 单个 worker 进程的显存上限比例（0~1，None 表示不限制）
   memory_fraction: null
-  # 交互式重算的 backbone 特征 LRU 缓存张数
-  feature_cache_size: 6
+  # 交互式重算 / Agent 探测的 backbone 特征 LRU 缓存张数。
+  # 一次 probe 默认抽样 12 张，缓存 12 张能让第二轮 probe 不再重算 backbone。
+  feature_cache_size: 12
 
   # 从 API 主动拉取任务（见 worker/pull.py）。
   # worker 是「拉」而不是「被推」：可随时启停、API 重启不影响在跑的任务。

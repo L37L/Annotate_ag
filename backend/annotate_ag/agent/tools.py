@@ -63,6 +63,8 @@ class ToolContext:
     session_id: str = ""
     # 已确认的 TaskSpec（供 create_task 缺省用）
     draft_spec: dict[str, Any] = field(default_factory=dict)
+    # 用户点「停止」时由 loop 设置；长循环（probe）需定期检查
+    cancel_event: Any = None
 
     @property
     def worker_base(self) -> str:
@@ -82,6 +84,8 @@ _TOOL_ORDER = (
     "name_crop",
     "list_tasks",
     "get_task_status",
+    "analyze_annotations",
+    "dedupe_annotations",
     "create_task",
     "export_dataset",
     "ask_human",
@@ -162,6 +166,38 @@ def tool_schemas() -> list[dict[str, Any]]:
             required=["task_id"],
         ),
         tool_schema(
+            "analyze_annotations",
+            "对项目或某个任务的标注做**只读**质量检查：重复/嵌套标注、贴边目标、"
+            "极小目标、低置信标注各有多少，以及重复簇的保留/可删建议。"
+            "用于回答「有没有重复标注」「边缘为什么不准」，或清理前先看规模。",
+            {
+                "task_id": {"type": "string", "description": "只看某个任务；留空看全项目"},
+                "image_ids": {
+                    "type": "array", "items": {"type": "integer"},
+                    "description": "只看这些图片（可选）",
+                },
+                "same_class_only": {
+                    "type": "boolean",
+                    "description": "只在同类别内判重，默认 true；false 时跨类别也查",
+                },
+                "limit_images": {"type": "integer", "description": "最多扫描多少张有标注的图，默认 200"},
+            },
+        ),
+        tool_schema(
+            "dedupe_annotations",
+            "**只读预览**重复标注：返回将要清理的条目，但不会删除任何东西。"
+            "真正的删除必须由用户在界面的「检查重复」里确认。"
+            "人工标注优先保留，同来源时保留分数更高/面积更大的那条。",
+            {
+                "task_id": {"type": "string", "description": "只看某个任务；留空看全项目"},
+                "image_ids": {
+                    "type": "array", "items": {"type": "integer"},
+                    "description": "只看这些图片（可选）",
+                },
+                "same_class_only": {"type": "boolean", "description": "默认 true"},
+            },
+        ),
+        tool_schema(
             "create_task",
             "生成一张「标注计划卡片」等用户确认。**不会立刻开工**——用户在前端点头后"
             "任务才真正创建。调用前应先用 probe_prompt 确认提示词有效。"
@@ -172,6 +208,15 @@ def tool_schemas() -> list[dict[str, Any]]:
                 "confidence": {"type": "number", "description": "置信度阈值"},
                 "limit": {"type": "integer", "description": "最多处理多少张；不填则全部"},
                 "tiling": {"type": "boolean", "description": "是否启用分块放大"},
+                "precision": {
+                    "type": "string",
+                    "enum": ["fast", "standard", "precise"],
+                    "description": "precise=对每个检出裁剪放大再分割，边缘更准但明显更慢",
+                },
+                "synonyms": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "英文同义词；主提示词零检出的图会用它们兜底重跑",
+                },
             },
             required=["prompt", "class_name"],
         ),
@@ -233,6 +278,8 @@ class ToolRegistry:
             "name_crop": self._name_crop,
             "list_tasks": self._list_tasks,
             "get_task_status": self._get_task_status,
+            "analyze_annotations": self._analyze_annotations,
+            "dedupe_annotations": self._dedupe_annotations,
             "create_task": self._create_task,
             "export_dataset": self._export_dataset,
             "ask_human": self._ask_human,
@@ -380,6 +427,50 @@ class ToolRegistry:
         except task_service.TaskError as exc:
             raise ToolError(str(exc)) from exc
 
+    def _analyze_annotations(
+        self,
+        task_id: str = "",
+        image_ids: list[int] | None = None,
+        same_class_only: bool = True,
+        limit_images: int = 200,
+    ) -> dict[str, Any]:
+        """只读质量检查：重复、贴边、极小、低置信。"""
+        from ..services import quality as quality_service
+
+        return quality_service.analyze(
+            self.ctx.project_id,
+            task_id=task_id or None,
+            image_ids=image_ids,
+            same_class_only=bool(same_class_only),
+            limit_images=int(limit_images),
+        )
+
+    def _dedupe_annotations(
+        self,
+        task_id: str = "",
+        image_ids: list[int] | None = None,
+        same_class_only: bool = True,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """只做预览。删除动作必须由用户在界面确认，模型不能直接删。
+
+        参数 dry_run 保留只是为了兼容旧调用；无论传什么都不会真正删除。
+        """
+        from ..services import quality as quality_service
+
+        result = quality_service.dedupe(
+            self.ctx.project_id,
+            task_id=task_id or None,
+            image_ids=image_ids,
+            same_class_only=bool(same_class_only),
+            dry_run=True,
+        )
+        result["note"] = (
+            "这只是预览。请让用户在顶部「检查重复」里查看并确认删除；"
+            "Agent 不会直接删除标注。"
+        )
+        return result
+
     # ------------------------------------------------------------------ #
     # 探测（最关键的一步）
     # ------------------------------------------------------------------ #
@@ -415,6 +506,8 @@ class ToolRegistry:
 
         with httpx.Client(timeout=300.0) as cli:
             for ref in sampled:
+                if self.ctx.cancel_event is not None and self.ctx.cancel_event.is_set():
+                    raise ToolError("用户已停止本次操作")
                 try:
                     resp = cli.post(f"{self.ctx.worker_base}/annotate", json={
                         "image_path": str(ref.abs_path),
@@ -423,6 +516,8 @@ class ToolRegistry:
                         "confidence": float(confidence),
                         "tiling": {"enabled": bool(tiling)},
                         "return_masks": True,
+                        # 复用 backbone 特征：第二轮 probe（如开分块对比）不必重算编码
+                        "cache_key": str(ref.abs_path),
                     })
                     resp.raise_for_status()
                     data = resp.json()
@@ -532,7 +627,8 @@ class ToolRegistry:
 
     def _create_task(self, prompt: str, class_name: str, confidence: float = 0.35,
                      limit: int | None = None, tiling: bool = False,
-                     name_en: str = "") -> dict[str, Any]:
+                     name_en: str = "", synonyms: list[str] | None = None,
+                     precision: str = "standard") -> dict[str, Any]:
         """**不直接建任务**，而是生成一张「计划确认卡片」等用户点头。
 
         为什么：建任务是全流程里唯一有真实副作用的昂贵动作（可能跑几万张图）。
@@ -552,12 +648,18 @@ class ToolRegistry:
             "intent": "annotate",
             "project_id": self.ctx.project_id,
             "images": {"source": source, "limit": limit} if limit else {"source": source},
-            "classes": [{"name": class_name, "name_en": name_en or prompt}],
+            "classes": [{
+                "name": class_name,
+                "name_en": name_en or prompt,
+                "synonyms_en": [s for s in (synonyms or []) if s.strip()],
+            }],
             "method": {
                 "type": "text_prompt",
                 "prompt": prompt,
                 "confidence": float(confidence),
                 "tiling": {"enabled": bool(tiling)},
+                "precision": precision if precision in
+                ("fast", "standard", "precise") else "standard",
             },
             "granularity": "mask+polygon",
             "verification": {"enabled": True, "level": "basic"},

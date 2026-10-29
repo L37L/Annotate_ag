@@ -111,10 +111,19 @@ def create_annotation_task(
         for c in spec.classes:
             repo.find_or_create_class(project_id, name=c.name, name_en=c.name_en)
 
+    # 任务名里直接写清「全量 / 小批量」，避免前端把全量任务也标成小批量。
+    # 判定看实际处理的图片数，而不是是否写了 limit：limit 可能恰好等于总数。
+    project_total = repo.count_images(project_id)
+    is_batch = project_total > 0 and len(ids) < project_total
+    default_name = (
+        f"{'、'.join(c.name for c in spec.classes) or '标注'} · "
+        f"{'小批量' if is_batch else '全量'} {len(ids)} 张"
+    )
+
     task = repo.create_task(
         project_id=project_id,
         spec=spec.model_dump(mode="json"),
-        name=name or "、".join(c.name for c in spec.classes) or "标注任务",
+        name=name or default_name,
         image_ids=ids,
     )
     db.emit_event("task_created", {"task_id": task["id"], "total": len(ids)},
@@ -201,15 +210,28 @@ def summarize(task_id: str) -> dict[str, Any]:
     method = spec.get("method") or {}
     classes = [c.get("name") for c in (spec.get("classes") or [])]
 
+    # 全量还是小批量：看实际任务规模与项目总图数，不能只看有没有写 limit。
+    project_total = repo.count_images(task["project_id"])
+    image_limit = (spec.get("images") or {}).get("limit")
+    is_batch = project_total > 0 and 0 < p["total"] < project_total
+
     return {
         "task_id": task_id,
+        "task_name": task.get("name", ""),
+        "task_kind": "batch" if is_batch else "full",
+        "image_limit": image_limit,
+        "project_image_count": project_total,
         "state": task["state"],
         "classes": classes,
         "prompt": method.get("prompt"),
         "confidence": method.get("confidence"),
+        "precision": method.get("precision", "standard"),
         "progress": p,
         "percent": round((p["done"] + p["failed"]) / p["total"] * 100, 1) if p["total"] else 0.0,
         "failure_reasons": reasons,
+        # 结果统计：检出数、零检出、待复核、人工改过的数量、结果样例
+        # 前端用它渲染结果卡片；Agent 用它回答「跑得怎么样」「和人工比如何」
+        "results": repo.task_result_stats(task_id),
         "elapsed_seconds": (
             round((task.get("finished_at") or db.now()) - (task.get("started_at") or 0), 1)
             if task.get("started_at") else None

@@ -46,7 +46,10 @@ export default function ImageGrid({
     return () => ro.disconnect()
   }, [])
 
-  const columns = Math.max(1, Math.floor((width + GAP) / (CELL_W + GAP)))
+  // 左栏可以拖到 140px：此时固定 164px 的格子会横向溢出。
+  // 让格子宽度跟着可用宽度收缩（下限 72px），窄栏也能正常显示。
+  const cellW = Math.min(CELL_W, Math.max(72, width - GAP))
+  const columns = Math.max(1, Math.floor((width + GAP) / (cellW + GAP)))
   const rowCount = Math.ceil(images.length / columns)
 
   const virtualizer = useVirtualizer({
@@ -85,48 +88,74 @@ export default function ImageGrid({
                   right: 0,
                   height: CELL_H,
                   display: 'grid',
-                  gridTemplateColumns: `repeat(${columns}, ${CELL_W}px)`,
+                  gridTemplateColumns: `repeat(${columns}, ${cellW}px)`,
                   gap: GAP,
                 }}
               >
-                {rowImages.map((img) => {
-                  const meta = statusMeta(img.status)
-                  const active = img.id === currentId
-                  return (
-                    <button
-                      type="button"
-                      key={img.id}
-                      className={`grid-cell${active ? ' active' : ''}`}
-                      onClick={() => onPick(img.id)}
-                      title={img.rel_path}
-                    >
-                      <div className="grid-thumb">
-                        <img
-                          src={api.thumbnailUrl(img.id)}
-                          alt={img.rel_path}
-                          loading="lazy"
-                          decoding="async"
-                        />
-                        {img.review_score > 0.4 && (
-                          <span className="badge-review" title={`复核分 ${img.review_score.toFixed(2)}`}>
-                            复核
-                          </span>
-                        )}
-                      </div>
-                      <div className="grid-caption">
-                        <span className="dot" style={{ background: meta.color }} />
-                        <span className="name">{baseName(img.rel_path)}</span>
-                        <span className="count">{img.annotation_count ?? 0}</span>
-                      </div>
-                    </button>
-                  )
-                })}
+                {rowImages.map((img) => (
+                  <GridCell
+                    key={img.id}
+                    image={img}
+                    active={img.id === currentId}
+                    onPick={onPick}
+                  />
+                ))}
               </div>
             )
           })}
         </div>
       )}
     </div>
+  )
+}
+
+/**
+ * 单个网格单元。
+ *
+ * 缩略图是懒加载的；在它到达之前先显示骨架，避免出现「文件名/状态标签
+ * 先出现、缩略图后出现」的突兀感。加载失败也停止骨架动画，避免一直闪。
+ */
+function GridCell({
+  image,
+  active,
+  onPick,
+}: {
+  image: ImageRow
+  active: boolean
+  onPick: (id: number) => void
+}) {
+  const [loaded, setLoaded] = useState(false)
+  const meta = statusMeta(image.status)
+
+  return (
+    <button
+      type="button"
+      className={`grid-cell${active ? ' active' : ''}`}
+      onClick={() => onPick(image.id)}
+      title={image.rel_path}
+    >
+      <div className={`grid-thumb${loaded ? ' loaded' : ''}`}>
+        {!loaded && <div className="thumb-skeleton" />}
+        <img
+          src={api.thumbnailUrl(image.id)}
+          alt={image.rel_path}
+          loading="lazy"
+          decoding="async"
+          onLoad={() => setLoaded(true)}
+          onError={() => setLoaded(true)}
+        />
+        {image.review_score > 0.4 && (
+          <span className="badge-review" title={`复核分 ${image.review_score.toFixed(2)}`}>
+            复核
+          </span>
+        )}
+      </div>
+      <div className="grid-caption">
+        <span className="dot" style={{ background: meta.color }} />
+        <span className="name">{baseName(image.rel_path)}</span>
+        <span className="count">{image.annotation_count ?? 0}</span>
+      </div>
+    </button>
   )
 }
 

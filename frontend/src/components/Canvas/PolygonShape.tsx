@@ -1,5 +1,5 @@
 import type Konva from 'konva'
-import { Circle, Group, Line, Tag, Text } from 'react-konva'
+import { Circle, Group, Label, Line, Tag, Text } from 'react-konva'
 import { useRef } from 'react'
 
 import type { EditAnnotation } from '../../api/types'
@@ -133,20 +133,22 @@ export default function PolygonShape({
         ))}
 
       {selected && poly.length >= 3 && (
-        <Tag
+        // ⚠️ Tag 是 Konva 的 Shape，不是容器，不能把 Text 作为子节点。
+        // 必须用 Label（Group）包住 Tag 和 Text，否则点击多边形时
+        // react-konva 会执行 tag.add(text) -> "parentInstance.add is not a function"。
+        <Label
           x={poly.reduce((m, p) => Math.min(m, p[0]), Infinity)}
           y={poly.reduce((m, p) => Math.min(m, p[1]), Infinity) - 20 / scale}
-          fill={color}
-          cornerRadius={3 / scale}
           listening={false}
         >
+          <Tag fill={color} cornerRadius={3 / scale} />
           <Text
             text={`${poly.length} 点 · 面积 ${area.toFixed(0)}px²`}
             fontSize={12 / scale}
             padding={4 / scale}
             fill="#0b0b0e"
           />
-        </Tag>
+        </Label>
       )}
     </Group>
   )

@@ -93,3 +93,32 @@ def task_preview(task_id: str, limit: int = 20) -> dict:
     """已完成作业的结果预览（前端任务面板里展示）。"""
     jobs = repo.jobs_for_task(task_id, state="done")[:limit]
     return {"jobs": jobs}
+
+
+@router.get("/tasks/{task_id}/images")
+def list_task_images(task_id: str, cursor: int = 0, limit: int = 300) -> dict:
+    """任务批次的图片列表，供工作台按批次浏览与前后切换。"""
+    if repo.get_task(task_id) is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    limit = max(1, min(int(limit), 1000))
+    rows = repo.list_task_images(task_id, cursor=cursor, limit=limit)
+    next_cursor = rows[-1]["id"] if len(rows) == limit else None
+    counts = repo.annotation_counts([r["id"] for r in rows])
+    for r in rows:
+        r["annotation_count"] = counts.get(r["id"], 0)
+        r["has_thumbnail"] = bool(r.get("thumb_path"))
+    return {
+        "task_id": task_id,
+        "images": rows,
+        "next_cursor": next_cursor,
+        "total": repo.count_task_images(task_id),
+    }
+
+
+@router.post("/tasks/{task_id}/discard")
+def discard_task_results(task_id: str) -> dict:
+    """丢弃该任务的自动标注（保留人工修改），用于「换方案重试」。"""
+    if repo.get_task(task_id) is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    result = repo.discard_task_results(task_id)
+    return {"ok": True, **result}

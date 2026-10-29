@@ -13,7 +13,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from ..agent.loop import AgentLoop
+from ..agent.loop import AgentLoop, request_cancel
 from ..agent.llm import LLMError, get_provider
 from ..services import repository as repo
 
@@ -77,6 +77,19 @@ def agent_health() -> dict:
         return {"available": bool(info.get("has_key")), **info}
     except LLMError as exc:
         return {"available": False, "error": str(exc)}
+
+
+@router.post("/agent/sessions/{session_id}/cancel")
+def cancel_session(session_id: str) -> dict:
+    """请求停止当前会话正在跑的这一轮。
+
+    取消信号在「工具轮次之间」和 probe 的逐图循环里生效；已经发出的 LLM
+    请求通常无法中断，会等它返回后再停。不会删除已经产生的消息。
+    """
+    if repo.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    request_cancel(session_id)
+    return {"ok": True, "message": "已请求停止；当前步骤结束后生效"}
 
 
 @router.post("/agent/sessions/{session_id}/messages")

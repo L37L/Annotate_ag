@@ -91,6 +91,10 @@ export interface EditAnnotation {
   maskIndex: number
   score: number
   source: AnnotationSource
+  /** 后端标注版本（新画的没有） */
+  version?: number
+  /** 本次加载后被用户改过；保存时据此决定 auto/verified 是否降级为 edited */
+  dirty?: boolean
 }
 
 export interface AnnotationsResponse {
@@ -98,12 +102,88 @@ export interface AnnotationsResponse {
   annotations: Annotation[]
   masks: Rle[]
   classes: ClassLabel[]
+  /** 当前标注内容指纹；保存时带回，防止覆盖任务/Agent 的新结果 */
+  fingerprint: string
+}
+
+/** 交互式 SAM（点/框提示）返回的一条结果。坐标均为原图像素。 */
+export interface RefineDetection {
+  bbox: [number, number, number, number]
+  polygon: number[][]
+  /** 在该图 mask 文件里的绝对下标；-1 表示没有 mask */
+  mask_index: number
+  area: number
+  score: number
+  presence?: number | null
+  label?: string
+}
+
+export interface RefineResponse {
+  image_id: number
+  width: number
+  height: number
+  count: number
+  detections: RefineDetection[]
+  /** 本次请求新增的 mask（下标从 mask_index_base 开始） */
+  masks: Rle[]
+  mask_index_base: number
+}
+
+export interface QualityPair {
+  keep_id: number
+  drop_id: number
+  class_id: number | null
+  iou: number
+  containment: number
+  keep_score: number
+  drop_score: number
+  keep_source: string
+  drop_source: string
+}
+
+export interface QualityCluster {
+  image_id: number
+  rel_path: string
+  keep_id: number
+  keep_source: string
+  keep_score: number
+  drop_ids: number[]
+  pairs: QualityPair[]
+}
+
+export interface QualityReport {
+  project_id: string
+  task_id: string | null
+  images_scanned: number
+  annotations_scanned: number
+  images_with_duplicates: number
+  duplicate_groups: number
+  removable: number
+  removable_ids: number[]
+  clusters: QualityCluster[]
+  truncated_clusters: number
+  quality: {
+    border_touching: number
+    tiny: number
+    low_confidence: number
+    by_source: Record<string, number>
+  }
+  thresholds: {
+    same_class_only: boolean
+    iou: number
+    containment: number
+  }
+  recommendation: string
+  dry_run?: boolean
+  removed?: number
 }
 
 export interface Task {
   id: string
   project_id: string
   name: string
+  /** 后端返回的任务说明书（TaskSpec），用于判断全量/小批量 */
+  spec_json?: Record<string, unknown>
   state: 'pending' | 'running' | 'done' | 'partial' | 'failed' | 'cancelled'
   total: number
   done: number
@@ -113,6 +193,50 @@ export interface Task {
   started_at: number | null
   finished_at: number | null
   progress?: { total: number; done: number; failed: number; running: number }
+}
+
+/** 任务完成后的结果统计（`/api/tasks/{id}/summary` 的 results 字段）。 */
+export interface TaskResultStats {
+  images_done: number
+  images_with_detections: number
+  images_empty: number
+  detections: number
+  review_pending: number
+  /** 当前标注来源分布：auto / manual / edited / verified */
+  source_counts: Record<string, number>
+  sample: {
+    image_id: number
+    rel_path: string
+    width: number
+    height: number
+    written: number
+  }[]
+}
+
+export interface TaskImagesResponse {
+  task_id: string
+  images: ImageRow[]
+  next_cursor: number | null
+  total: number
+}
+
+export interface TaskSummary {
+  task_id: string
+  task_name?: string
+  /** 实际处理张数少于项目总图数时是 batch；否则 full */
+  task_kind: 'batch' | 'full'
+  image_limit: number | null
+  project_image_count: number
+  state: Task['state']
+  classes: string[]
+  prompt: string | null
+  confidence: number | null
+  precision?: 'fast' | 'standard' | 'precise'
+  progress: { total: number; done: number; failed: number; running: number }
+  percent: number
+  failure_reasons: Record<string, number>
+  results: TaskResultStats
+  elapsed_seconds: number | null
 }
 
 /** 探测返回的统计量。**这些数字是给模型看的**（模型看不到图）。 */

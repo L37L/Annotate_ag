@@ -65,32 +65,125 @@ def box_iou(a: Sequence[float], b: Sequence[float]) -> float:
     return inter / union if union > 0 else 0.0
 
 
-def nms(detections: list[Detection], iou_threshold: float = 0.6) -> list[Detection]:
-    """按分数从高到低贪心抑制重叠框。
+def _box_overlap_stats(
+    a: Sequence[float], b: Sequence[float]
+) -> tuple[float, float]:
+    """返回 (IoU, 包含度)。包含度 = 交集 / 较小框面积。
 
-    分块推理会让同一个目标在相邻块里被检出多次，必须去重。
-    优先用 mask IoU（更准），没有 mask 时退回框 IoU。
+    嵌套重复（同个目标被拆成整体 + 局部）的 IoU 可能只有 0.3，
+    但包含度接近 1；只看 IoU 会把它们都留下。
+    """
+    ax1, ay1, ax2, ay2 = a[:4]
+    bx1, by1, bx2, by2 = b[:4]
+    inter = max(0.0, min(ax2, bx2) - max(ax1, bx1)) * \
+        max(0.0, min(ay2, by2) - max(ay1, by1))
+    if inter <= 0:
+        return 0.0, 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    smaller = min(area_a, area_b)
+    return (
+        inter / union if union > 0 else 0.0,
+        inter / smaller if smaller > 0 else 0.0,
+    )
+
+
+def _overlap_stats(a: Detection, b: Detection) -> tuple[float, float]:
+    """(IoU, 包含度)，有 mask 且形状一致时用 mask 计算。
+
+    性能注意：非分块模式下也会对一次推理的多条结果做 NMS。密集场景可能有
+    几十上百条 mask，直接在全分辨率上两两求交会非常慢。这里：
+      - 框几乎不重叠时直接返回框指标，不做 mask 运算；
+      - mask 超过 256px 时按步长降采样后再求交（判重不需要像素级精度）。
+    降采样后如果小目标的 mask 变空，则退回框指标。
+    """
+    box_iou_v, box_contain = _box_overlap_stats(a.bbox, b.bbox)
+    if box_iou_v < 0.05 and box_contain < 0.1:
+        return box_iou_v, box_contain
+    if a.mask is None or b.mask is None or a.mask.shape != b.mask.shape:
+        return box_iou_v, box_contain
+
+    h, w = a.mask.shape
+    stride = max(1, int(np.ceil(max(h, w) / 256)))
+    am = a.mask[::stride, ::stride] if stride > 1 else a.mask
+    bm = b.mask[::stride, ::stride] if stride > 1 else b.mask
+    # 小目标降采样后可能整块消失；此时框指标更可靠
+    if not am.any() or not bm.any():
+        return box_iou_v, box_contain
+
+    inter = np.logical_and(am, bm).sum()
+    if inter == 0:
+        return 0.0, 0.0
+    union = np.logical_or(am, bm).sum()
+    smaller = min(int(am.sum()), int(bm.sum()))
+    return (
+        float(inter) / float(union) if union else 0.0,
+        float(inter) / float(smaller) if smaller else 0.0,
+    )
+
+
+def _merge_into(base: Detection, other: Detection) -> None:
+    """把重复检出并进 base（就地修改）。
+
+    分块推理时同一个目标在相邻块里各有一份 mask，各自都被裁在块边界上。
+    直接丢掉低分那份，保留的 mask 可能缺一块——这正是「边缘不准」的常见来源。
+    这里改为取并集：既去重，又把被切掉的边缘补回来。
+    """
+    if base.mask is not None and other.mask is not None \
+            and base.mask.shape == other.mask.shape:
+        base.mask = np.logical_or(base.mask, other.mask)
+        ys, xs = np.nonzero(base.mask)
+        if xs.size:
+            base.bbox = (
+                float(xs.min()), float(ys.min()),
+                float(xs.max() + 1), float(ys.max() + 1),
+            )
+    else:
+        x1 = min(base.bbox[0], other.bbox[0])
+        y1 = min(base.bbox[1], other.bbox[1])
+        x2 = max(base.bbox[2], other.bbox[2])
+        y2 = max(base.bbox[3], other.bbox[3])
+        base.bbox = (x1, y1, x2, y2)
+
+    base.score = max(float(base.score), float(other.score))
+    merged = int(base.meta.get("merged", 1)) + int(other.meta.get("merged", 1))
+    base.meta["merged"] = merged
+
+
+def nms(
+    detections: list[Detection],
+    iou_threshold: float = 0.6,
+    containment_threshold: float = 0.85,
+    merge: bool = True,
+) -> list[Detection]:
+    """按分数从高到低贪心抑制重复检出。
+
+    判重同时看 IoU 与包含度；命中重复时默认把 mask 取并集（merge=True），
+    而不是简单丢掉低分那份——后者会留下被分块边界裁掉一角的 mask。
     """
     if not detections:
         return []
     ordered = sorted(detections, key=lambda d: d.score, reverse=True)
     kept: list[Detection] = []
     for det in ordered:
-        if any(_overlap(det, k) > iou_threshold for k in kept):
+        duplicate_of: Detection | None = None
+        for k in kept:
+            iou, contain = _overlap_stats(det, k)
+            if iou > iou_threshold or contain > containment_threshold:
+                duplicate_of = k
+                break
+        if duplicate_of is not None:
+            if merge:
+                _merge_into(duplicate_of, det)
             continue
         kept.append(det)
     return kept
 
 
 def _overlap(a: Detection, b: Detection) -> float:
-    if a.mask is not None and b.mask is not None \
-            and a.mask.shape == b.mask.shape:
-        inter = np.logical_and(a.mask, b.mask).sum()
-        if inter == 0:
-            return 0.0
-        union = np.logical_or(a.mask, b.mask).sum()
-        return float(inter) / float(union) if union else 0.0
-    return box_iou(a.bbox, b.bbox)
+    """兼容旧调用：只返回 IoU。"""
+    return _overlap_stats(a, b)[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -108,12 +201,17 @@ def annotate_image(
     cache_key: str | None = None,
     tiling: dict[str, Any] | None = None,
     nms_iou: float = 0.6,
+    nms_containment: float = 0.85,
+    precision: str = "standard",
+    refine_crop_count: int = 0,
 ) -> tuple[list[Detection], dict[str, Any]]:
     """对单张图跑标注。
 
     Args:
         image: PIL.Image（调用方负责 EXIF 转正）
         tiling: {"enabled": bool, "grid": [c, r], "overlap": float}
+        precision: fast | standard | precise。precise 会对每个检出裁剪放大后再分割一次，
+            用更多像素换更贴合的边缘（很慢，只建议在用户明确要求时开）。
     Returns:
         (detections, timings)
     """
@@ -122,6 +220,7 @@ def annotate_image(
 
     tiling = tiling or {}
     use_tiling = bool(tiling.get("enabled")) and not box_prompts
+    width, height = image.size
 
     if not use_tiling:
         if box_prompts:
@@ -134,29 +233,168 @@ def annotate_image(
                 image, text=text, confidence=confidence,
                 label=label, cache_key=cache_key,
             )
-        times["total"] = round(time.time() - t0, 3)
-        times["tiles"] = 1
-        return dets, times
+        raw = len(dets)
+        dets = nms(dets, iou_threshold=nms_iou,
+                   containment_threshold=nms_containment, merge=True)
+        times.update({
+            "tiles": 1,
+            "raw_detections": raw,
+            "after_nms": len(dets),
+        })
+    else:
+        # ---- 分块放大 ----
+        grid = tuple(tiling.get("grid", (2, 2)))
+        overlap = float(tiling.get("overlap", 0.2))
+        tiles = make_tiles(width, height, grid, overlap)
 
-    # ---- 分块放大 ----
-    grid = tuple(tiling.get("grid", (2, 2)))
-    overlap = float(tiling.get("overlap", 0.2))
-    width, height = image.size
-    tiles = make_tiles(width, height, grid, overlap)
+        all_dets: list[Detection] = []
+        for (x0, y0, x1, y1) in tiles:
+            crop = image.crop((x0, y0, x1, y1))
+            part = adapter.annotate(crop, text=text, confidence=confidence, label=label)
+            for d in part:
+                all_dets.append(_remap(d, x0, y0, width, height))
 
-    all_dets: list[Detection] = []
-    for (x0, y0, x1, y1) in tiles:
-        crop = image.crop((x0, y0, x1, y1))
-        part = adapter.annotate(crop, text=text, confidence=confidence, label=label)
-        for d in part:
-            all_dets.append(_remap(d, x0, y0, width, height))
+        dets = nms(
+            all_dets, iou_threshold=nms_iou,
+            containment_threshold=nms_containment, merge=True,
+        )
+        times.update({
+            "tiles": len(tiles),
+            "raw_detections": len(all_dets),
+            "after_nms": len(dets),
+        })
 
-    merged = nms(all_dets, iou_threshold=nms_iou)
+    if precision == "precise" and dets:
+        # 对每个检出裁出带边距的小图再跑一次：同一个目标在小图里占的像素更多，
+        # mask 边缘更准。默认只精修前 N 个，避免密集场景把耗时放大一个量级。
+        dets, crop_times = refine_detection_edges(
+            adapter, image, dets,
+            text=text, confidence=confidence, label=label,
+            max_crops=refine_crop_count or 12,
+            nms_iou=nms_iou, nms_containment=nms_containment,
+        )
+        times.update(crop_times)
+
     times["total"] = round(time.time() - t0, 3)
-    times["tiles"] = len(tiles)
-    times["raw_detections"] = len(all_dets)
-    times["after_nms"] = len(merged)
-    return merged, times
+    return dets, times
+
+
+def _crop_match_score(
+    original: Detection, candidate: Detection
+) -> float:
+    """候选检出与原检出的匹配度，用于在裁剪图的多条结果里挑回原来那个目标。"""
+    ox1, oy1, ox2, oy2 = original.bbox
+    cx1, cy1, cx2, cy2 = candidate.bbox
+    inter = max(0.0, min(ox2, cx2) - max(ox1, cx1)) * \
+        max(0.0, min(oy2, cy2) - max(oy1, cy1))
+    if inter <= 0:
+        return 0.0
+    orig_area = max(1.0, (ox2 - ox1) * (oy2 - oy1))
+    cand_area = max(1.0, (cx2 - cx1) * (cy2 - cy1))
+    center_inside = (
+        ox1 <= (cx1 + cx2) / 2 <= ox2 and oy1 <= (cy1 + cy2) / 2 <= oy2
+    )
+    return (
+        inter / orig_area * 0.55
+        + inter / cand_area * 0.35
+        + (0.1 if center_inside else 0.0)
+    )
+
+
+def refine_detection_edges(
+    adapter,
+    image,
+    detections: list[Detection],
+    *,
+    text: str,
+    confidence: float,
+    label: str,
+    max_crops: int = 12,
+    margin: float = 0.15,
+    nms_iou: float = 0.6,
+    nms_containment: float = 0.85,
+) -> tuple[list[Detection], dict[str, Any]]:
+    """裁剪放大精修：对每个检出裁一块带边距的小图，重新分割后替换几何。
+
+    为什么要这样：SAM3 把整图缩到 1008×1008。一张 4K 图里的船在整图推理时
+    只有几百像素，mask 边缘自然粗；裁出它附近的一小块后，同一目标在 1008 输入里
+    占的像素多得多，边缘会明显贴合。代价是每个检出多一次 backbone + decoder，
+    所以有 max_crops 上限，并且只由 `method.precision='precise'` 触发。
+    """
+    t0 = time.time()
+    width, height = image.size
+    out: list[Detection] = []
+    refined = 0
+    tried = 0
+
+    for det in detections:
+        if tried >= max_crops:
+            out.append(det)
+            continue
+
+        x1, y1, x2, y2 = det.bbox
+        bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+        pad_x, pad_y = bw * margin, bh * margin
+        cx1 = int(max(0, x1 - pad_x))
+        cy1 = int(max(0, y1 - pad_y))
+        cx2 = int(min(width, x2 + pad_x))
+        cy2 = int(min(height, y2 + pad_y))
+        if cx2 - cx1 < 16 or cy2 - cy1 < 16:
+            out.append(det)
+            continue
+
+        tried += 1
+        crop = image.crop((cx1, cy1, cx2, cy2))
+        try:
+            part = adapter.annotate(
+                crop, text=text, confidence=confidence, label=label,
+            )
+        except Exception as exc:  # noqa: BLE001 - 精修失败不该让整张图失败
+            logger.debug("裁剪精修失败（保留原检出）: %s", exc)
+            out.append(det)
+            continue
+
+        crop_area = max(1.0, (cx2 - cx1) * (cy2 - cy1))
+        candidates: list[tuple[float, Detection]] = []
+        for cand in part:
+            # 裁出来的图里如果只返回「整个裁剪区域」，那多半是没定位到目标
+            cw = max(0.0, cand.bbox[2] - cand.bbox[0])
+            ch = max(0.0, cand.bbox[3] - cand.bbox[1])
+            if cw * ch > crop_area * 0.9:
+                continue
+            mapped = _remap(cand, cx1, cy1, width, height)
+            score = _crop_match_score(det, mapped)
+            if score > 0:
+                candidates.append((score, mapped))
+
+        if not candidates:
+            out.append(det)
+            continue
+
+        candidates.sort(key=lambda kv: kv[0], reverse=True)
+        best = candidates[0][1]
+        # 保留原分数作为「这条标注有多可信」，几何换成更精细的版本
+        out.append(Detection(
+            bbox=best.bbox,
+            score=max(float(det.score), float(best.score)),
+            mask=best.mask,
+            label=best.label or det.label or label,
+            source=det.source,
+            presence=det.presence,
+            meta={**det.meta, "crop_refined": True},
+        ))
+        refined += 1
+
+    merged = nms(
+        out, iou_threshold=nms_iou,
+        containment_threshold=nms_containment, merge=True,
+    )
+    return merged, {
+        "crop_refined": refined,
+        "crop_refine_candidates": tried,
+        "crop_refine_seconds": round(time.time() - t0, 3),
+        "after_crop_refine": len(merged),
+    }
 
 
 def _remap(det: Detection, dx: int, dy: int, full_w: int, full_h: int) -> Detection:

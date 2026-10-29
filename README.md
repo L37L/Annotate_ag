@@ -16,7 +16,21 @@ YOLO / COCO / VOC / LabelMe 数据集。
 5. 结果落库，低置信/零检出/极小目标的图进入**复核队列**；
 6. 按需导出（单文件夹或 train/val/test 划分；5 种格式）。
 
+Agent 还支持：重复/嵌套标注分析与清理（人工标注优先保留）、主提示词零检出时用同义词
+兜底、以及逐检出裁剪放大的「精确边缘」模式（更慢，但 mask 更贴合）。
+
 也可以完全不用 Agent：手动框选、画多边形、改类别、导出。
+
+手动标注常用操作：
+
+- `V` 选择/编辑，`B` 画框，`G` 画多边形；
+- `S` SAM 点提示（左键正样本，Shift+左键负样本），`Shift+B` SAM 框提示；
+  `Enter` 采用 SAM 结果，`Esc` 清除；
+- `←` / `→` 在当前图片列表里切换（有未保存修改会先自动保存），`Ctrl+S` 保存，`F` 适应窗口；
+- 右侧「本图标注」选中一条后可点「AI 精修选中」，用原框重新分割以贴合边缘。
+
+首页项目卡片支持打开、重命名、重新索引和删除（删除会清理该项目的标注/mask/缩略图，
+不会删除原始图片文件）。
 
 ---
 
@@ -32,11 +46,19 @@ $EDITOR .env
 # 1) 自检（先看缺什么）
 ./scripts/doctor.sh
 
-# 2) 起服务
+# 2) 一键启动 worker + API + 前端（三个进程并行启动）
+./scripts/start_all.sh
+
+# 停止 / 查看状态
+./scripts/start_all.sh stop
+./scripts/start_all.sh status
+```
+
+如果更习惯分开调试，也可以分别运行：
+
+```bash
 ./scripts/start_worker.sh --device 2080      # GPU worker，端口 9101
 ./scripts/start_api.sh                       # API，端口 8010
-
-# 3) 起前端
 cd frontend && npm run dev                   # http://localhost:5173
 ```
 
@@ -55,6 +77,10 @@ export DEEPSEEK_API_KEY=sk-...
 ```
 
 没配 key 时 Agent 面板会明确提示不可用，**纯人工标注完全不受影响**。
+
+> **安全边界**：API/worker 默认只监听 `127.0.0.1`，且没有应用层鉴权。
+> 远程使用时请用 SSH 端口转发（例如 `ssh -L 5173:127.0.0.1:5173 ...`），
+> 不要把 8010/9101 直接暴露到公网。删除项目、清理重复标注等接口没有登录保护。
 
 ---
 
@@ -76,6 +102,22 @@ export DEEPSEEK_API_KEY=sk-...
 
 端到端那一条是最有说服力的：它指向一个真实文件夹（LLVIP 3463 张），跑完整的
 MVP 链路，并校验导出产物的坐标、类别号、划分结果是否合法。
+
+### Cityscapes val 人工标注评测（2026-10-27）
+
+用 `cityscapes_cleaned/images/val` 的 6 张代表图、125 个 thing 连通域，模拟人工
+操作员走系统 API 完成点/框 SAM 辅助标注，再和官方语义 mask 逐像素对比：
+
+```bash
+# 标注（走 /api/images/{id}/refine 与 /api/images/{id}/annotations）
+python scripts/eval_cityscapes_val.py
+# 评测 + 生成可视化差异图
+python scripts/eval_cityscapes_metrics.py
+```
+
+最终系统（小框自动外扩、提示结果校验/裁剪、点框择优）结果：**micro IoU 0.8678，
+precision 0.9046，recall 0.9552，GT 实例覆盖@0.5 97.6%**。完整分类别指标、四轮
+迭代对比和差异图在 `data/eval_cityscapes/`（运行时目录，不进入 Git）。
 
 ---
 
@@ -259,3 +301,7 @@ Annotate_ag/
 | Qwen3-VL 三视图查验 | 方案里的 Track 2，代码未写（`name_crop` 会明确返回「不可用」而不是编造） |
 | TTA 自一致性、零检出二遍 | 复核管线目前只落了结构性检查 |
 | VOC/LabelMe 的端到端验证 | 导出器已实现，但只在单测里覆盖 |
+| 多类别的 UI/Agent 入口 | 引擎已支持逐类推理（worker 每类跑一次），但计划卡片和 `create_task` 工具仍默认单类别；多类任务可走 `/api/projects/{id}/tasks` |
+| stuff/语义类标注 | 数据模型是实例式的；道路/建筑/天空只能当大实例画，没有语义分割专用模式 |
+| Agent 流式输出 | `/messages` 仍是同步返回；有耗时计时和「停止」按钮，但不逐 token 推送 |
+| 应用层鉴权 | API 只监听 127.0.0.1；远程请走 SSH 隧道，见上方安全边界 |

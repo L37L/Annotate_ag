@@ -1,4 +1,7 @@
-import type { ClassLabel } from '../api/types'
+import { useState } from 'react'
+
+import { api, errorText } from '../api/client'
+import type { ClassLabel, RefineDetection } from '../api/types'
 import { useEditor } from '../store/editorStore'
 
 export interface AnnotationListProps {
@@ -18,9 +21,56 @@ export default function AnnotationList({ classes }: AnnotationListProps) {
   const select = useEditor((s) => s.select)
   const deleteSelected = useEditor((s) => s.deleteSelected)
   const clearAll = useEditor((s) => s.clearAll)
+  const imageId = useEditor((s) => s.imageId)
+  const updateAnnotation = useEditor((s) => s.updateAnnotation)
+
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState('')
 
   const nameOf = (id: number) => classes.find((c) => c.id === id)?.name ?? `#${id}`
   const colorOf = (id: number) => classes.find((c) => c.id === id)?.color ?? '#888'
+
+  /** 用当前框作为正样本提示，让 SAM 重新分割这条标注（改善边缘）。 */
+  const refineSelected = async () => {
+    if (imageId == null || selected.length !== 1 || busy) return
+    const target = annotations.find((a) => a.uid === selected[0])
+    if (!target) return
+    setBusy(true)
+    setNote('')
+    try {
+      const res = await api.refineImage(imageId, {
+        boxes: [[target.bbox[0], target.bbox[1], target.bbox[2], target.bbox[3], true]],
+        confidence: 0.3,
+        precise: true,
+      })
+      if (res.detections.length === 0) {
+        setNote('没有分割出结果，可改用画布上的点提示')
+        return
+      }
+      const [tx1, ty1, tx2, ty2] = target.bbox
+      const targetArea = Math.max(1, (tx2 - tx1) * (ty2 - ty1))
+      const score = (d: RefineDetection) => {
+        const [x1, y1, x2, y2] = d.bbox
+        const inter = Math.max(0, Math.min(tx2, x2) - Math.max(tx1, x1)) *
+          Math.max(0, Math.min(ty2, y2) - Math.max(ty1, y1))
+        const candArea = Math.max(1, (x2 - x1) * (y2 - y1))
+        return inter / targetArea + 0.3 * (inter / candArea)
+      }
+      const best = res.detections.reduce((a, b) => (score(b) > score(a) ? b : a))
+      updateAnnotation(target.uid, {
+        bbox: best.bbox,
+        polygon: best.polygon,
+        maskIndex: best.mask_index,
+        score: best.score,
+        source: 'edited',
+      })
+      setNote('已替换为 AI 精修结果，按 Ctrl+S 保存')
+    } catch (e) {
+      setNote(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   if (annotations.length === 0) {
     return (
@@ -34,7 +84,7 @@ export default function AnnotationList({ classes }: AnnotationListProps) {
   }
 
   return (
-    <div className="panel">
+    <div className="panel annotation-panel">
       <div className="panel-section grow">
         <div className="panel-title">
           本图标注 <span className="muted">{annotations.length} 个</span>
@@ -76,6 +126,17 @@ export default function AnnotationList({ classes }: AnnotationListProps) {
 
       <div className="panel-section sticky-bottom">
         <div className="tool-row">
+          {selected.length === 1 && (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => void refineSelected()}
+              disabled={busy}
+              title="用当前框作为 SAM 提示重新分割，改善边缘；结果标记为已改"
+            >
+              {busy ? 'AI 精修中…' : 'AI 精修选中'}
+            </button>
+          )}
           <button
             type="button"
             className="btn-ghost danger"
@@ -88,6 +149,7 @@ export default function AnnotationList({ classes }: AnnotationListProps) {
             清空本图
           </button>
         </div>
+        {note && <div className="muted small">{note}</div>}
       </div>
     </div>
   )

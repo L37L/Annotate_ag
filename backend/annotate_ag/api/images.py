@@ -40,10 +40,20 @@ def list_images(
     next_cursor = rows[-1]["id"] if len(rows) == limit else None
 
     # 标注数量：一次批量查，避免每张图一条 SQL
-    counts = _annotation_counts([r["id"] for r in rows])
+    counts = repo.annotation_counts([r["id"] for r in rows])
     for r in rows:
         r["annotation_count"] = counts.get(r["id"], 0)
         r["has_thumbnail"] = bool(r.get("thumb_path"))
+
+    # 老项目可能在缩略图预热功能上线前就索引好了；第一次打开网格时
+    # 顺手在后台补一批，避免逐张同步解码原图造成首屏卡顿。
+    if cursor == 0 and rows:
+        try:
+            from .projects import _warm_thumbnails
+
+            _warm_thumbnails(project_id)
+        except Exception as exc:  # noqa: BLE001 - 预热失败不影响列表
+            logger.debug("缩略图预热启动失败: %s", exc)
 
     return {
         "images": rows,
@@ -51,25 +61,6 @@ def list_images(
         "total": repo.count_images(project_id),
         "counts": repo.image_status_counts(project_id),
     }
-
-
-def _annotation_counts(image_ids: list[int]) -> dict[int, int]:
-    from .. import db
-
-    if not image_ids:
-        return {}
-    out: dict[int, int] = {}
-    for start in range(0, len(image_ids), 500):
-        chunk = image_ids[start:start + 500]
-        marks = ",".join("?" for _ in chunk)
-        rows = db.query_all(
-            f"SELECT image_id, COUNT(*) AS n FROM annotation "
-            f"WHERE image_id IN ({marks}) AND deleted_at IS NULL GROUP BY image_id",
-            chunk,
-        )
-        for r in rows:
-            out[r["image_id"]] = r["n"]
-    return out
 
 
 @router.get("/images/{image_id}")
@@ -89,7 +80,8 @@ def image_file(image_id: int):
     path = Path(img["abs_path"])
     if not path.exists():
         raise HTTPException(status_code=410, detail=f"原图已不存在：{path}")
-    return FileResponse(path, headers={"Cache-Control": "public, max-age=86400"})
+    # 原图是静态文件；缓存一周，配合前端预取让 ←/→ 切图接近零等待
+    return FileResponse(path, headers={"Cache-Control": "public, max-age=604800"})
 
 
 @router.get("/images/{image_id}/thumbnail")

@@ -147,7 +147,18 @@ def make_thumbnail(
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    im = load_image_rgb(src)
+    # JPEG 用 `draft` 让 libjpeg 直接按 1/2、1/4、1/8 解码（DCT 缩放），
+    # 生成 256px 缩略图时不必先把 4K 原图完整解出来。对 PNG 等格式是 no-op。
+    try:
+        with Image.open(src) as raw:
+            try:
+                raw.draft("RGB", (size * 2, size * 2))
+            except Exception:  # noqa: BLE001 - 某些格式不支持 draft
+                pass
+            im = ImageOps.exif_transpose(raw).convert("RGB")
+    except Exception:  # noqa: BLE001 - 回退到统一加载路径
+        im = load_image_rgb(src)
+
     orig_w, orig_h = im.size
     im.thumbnail((size, size), Image.LANCZOS)
 

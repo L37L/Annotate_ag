@@ -9,9 +9,13 @@ import type {
   ExportSpecPayload,
   ImageRow,
   Project,
+  QualityReport,
+  RefineResponse,
   ReviewItem,
   RuntimeConfig,
   Task,
+  TaskImagesResponse,
+  TaskSummary,
 } from './types'
 
 /**
@@ -152,8 +156,14 @@ export const api = {
         source?: string
       }[]
       expected_version?: number | null
+      expected_fingerprint?: string | null
     },
-  ) => put<{ ok: boolean; count: number }>(`/api/images/${imageId}/annotations`, body),
+  ) => put<{
+    ok: boolean
+    count: number
+    unchanged?: boolean
+    fingerprint?: string
+  }>(`/api/images/${imageId}/annotations`, body),
 
   patchAnnotation: (
     annotationId: number,
@@ -165,6 +175,45 @@ export const api = {
   restoreAnnotation: (annotationId: number) =>
     post<{ ok: boolean }>(`/api/annotations/${annotationId}/restore`),
 
+  /** 交互式 SAM：点/框提示重新分割。坐标是原图像素。 */
+  refineImage: (
+    imageId: number,
+    body: {
+      points?: [number, number, number][]
+      boxes?: [number, number, number, number, boolean][]
+      text?: string
+      confidence?: number
+      label?: string
+      precise?: boolean
+      return_masks?: boolean
+    },
+  ) => post<RefineResponse>(`/api/images/${imageId}/refine`, body),
+
+  // ---------------- 质量 ----------------
+  analyzeAnnotations: (
+    projectId: string,
+    body: {
+      task_id?: string | null
+      image_ids?: number[]
+      same_class_only?: boolean
+      iou_threshold?: number
+      containment_threshold?: number
+      limit_images?: number
+    } = {},
+  ) => post<QualityReport>(`/api/projects/${projectId}/annotations/analyze`, body),
+
+  dedupeAnnotations: (
+    projectId: string,
+    body: {
+      task_id?: string | null
+      image_ids?: number[]
+      same_class_only?: boolean
+      limit_images?: number
+      dry_run?: boolean
+      confirm?: boolean
+    } = {},
+  ) => post<QualityReport>(`/api/projects/${projectId}/annotations/dedupe`, body),
+
   // ---------------- 任务 ----------------
   createTask: (projectId: string, body: { spec: Record<string, unknown>; name?: string; image_ids?: number[] }) =>
     post<{ task: Task }>(`/api/projects/${projectId}/tasks`, body),
@@ -173,7 +222,20 @@ export const api = {
     request<{ tasks: Task[] }>(`/api/projects/${projectId}/tasks?limit=${limit}`),
   cancelTask: (taskId: string) => post<{ ok: boolean; cancelled: number }>(`/api/tasks/${taskId}/cancel`),
   retryTask: (taskId: string) => post<{ ok: boolean; requeued: number }>(`/api/tasks/${taskId}/retry`),
-  taskSummary: (taskId: string) => request<{ summary: Record<string, unknown> }>(`/api/tasks/${taskId}/summary`),
+  taskSummary: (taskId: string) => request<{ summary: TaskSummary }>(`/api/tasks/${taskId}/summary`),
+  listTaskImages: (taskId: string, params: { cursor?: number; limit?: number } = {}) => {
+    const q = new URLSearchParams()
+    if (params.cursor != null) q.set('cursor', String(params.cursor))
+    if (params.limit != null) q.set('limit', String(params.limit))
+    return request<TaskImagesResponse>(
+      `/api/tasks/${taskId}/images${q.toString() ? `?${q}` : ''}`,
+    )
+  },
+  discardTaskResults: (taskId: string) =>
+    post<{ ok: boolean; annotations: number; images: number; review_items: number }>(
+      `/api/tasks/${taskId}/discard`,
+      {},
+    ),
 
   // ---------------- 导出 ----------------
   previewExport: (projectId: string, body: { export: ExportSpecPayload; only_verified?: boolean; image_ids?: number[] }) =>
@@ -189,7 +251,10 @@ export const api = {
       `/api/projects/${projectId}/review?state=${state}&limit=${limit}`,
     ),
   resolveReview: (reviewId: number, state: 'accepted' | 'fixed' | 'ignored') =>
-    post<{ ok: boolean }>(`/api/review/${reviewId}/resolve`, { state }),
+    post<{ ok: boolean; state: string; image_id: number; counts: Record<string, number> }>(
+      `/api/review/${reviewId}/resolve`,
+      { state },
+    ),
 
   // ---------------- Agent ----------------
   agentHealth: () => request<{ available: boolean; model?: string; error?: string }>('/api/agent/health'),
@@ -203,6 +268,8 @@ export const api = {
     ),
   sendMessage: (sessionId: string, content: string) =>
     post<AgentReply>(`/api/agent/sessions/${sessionId}/messages`, { content }),
+  cancelAgentSession: (sessionId: string) =>
+    post<{ ok: boolean; message: string }>(`/api/agent/sessions/${sessionId}/cancel`, {}),
   confirmSession: (sessionId: string, body: { approved?: boolean; spec?: Record<string, unknown>; answer?: string }) =>
     post<AgentReply>(`/api/agent/sessions/${sessionId}/confirm`, body),
 }

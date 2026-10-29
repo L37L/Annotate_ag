@@ -73,9 +73,18 @@ class MethodSpec(BaseModel):
     prompt: str = Field(default="", description="主提示词（英文更稳）")
     confidence: float = Field(0.35, ge=0.01, le=1.0)
     nms_iou: float = Field(0.6, ge=0.0, le=1.0)
+    # 同位置嵌套框（一个目标被拆成「整体 + 局部」）往往 IoU 不高，
+    # 单靠 IoU 抑制会留下重复标注。按「交集 / 较小框面积」再抑制一次。
+    nms_containment: float = Field(
+        0.85, ge=0.0, le=1.0,
+        description="包含度阈值：交并比不高但一个小框大部分落在另一个框里时也去重",
+    )
     tiling: TilingSpec = Field(default_factory=TilingSpec)
     smooth_level: Literal["none", "low", "medium", "high", "ultra"] = "medium"
     max_polygon_points: int = Field(200, ge=3, le=2000)
+    # fast: 只用整图推理；standard: 按 tiling 设置执行；precise: 额外对每个检出
+    # 做「裁剪放大再分割」，用更多像素换更贴合的边缘（更慢）。
+    precision: Literal["fast", "standard", "precise"] = "standard"
 
 
 class ExemplarSpec(BaseModel):
@@ -173,6 +182,7 @@ class TaskSpec(BaseModel):
             "confidence": self.method.confidence,
             "tiling": self.method.tiling.enabled,
             "tiling_grid": list(self.method.tiling.grid) if self.method.tiling.enabled else None,
+            "precision": self.method.precision,
             "images": self.images.source if self.images else "",
             "limit": self.images.limit if self.images else None,
             "export": self.export.format if self.export else None,

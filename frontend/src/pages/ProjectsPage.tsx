@@ -10,7 +10,9 @@ export default function ProjectsPage() {
   const [projects, setProjects] = useState<Project[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [showNew, setShowNew] = useState(false)
+  const [busyId, setBusyId] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -29,6 +31,54 @@ export default function ProjectsPage() {
     void load()
   }, [load])
 
+  /** 项目管理动作：重命名 / 重新索引 / 删除。 */
+  const runAction = async (projectId: string, fn: () => Promise<string>) => {
+    setBusyId(projectId)
+    setError('')
+    setNotice('')
+    try {
+      const msg = await fn()
+      setNotice(msg)
+      await load()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  const renameProject = (p: Project) => {
+    const name = window.prompt('新的项目名', p.name)
+    if (!name || !name.trim() || name.trim() === p.name) return
+    void runAction(p.id, async () => {
+      await api.patchProject(p.id, { name: name.trim() })
+      return `项目已重命名为「${name.trim()}」`
+    })
+  }
+
+  const reindexProject = (p: Project) => {
+    void runAction(p.id, async () => {
+      const r = await api.indexProject(p.id, {})
+      return `重新索引完成：当前共 ${r.total} 张图片`
+    })
+  }
+
+  const deleteProject = (p: Project) => {
+    if (
+      !window.confirm(
+        `删除项目「${p.name}」？\n\n` +
+          '该项目的图片记录、标注、任务和 mask 文件都会删除，且无法恢复。\n' +
+          '（原始图片文件不会被删除。）',
+      )
+    ) {
+      return
+    }
+    void runAction(p.id, async () => {
+      await api.deleteProject(p.id)
+      return `项目「${p.name}」已删除`
+    })
+  }
+
   return (
     <div className="page">
       <header className="page-head">
@@ -40,6 +90,7 @@ export default function ProjectsPage() {
       </header>
 
       {error && <div className="err">{error}</div>}
+      {notice && <div className="notice">{notice}</div>}
 
       {loading ? (
         <div className="empty-hint">加载中…</div>
@@ -54,12 +105,20 @@ export default function ProjectsPage() {
             const total = Object.values(counts).reduce((a, b) => a + b, 0)
             const annotated = (counts.auto ?? 0) + (counts.manual ?? 0) + (counts.verified ?? 0)
             const pct = total ? Math.round((annotated / total) * 100) : 0
+            const busy = busyId === p.id
             return (
-              <button
-                type="button"
+              <div
                 key={p.id}
                 className="project-card"
+                role="button"
+                tabIndex={0}
                 onClick={() => nav(`/p/${p.id}`)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    nav(`/p/${p.id}`)
+                  }
+                }}
               >
                 <div className="project-name">{p.name}</div>
                 <div className="muted small ellipsis" title={p.root_dir}>
@@ -85,7 +144,47 @@ export default function ProjectsPage() {
                   )}
                 </div>
                 <div className="muted small">更新于 {formatTime(p.updated_at)}</div>
-              </button>
+
+                <div
+                  className="project-card-actions"
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    className="btn-ghost tiny"
+                    disabled={busy}
+                    onClick={() => nav(`/p/${p.id}`)}
+                  >
+                    打开
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost tiny"
+                    disabled={busy}
+                    onClick={() => renameProject(p)}
+                  >
+                    重命名
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost tiny"
+                    disabled={busy || !p.root_dir}
+                    title={p.root_dir ? '重新扫描目录，发现新增图片' : '项目没有设置图片目录'}
+                    onClick={() => reindexProject(p)}
+                  >
+                    {busy ? '处理中…' : '重新索引'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost tiny danger"
+                    disabled={busy}
+                    onClick={() => deleteProject(p)}
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
             )
           })}
         </div>

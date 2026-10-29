@@ -1,5 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { api, errorText } from '../api/client'
 import type { ClassLabel, ImageRow, Project, Task } from '../api/types'
@@ -9,15 +15,62 @@ import AnnotationCanvas from '../components/Canvas/AnnotationCanvas'
 import ClassPanel from '../components/ClassPanel'
 import ErrorBoundary from '../components/ErrorBoundary'
 import ImageGrid from '../components/ImageGrid'
+import QualityDialog from '../components/QualityDialog'
+import SheetViewer from '../components/SheetViewer'
 import TaskProgress from '../components/TaskProgress'
 import { useEditor } from '../store/editorStore'
+import { prefetchImage } from '../utils/imageCache'
 
 const PAGE_SIZE = 300
+const MIN_CENTER = 320
+
+const LEFT_KEY = 'annotate.workspace.leftWidth'
+const RIGHT_KEY = 'annotate.workspace.rightWidth'
+/** 左栏可以拖到很窄；继续往左拖过这个阈值就直接隐藏。 */
+const LEFT_MIN = 140
+const LEFT_HIDE_AT = 120
 
 type RightTab = 'edit' | 'agent'
+type ResizeSide = 'left' | 'right'
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v))
+}
+
+function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const v = Number(window.localStorage.getItem(key))
+    return Number.isFinite(v) && v >= min && v <= max ? v : fallback
+  } catch {
+    return fallback
+  }
+}
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const v = window.localStorage.getItem(key)
+    return v == null ? fallback : v === '1'
+  } catch {
+    return fallback
+  }
+}
 
 export default function WorkspacePage() {
   const { projectId = '' } = useParams()
+  const nav = useNavigate()
+  const [searchParams] = useSearchParams()
+  const focusId = Number(searchParams.get('focus') || '') || null
+  // ?task=xxx 时左侧网格切换为「某个小批量任务的图片批次」
+  const batchTaskId = searchParams.get('task') || ''
+
+  const [viewerUrl, setViewerUrl] = useState<string | null>(null)
+  const [showQuality, setShowQuality] = useState(false)
+  const [showGrid, setShowGrid] = useState(() =>
+    readStoredBool('annotate.workspace.showGrid', true),
+  )
+  const [showCanvas, setShowCanvas] = useState(() =>
+    readStoredBool('annotate.workspace.showCanvas', true),
+  )
 
   const [project, setProject] = useState<Project | null>(null)
   const [classes, setClasses] = useState<ClassLabel[]>([])
@@ -36,8 +89,147 @@ export default function WorkspacePage() {
   const setProjectId = useEditor((s) => s.setProject)
   const setClassesInStore = useEditor((s) => s.setClasses)
   const dirty = useEditor((s) => s.dirty)
+  const annotationCount = useEditor((s) => s.annotations.length)
 
   const searchTimer = useRef<number | null>(null)
+
+  // ---- 左右侧栏宽度（可拖拽，记住上次的选择）----
+  const [leftWidth, setLeftWidth] = useState(() => readStoredWidth(LEFT_KEY, 340, LEFT_MIN, 640))
+  const [rightWidth, setRightWidth] = useState(() => readStoredWidth(RIGHT_KEY, 380, 280, 760))
+  const bodyRef = useRef<HTMLDivElement | null>(null)
+  const widthsRef = useRef({ left: leftWidth, right: rightWidth })
+  const resizeCleanup = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    widthsRef.current = { left: leftWidth, right: rightWidth }
+  }, [leftWidth, rightWidth])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('annotate.workspace.showGrid', showGrid ? '1' : '0')
+      localStorage.setItem('annotate.workspace.showCanvas', showCanvas ? '1' : '0')
+    } catch {
+      /* 忽略 */
+    }
+  }, [showGrid, showCanvas])
+
+  useEffect(() => () => resizeCleanup.current?.(), [])
+
+  // 窗口变小（或从复核页返回时视口不同）时重新夹紧两栏宽度，
+  // 保证中栏至少 MIN_CENTER，避免右栏被挤出/内容错位。
+  const clampWidths = useCallback(() => {
+    // 用 || 而不是 ??：元素存在但布局尚未完成时 clientWidth 可能是 0
+    const bodyWidth = bodyRef.current?.clientWidth || window.innerWidth
+    const { left, right } = widthsRef.current
+    const nextRight = clamp(
+      right, 280, Math.min(760, Math.max(280, bodyWidth - left - MIN_CENTER - 12)),
+    )
+    const nextLeft = clamp(
+      left, LEFT_MIN, Math.min(640, Math.max(LEFT_MIN, bodyWidth - nextRight - MIN_CENTER - 12)),
+    )
+    if (nextRight !== right) {
+      widthsRef.current.right = nextRight
+      setRightWidth(nextRight)
+    }
+    if (nextLeft !== left) {
+      widthsRef.current.left = nextLeft
+      setLeftWidth(nextLeft)
+    }
+  }, [])
+
+  useEffect(() => {
+    clampWidths()
+    window.addEventListener('resize', clampWidths)
+    return () => window.removeEventListener('resize', clampWidths)
+  }, [clampWidths, showGrid, showCanvas])
+
+  const startResize = (side: ResizeSide) => (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    resizeCleanup.current?.()
+    const startX = e.clientX
+    const startWidth = side === 'left' ? leftWidth : rightWidth
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    const finish = () => {
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', finish)
+      try {
+        localStorage.setItem(LEFT_KEY, String(widthsRef.current.left))
+        localStorage.setItem(RIGHT_KEY, String(widthsRef.current.right))
+      } catch {
+        /* 隐私模式下 localStorage 可能不可用，忽略 */
+      }
+      resizeCleanup.current = null
+    }
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX
+      const bodyWidth = bodyRef.current?.clientWidth ?? window.innerWidth
+      const other = side === 'left' ? widthsRef.current.right : widthsRef.current.left
+      const maxAllowed = Math.max(
+        side === 'left' ? LEFT_MIN : 280,
+        bodyWidth - other - MIN_CENTER - 12,
+      )
+      if (side === 'left') {
+        const raw = startWidth + dx
+        // 继续往左拖过阈值：直接隐藏图库，而不是卡在一个几乎不可用的宽度
+        if (raw <= LEFT_HIDE_AT) {
+          widthsRef.current.left = Math.max(240, Math.min(340, startWidth))
+          setShowGrid(false)
+          finish()
+          return
+        }
+        const next = clamp(raw, LEFT_MIN, Math.min(640, maxAllowed))
+        widthsRef.current.left = next
+        setLeftWidth(next)
+      } else {
+        const next = clamp(startWidth - dx, 280, Math.min(760, maxAllowed))
+        widthsRef.current.right = next
+        setRightWidth(next)
+      }
+    }
+
+    resizeCleanup.current = finish
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', finish)
+  }
+
+  // 从复核队列「去修改」跳转过来时，直接打开对应图片
+  const focusApplied = useRef<number | null>(null)
+  useEffect(() => {
+    if (focusId == null || focusApplied.current === focusId) return
+    focusApplied.current = focusId
+    setStatusFilter('')
+    setSearch('')
+    prefetchImage(api.imageFileUrl(focusId))
+    void loadImage(focusId)
+  }, [focusId, loadImage])
+
+  // 从复核页返回时不要保留上一页的滚动位置
+  useEffect(() => {
+    window.scrollTo(0, 0)
+  }, [projectId])
+
+  // 关闭/刷新标签页时提醒有未保存标注（切图会自动保存，但关页面不会）
+  useEffect(() => {
+    if (!dirty) return
+    const handler = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handler)
+    return () => window.removeEventListener('beforeunload', handler)
+  }, [dirty])
+
+  // 离开工作台（去复核/导出/首页）前提醒；留在本页则什么都不做
+  const guardLeave = (e: React.MouseEvent) => {
+    if (dirty && !window.confirm('当前图片有未保存的标注，离开会丢失。确定离开？')) {
+      e.preventDefault()
+    }
+  }
 
   // ---- 项目与类别 ----
   const loadProject = useCallback(async () => {
@@ -64,12 +256,14 @@ export default function WorkspacePage() {
       setLoadingImages(true)
       try {
         const cur = reset ? 0 : (cursor ?? 0)
-        const data = await api.listImages(projectId, {
-          status: statusFilter || undefined,
-          search: search || undefined,
-          cursor: cur,
-          limit: PAGE_SIZE,
-        })
+        const data = batchTaskId
+          ? await api.listTaskImages(batchTaskId, { cursor: cur, limit: PAGE_SIZE })
+          : await api.listImages(projectId, {
+              status: statusFilter || undefined,
+              search: search || undefined,
+              cursor: cur,
+              limit: PAGE_SIZE,
+            })
         setImages((prev) => (reset ? data.images : [...prev, ...data.images]))
         setCursor(data.next_cursor)
         setTotal(data.total)
@@ -79,15 +273,20 @@ export default function WorkspacePage() {
         setLoadingImages(false)
       }
     },
-    [projectId, statusFilter, search, cursor, loadingImages],
+    [projectId, batchTaskId, statusFilter, search, cursor, loadingImages],
   )
 
   useEffect(() => {
     setCursor(0)
+    if (batchTaskId) {
+      // 批次视图不支持状态/搜索筛选，进入时清掉旧条件
+      setStatusFilter('')
+      setSearch('')
+    }
     void loadImages(true)
-    // 只在筛选条件变化时重置加载
+    // 只在筛选/批次条件变化时重置加载
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, statusFilter])
+  }, [projectId, statusFilter, batchTaskId])
 
   // 搜索防抖
   useEffect(() => {
@@ -118,14 +317,72 @@ export default function WorkspacePage() {
     return () => window.clearInterval(t)
   }, [loadTasks])
 
-  // ---- 切图时提示未保存 ----
-  const pick = async (id: number) => {
-    if (id === imageId) return
-    if (dirty) {
-      const ok = window.confirm('当前图片有未保存的修改，切换会丢失。要先保存吗？')
-      if (ok) await useEditor.getState().save()
+  // ---- 切图：自动保存当前修改，失败则不切换 ----
+  const pick = useCallback(
+    async (id: number) => {
+      if (id === imageId) return
+      // 先把目标图放进缓存，和「保存当前图」并行；大图切起来会明显更快
+      prefetchImage(api.imageFileUrl(id))
+      if (dirty) {
+        // 马上要切走，不需要再回读当前图的标注；省一次往返
+        const ok = await useEditor.getState().save(false)
+        if (!ok) {
+          setError(useEditor.getState().error || '保存失败，已取消切换图片')
+          return
+        }
+      }
+      setViewerUrl(null)
+      await loadImage(id)
+    },
+    [dirty, imageId, loadImage],
+  )
+
+  // 预取当前图片前后各两张：←/→ 连续切图时基本是秒开
+  useEffect(() => {
+    if (imageId == null || images.length === 0) return
+    const idx = images.findIndex((i) => i.id === imageId)
+    if (idx < 0) return
+    const timer = window.setTimeout(() => {
+      for (const offset of [1, -1, 2]) {
+        const neighbor = images[idx + offset]
+        if (neighbor) prefetchImage(api.imageFileUrl(neighbor.id))
+      }
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [imageId, images])
+
+  // ←/→ 在当前列表（项目或任务批次）里切换；输入框/多边形绘制时不抢键
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null
+      if (t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable)) return
+      if (e.key === 'Escape' && viewerUrl) {
+        setViewerUrl(null)
+        return
+      }
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+      // 正在绘制/提示时方向键留给当前工具，避免误切图
+      if (['polygon', 'point', 'prompt_box'].includes(useEditor.getState().tool)) return
+      const idx = images.findIndex((i) => i.id === imageId)
+      if (idx < 0) return
+      const next = images[idx + (e.key === 'ArrowLeft' ? -1 : 1)]
+      if (!next) return
+      e.preventDefault()
+      void pick(next.id)
     }
-    await loadImage(id)
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [images, imageId, pick, viewerUrl])
+
+  const openSheet = useCallback((url: string) => {
+    setShowCanvas(true)
+    setViewerUrl(url)
+  }, [])
+
+  const toggleGrid = () => setShowGrid((v) => !v)
+  const toggleCanvas = () => {
+    if (showCanvas) setViewerUrl(null)
+    setShowCanvas((v) => !v)
   }
 
   const counts = project?.image_counts ?? {}
@@ -135,59 +392,131 @@ export default function WorkspacePage() {
     <div className="workspace">
       <header className="topbar">
         <div className="topbar-left">
-          <Link to="/" className="brand">
+          <Link to="/" className="brand" onClick={guardLeave}>
             Annotate_ag
           </Link>
           <span className="project-title">{project?.name ?? '…'}</span>
         </div>
         <div className="topbar-right">
-          <Link className="btn-ghost" to={`/p/${projectId}/review`}>
+          <button type="button" className="btn-ghost tiny" onClick={toggleGrid}>
+            {showGrid ? '隐藏图库' : '显示图库'}
+          </button>
+          <button type="button" className="btn-ghost tiny" onClick={toggleCanvas}>
+            {showCanvas ? '隐藏画布' : '显示画布'}
+          </button>
+          <button type="button" className="btn-ghost" onClick={() => setShowQuality(true)}>
+            检查重复
+          </button>
+          <Link className="btn-ghost" to={`/p/${projectId}/review`} onClick={guardLeave}>
             复核队列{reviewCount > 0 ? ` (${reviewCount})` : ''}
           </Link>
-          <Link className="btn-ghost" to={`/p/${projectId}/export`}>
+          <Link className="btn-ghost" to={`/p/${projectId}/export`} onClick={guardLeave}>
             导出数据集
           </Link>
         </div>
       </header>
 
+      {showQuality && (
+        <QualityDialog
+          projectId={projectId}
+          onClose={() => setShowQuality(false)}
+          onChanged={() => {
+            void loadProject()
+            void loadImages(true)
+            if (!useEditor.getState().dirty) {
+              void useEditor.getState().reload()
+            }
+          }}
+        />
+      )}
+
       {error && <div className="err top-err">{error}</div>}
 
-      <div className="workspace-body">
-        <aside className="col-left">
-          <div className="grid-filters">
-            <input
-              className="search"
-              placeholder="搜索文件名…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+      <div className="workspace-body" ref={bodyRef}>
+        {showGrid && (
+          <aside className="col-left" style={{ width: leftWidth }}>
+            {batchTaskId ? (
+              <div className="batch-banner">
+                <div className="batch-title">
+                  任务批次 <span className="muted small">{total} 张</span>
+                </div>
+                <div className="muted small">←/→ 切换图片，切换时自动保存</div>
+                <button
+                  type="button"
+                  className="btn-ghost tiny"
+                  onClick={() => nav(`/p/${projectId}`)}
+                >
+                  返回全部图片
+                </button>
+              </div>
+            ) : (
+              <div className="grid-filters">
+                <input
+                  className="search"
+                  placeholder="搜索文件名…"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+                <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                  <option value="">全部状态</option>
+                  <option value="unlabeled">未标注 ({(counts.unlabeled ?? 0)})</option>
+                  <option value="auto">自动标注 ({(counts.auto ?? 0)})</option>
+                  <option value="manual">已改过 ({(counts.manual ?? 0)})</option>
+                  <option value="verified">已确认 ({(counts.verified ?? 0)})</option>
+                  <option value="needs_review">待复核 ({(counts.needs_review ?? 0)})</option>
+                  <option value="empty">无检出 ({(counts.empty ?? 0)})</option>
+                </select>
+              </div>
+            )}
+            <div className="grid-stat muted small">
+              {batchTaskId ? '本批' : '共'} {total} 张，已加载 {images.length} 张
+              {!batchTaskId && <span> · ←/→ 切图自动保存</span>}
+            </div>
+            <ImageGrid
+              images={images}
+              currentId={imageId}
+              onPick={(id) => void pick(id)}
+              hasMore={cursor !== null}
+              onLoadMore={() => void loadImages(false)}
             />
-            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-              <option value="">全部状态</option>
-              <option value="unlabeled">未标注 ({(counts.unlabeled ?? 0)})</option>
-              <option value="auto">自动标注 ({(counts.auto ?? 0)})</option>
-              <option value="manual">已改过 ({(counts.manual ?? 0)})</option>
-              <option value="empty">无检出 ({(counts.empty ?? 0)})</option>
-            </select>
-          </div>
-          <div className="grid-stat muted small">
-            共 {total} 张，已加载 {images.length} 张
-          </div>
-          <ImageGrid
-            images={images}
-            currentId={imageId}
-            onPick={(id) => void pick(id)}
-            hasMore={cursor !== null}
-            onLoadMore={() => void loadImages(false)}
+          </aside>
+        )}
+
+        {showGrid && showCanvas && (
+          <div
+            className="splitter"
+            role="separator"
+            aria-label="调整图片栏宽度"
+            title="拖动调整宽度；拖到最窄或双击可隐藏"
+            onPointerDown={startResize('left')}
+            onDoubleClick={() => setShowGrid(false)}
           />
-        </aside>
+        )}
 
-        <main className="col-center">
-          <ErrorBoundary label="画布">
-            <AnnotationCanvas />
-          </ErrorBoundary>
-        </main>
+        {showCanvas && (
+          <main className="col-center">
+            <ErrorBoundary label="画布">
+              <AnnotationCanvas />
+            </ErrorBoundary>
+            {viewerUrl && (
+              <SheetViewer url={viewerUrl} onClose={() => setViewerUrl(null)} />
+            )}
+          </main>
+        )}
 
-        <aside className="col-right">
+        {showCanvas && (
+          <div
+            className="splitter"
+            role="separator"
+            aria-label="调整标注/Agent 栏宽度"
+            onPointerDown={startResize('right')}
+          />
+        )}
+
+        <aside
+          className="col-right"
+          style={showCanvas ? { width: rightWidth } : { flex: '1 1 0' }}
+        >
           <div className="tabs">
             <button
               type="button"
@@ -195,6 +524,8 @@ export default function WorkspacePage() {
               onClick={() => setTab('edit')}
             >
               标注
+              {annotationCount > 0 && <span className="muted"> ({annotationCount})</span>}
+              {dirty && <span className="dirty-dot" title="有未保存的修改" />}
             </button>
             <button
               type="button"
@@ -222,6 +553,16 @@ export default function WorkspacePage() {
               <ErrorBoundary label="Agent 面板">
                 <AgentPanel
                   projectId={projectId}
+                  onOpenSheet={openSheet}
+                  onDataChanged={() => {
+                    void loadProject()
+                    void loadTasks()
+                    void loadImages(true)
+                    // 有未保存编辑时不要 reload，否则会静默丢掉用户刚画的东西
+                    if (!useEditor.getState().dirty) {
+                      void useEditor.getState().reload()
+                    }
+                  }}
                   onTaskCreated={() => {
                     void loadTasks()
                     // 任务跑完会有新标注，过一会儿刷新网格状态

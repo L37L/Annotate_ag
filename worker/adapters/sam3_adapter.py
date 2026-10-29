@@ -310,6 +310,23 @@ class Sam3Adapter(Adapter):
         if "geometric_prompt" not in state:
             state["geometric_prompt"] = self.model._get_dummy_prompt()
 
+    def _ensure_visual_text(self, state: dict[str, Any]) -> None:
+        """纯几何提示（只有点/框、没有文本）时的占位文本。
+
+        库里的 `add_geometric_prompt` 在 `backbone_out` 没有 language_features 时，
+        会先用 `"visual"` 跑一次文本编码，让 grounding 只依赖几何提示。
+        我们为了批量 append 绕过了这个方法，必须自己补这一步；否则
+        forward_grounding 拿不到文本特征，结果会是 0 检出（或直接回退失败）。
+        """
+        backbone = state.get("backbone_out") or {}
+        if "language_features" in backbone:
+            return
+        import torch
+
+        with torch.inference_mode():
+            dummy = self.model.backbone.forward_text(["visual"], device=self.device)
+        backbone.update(dummy)
+
     def _grounding(self, state: dict[str, Any], threshold: float) -> dict[str, Any]:
         """跑 grounding 并把结果写回 state，额外记录 presence 分数。
 
@@ -483,6 +500,7 @@ class Sam3Adapter(Adapter):
         if not boxes:
             return
         self._ensure_prompt_slots(state)
+        self._ensure_visual_text(state)
         coords = [[b[0], b[1], b[2], b[3]] for b in boxes]
         labels = [bool(b[4]) for b in boxes]
         try:
@@ -532,6 +550,8 @@ class Sam3Adapter(Adapter):
             self._ensure_prompt_slots(state)
             if text:
                 state = self.processor.set_text_prompt(prompt=text, state=state)
+            else:
+                self._ensure_visual_text(state)
             self._append_boxes_bulk(norm_boxes, state)
             state = self._grounding(state, confidence)
         return self._to_detections(state, label)

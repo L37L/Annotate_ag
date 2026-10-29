@@ -21,10 +21,19 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     cfg = get_config()
+    # API 会通过 httpx 调 worker（refine/probe）；httpx 的 INFO 日志太吵。
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     apply_runtime_env(cfg)
     db.init_db()
     logger.info("Annotate_ag API 启动：data_root=%s", cfg.data_root)
     logger.info("路径白名单：%s", ", ".join(str(r) for r in cfg.allowed_roots))
+    host = str(cfg.get("app.host", "127.0.0.1"))
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        logger.warning(
+            "API 监听在 %s 且未启用鉴权。请只在受信网络使用，"
+            "远程访问建议用 SSH 隧道而不是直接暴露端口。", host
+        )
     yield
     logger.info("Annotate_ag API 关闭")
 
@@ -51,10 +60,12 @@ def create_app() -> FastAPI:
     from .api import (
         agent,
         annotations,
+        assist,
         exports,
         images,
         internal,
         projects,
+        quality,
         review,
         tasks,
         ws,
@@ -63,6 +74,8 @@ def create_app() -> FastAPI:
     app.include_router(projects.router, prefix="/api", tags=["projects"])
     app.include_router(images.router, prefix="/api", tags=["images"])
     app.include_router(annotations.router, prefix="/api", tags=["annotations"])
+    app.include_router(assist.router, prefix="/api", tags=["assist"])
+    app.include_router(quality.router, prefix="/api", tags=["quality"])
     app.include_router(tasks.router, prefix="/api", tags=["tasks"])
     app.include_router(exports.router, prefix="/api", tags=["exports"])
     app.include_router(review.router, prefix="/api", tags=["review"])

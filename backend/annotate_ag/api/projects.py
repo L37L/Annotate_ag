@@ -3,16 +3,72 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from ..config import get_config
 from ..services import repository as repo
 from ..services import storage
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+# 缩略图预热：索引完成后在后台慢慢生成，避免用户第一次滚网格时
+# 每张图都同步解码原图（大盘上首屏会明显卡顿）。
+_THUMB_WARMING: set[str] = set()
+_THUMB_LOCK = threading.Lock()
+
+
+def _warm_thumbnails(project_id: str) -> None:
+    """后台预生成缩略图（每个项目同一时间只跑一个线程）。"""
+    with _THUMB_LOCK:
+        if project_id in _THUMB_WARMING:
+            return
+        _THUMB_WARMING.add(project_id)
+
+    limit = int(get_config().get("storage.thumbnail_warmup_limit", 2000))
+
+    def run() -> None:
+        made = failed = scanned = 0
+        cursor = 0
+        try:
+            while scanned < limit:
+                rows = repo.list_images(
+                    project_id, cursor=cursor, limit=min(200, limit - scanned)
+                )
+                if not rows:
+                    break
+                cursor = int(rows[-1]["id"])
+                for r in rows:
+                    scanned += 1
+                    thumb = r.get("thumb_path")
+                    if thumb and Path(thumb).exists():
+                        continue
+                    src = Path(r["abs_path"])
+                    if not src.exists():
+                        failed += 1
+                        continue
+                    try:
+                        p = storage.ensure_thumbnail(r["id"], src)
+                        repo.set_image_thumbnail(r["id"], str(p))
+                        made += 1
+                    except Exception as exc:  # noqa: BLE001
+                        failed += 1
+                        logger.debug("缩略图预热失败 image_id=%s: %s", r["id"], exc)
+                    # 让出一点 CPU/磁盘，别和前台请求抢
+                    if made % 20 == 0:
+                        time.sleep(0.01)
+            logger.info("项目 %s 缩略图预热完成：生成 %d，失败 %d，扫描 %d",
+                        project_id, made, failed, scanned)
+        finally:
+            with _THUMB_LOCK:
+                _THUMB_WARMING.discard(project_id)
+
+    threading.Thread(target=run, name=f"thumb-warm-{project_id}", daemon=True).start()
 
 
 # --------------------------------------------------------------------------- #
@@ -184,9 +240,51 @@ def patch_project(project_id: str, body: ProjectPatch) -> dict:
 
 @router.delete("/projects/{project_id}")
 def delete_project(project_id: str) -> dict:
+    """删除项目及其关联数据，并清理磁盘上的 mask / 缩略图。
+
+    数据库里的外键会级联删除图片、标注、任务；但 `data/projects/<id>/masks`
+    和 `data/thumbs/<image_id>.webp` 不在数据库里，需要显式清理，否则删完项目
+    磁盘占用不会下降。
+    """
+    import shutil
+
+    from .. import db
+    from ..config import get_config
+
+    if repo.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    rows = db.query_all(
+        "SELECT id, thumb_path FROM image WHERE project_id = ?", (project_id,)
+    )
+    thumb_paths = [
+        (r["thumb_path"] or str(storage.thumbnail_path(int(r["id"]))))
+        for r in rows
+    ]
+
     if not repo.delete_project(project_id):
         raise HTTPException(status_code=404, detail="项目不存在")
-    return {"ok": True}
+
+    # mask / 项目附件目录
+    project_path = storage.project_dir(project_id)
+    projects_root = get_config().subdir("projects").resolve()
+    try:
+        if project_path.exists() and project_path.resolve().parent == projects_root:
+            shutil.rmtree(project_path, ignore_errors=True)
+    except Exception as exc:  # noqa: BLE001 - 文件清理失败不该让删除接口失败
+        logger.warning("清理项目目录失败 %s: %s", project_path, exc)
+
+    removed_thumbs = 0
+    for p in thumb_paths:
+        try:
+            path = Path(p)
+            if path.exists():
+                path.unlink()
+                removed_thumbs += 1
+        except Exception:  # noqa: BLE001
+            continue
+
+    return {"ok": True, "removed_thumbnails": removed_thumbs}
 
 
 # --------------------------------------------------------------------------- #
@@ -260,6 +358,8 @@ def _index_project(project_id: str, root: str, *, recursive: bool = True,
     n = repo.upsert_images(project_id, refs)
     repo.touch_project(project_id)
     logger.info("项目 %s 索引 %d 张（目录 %s）", project_id, n, root)
+    if n:
+        _warm_thumbnails(project_id)
     return n
 
 

@@ -78,9 +78,59 @@ def _nvidia_smi_uuids() -> list[str]:
         return []
 
 
+def _nvidia_smi_gpus() -> list[GpuInfo]:
+    """只通过 nvidia-smi 读取 GPU 信息（不 import torch）。
+
+    worker 启动时只需要选卡和显存信息，没必要为此初始化 CUDA 上下文。
+    torch 的 import + cuda init 在本机要十几秒，会让 /health 迟迟不可用；
+    真正加载模型时再 import torch 即可。
+    """
+    try:
+        out = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,uuid,name,memory.total,memory.free,compute_cap",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("nvidia-smi 查询失败，回退 torch: %s", exc)
+        return []
+
+    infos: list[GpuInfo] = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 6:
+            continue
+        try:
+            cap = parts[5]
+            major, _, minor = cap.partition(".")
+            if not major.isdigit():
+                raise ValueError(f"无法解析 compute_cap={cap!r}")
+            infos.append(GpuInfo(
+                index=int(parts[0]),
+                uuid=parts[1],
+                name=parts[2],
+                total_gb=float(parts[3]) / 1024,   # nvidia-smi 单位 MiB
+                free_gb=float(parts[4]) / 1024,
+                compute_capability=(int(major), int(minor or 0)),
+            ))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("解析 nvidia-smi 行失败 %r: %s", line, exc)
+    return sorted(infos, key=lambda g: g.index)
+
+
 def list_gpus() -> list[GpuInfo]:
-    """列出所有 GPU（索引与 nvidia-smi 对齐）。"""
+    """列出所有 GPU（索引与 nvidia-smi 对齐）。
+
+    优先走 nvidia-smi（快、不初始化 CUDA）；只有查询失败时才回退 torch。
+    """
     ensure_cuda_device_order()
+    smi = _nvidia_smi_gpus()
+    if smi:
+        return smi
+
     import torch
 
     if not torch.cuda.is_available():

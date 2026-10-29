@@ -35,7 +35,11 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 from worker import device as device_utils  # noqa: E402
 from worker.adapters.base import PromptSpec  # noqa: E402
-from worker.ops.annotate_batch import annotate_image, serialize_detections  # noqa: E402
+from worker.ops.annotate_batch import (  # noqa: E402
+    annotate_image,
+    nms,
+    serialize_detections,
+)
 from worker.runtime import OutOfVram, Runtime  # noqa: E402
 
 logger = logging.getLogger("worker.server")
@@ -89,7 +93,13 @@ class AnnotateRequest(BaseModel):
 
 
 class RefineRequest(BaseModel):
-    """交互式精修：用户在画布上点选/拖框后重新分割。"""
+    """交互式精修：用户在画布上点选/拖框后重新分割。
+
+    坐标约定（与画布一致，避免前端做归一化）：
+      - points: 像素 xy + label（1 正样本 / 0 负样本）
+      - boxes:  像素 xyxy + label（True 正样本）
+    适配器内部需要归一化 cxcywh，由本服务转换。
+    """
 
     image_path: str
     points: list[tuple[float, float, int]] = Field(default_factory=list)
@@ -98,6 +108,12 @@ class RefineRequest(BaseModel):
     confidence: float = 0.3
     label: str = ""
     return_masks: bool = True
+    smooth_level: str = "medium"
+    max_points: int = 200
+    nms_iou: float = 0.6
+    nms_containment: float = 0.85
+    #: 点/框交互通常只想要一个目标；模型会返回多条候选 mask，保留分数最高的前 N 条
+    max_results: int = 1
 
 
 class LoadRequest(BaseModel):
@@ -114,6 +130,10 @@ class UnloadRequest(BaseModel):
 
 def _startup() -> None:
     global runtime, _cfg, _puller
+    # pull 线程每 5 秒请求一次 /internal/claim；httpx 默认按 INFO 记录，
+    # 一天会刷出上万行，真正有用的日志会被淹掉。只保留 WARNING 以上。
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     _cfg = get_config()
     cfg_dev = _cfg.get("worker.devices", ["2080"])
     selector = cfg_dev[0] if isinstance(cfg_dev, list) and cfg_dev else cfg_dev
@@ -195,6 +215,79 @@ def _load_rgb(path: str):
         return load_image_rgb(p)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=f"图片读取失败: {exc}") from exc
+
+
+def _bbox_intersects(a, b) -> bool:
+    return max(a[0], b[0]) < min(a[2], b[2]) and max(a[1], b[1]) < min(a[3], b[3])
+
+
+def _bbox_scale_ok(det_bbox, prompt_box) -> bool:
+    """检测框与提示框的面积比要在合理范围。
+
+    没有这个检查时，SAM 可能返回一个覆盖提示框的巨大区域；裁剪回提示框后
+    看起来正好填满，实际是「框形状的假阳性」。面积比能挡掉这类结果。
+    """
+    da = max(0.0, det_bbox[2] - det_bbox[0]) * max(0.0, det_bbox[3] - det_bbox[1])
+    pa = max(0.0, prompt_box[2] - prompt_box[0]) * max(0.0, prompt_box[3] - prompt_box[1])
+    if da <= 0 or pa <= 0:
+        return False
+    ratio = da / pa
+    return 0.02 <= ratio <= 8.0
+
+
+def _det_contains_point(det, x: float, y: float) -> bool:
+    """点提示的结果必须真的包含提示点；否则通常是 grounding 跑偏了。"""
+    if det.mask is not None:
+        h, w = det.mask.shape
+        xi, yi = int(round(x)), int(round(y))
+        return 0 <= xi < w and 0 <= yi < h and bool(det.mask[yi, xi])
+    return det.bbox[0] <= x <= det.bbox[2] and det.bbox[1] <= y <= det.bbox[3]
+
+
+def _clip_dets_to_boxes(dets, boxes, width: int, height: int):
+    """把框提示的结果裁剪回提示框内（留 2px 容差）。
+
+    框提示是「这个框里有什么」的强约束；SAM 有时会把周围上下文一起分进来，
+    导致 mask 比人画的框大一圈。裁剪能明显提升像素精度，同时不会影响框内目标。
+    只对纯框提示使用；点提示/文本提示不裁。
+    """
+    import numpy as np
+
+    keep = np.zeros((height, width), bool)
+    for x1, y1, x2, y2 in boxes:
+        xa = max(0, int(x1) - 2)
+        ya = max(0, int(y1) - 2)
+        xb = min(width, int(x2) + 3)
+        yb = min(height, int(y2) + 3)
+        keep[ya:yb, xa:xb] = True
+
+    bx1 = min(b[0] for b in boxes) - 2
+    by1 = min(b[1] for b in boxes) - 2
+    bx2 = max(b[2] for b in boxes) + 2
+    by2 = max(b[3] for b in boxes) + 2
+
+    out = []
+    for det in dets:
+        if det.mask is not None:
+            clipped = det.mask & keep
+            ys, xs = np.nonzero(clipped)
+            if xs.size == 0:
+                continue
+            det.mask = clipped
+            det.bbox = (
+                float(xs.min()), float(ys.min()),
+                float(xs.max() + 1), float(ys.max() + 1),
+            )
+        else:
+            x1 = max(float(det.bbox[0]), bx1)
+            y1 = max(float(det.bbox[1]), by1)
+            x2 = min(float(det.bbox[2]), bx2)
+            y2 = min(float(det.bbox[3]), by2)
+            if x2 <= x1 or y2 <= y1:
+                continue
+            det.bbox = (x1, y1, x2, y2)
+        out.append(det)
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -321,19 +414,95 @@ def refine(req: RefineRequest) -> dict[str, Any]:
     if not req.points and not req.boxes and not req.text:
         raise HTTPException(status_code=400, detail="至少要给出一个提示（点/框/文本）")
 
+    # 像素 xyxy -> 适配器要的归一化 cxcywh
+    norm_boxes: list[tuple[float, float, float, float, bool]] = []
+    positive_boxes_px: list[tuple[float, float, float, float]] = []
+    for (x1, y1, x2, y2, positive) in req.boxes:
+        x1, x2 = sorted((
+            max(0.0, min(float(width), x1)),
+            max(0.0, min(float(width), x2)),
+        ))
+        y1, y2 = sorted((
+            max(0.0, min(float(height), y1)),
+            max(0.0, min(float(height), y2)),
+        ))
+        bw, bh = x2 - x1, y2 - y1
+        if bw < 2 or bh < 2:
+            continue
+
+        # 小/细目标如果框得太紧，SAM3 的 grounding 会把提示忽略掉，
+        # 返回画面里另一个高分目标（实测自行车、交通标志尤其明显）。
+        # 自动外扩一点上下文，人不需要自己猜到该留多少边。
+        if positive and min(bw, bh) < 32:
+            pad = max(4.0, 0.12 * max(bw, bh))
+            x1 = max(0.0, x1 - pad)
+            y1 = max(0.0, y1 - pad)
+            x2 = min(float(width), x2 + pad)
+            y2 = min(float(height), y2 + pad)
+
+        norm_boxes.append((
+            (x1 + x2) / 2 / width, (y1 + y2) / 2 / height,
+            (x2 - x1) / width, (y2 - y1) / height, bool(positive),
+        ))
+        if positive:
+            positive_boxes_px.append((x1, y1, x2, y2))
+
     try:
         adapter = rt.get("sam3")
         with rt.inference(), rt.oom_guard():
             dets = adapter.refine(
-                image, points=req.points, boxes=req.boxes, text=req.text,
+                image, points=req.points, boxes=norm_boxes, text=req.text,
                 confidence=req.confidence, label=req.label or req.text,
                 cache_key=req.image_path,
             )
     except OutOfVram as exc:
         raise HTTPException(status_code=507, detail=f"显存不足: {exc}") from exc
 
+    # 交互式提示也可能一次召回多个重叠实例，按与批量一致的规则去重/合并
+    dets = nms(
+        dets, iou_threshold=req.nms_iou,
+        containment_threshold=req.nms_containment, merge=True,
+    )
+
+    # 提示结果校验：SAM3 的 grounding 在提示太弱/太小时会返回画面里另一个
+    # 高分目标。直接把「不覆盖提示点/不与提示框相交」的结果丢掉，比让用户
+    # 自己发现框错了要好。点提示要求 mask 真的包含该点，框提示要求有交集。
+    positive_points = [
+        (float(x), float(y)) for x, y, label in req.points if int(label) > 0
+    ]
+    if positive_points or positive_boxes_px:
+        kept = []
+        for det in dets:
+            if positive_points and not any(
+                _det_contains_point(det, x, y) for x, y in positive_points
+            ):
+                continue
+            if positive_boxes_px and not any(
+                _bbox_intersects(det.bbox, b) and _bbox_scale_ok(det.bbox, b)
+                for b in positive_boxes_px
+            ):
+                continue
+            kept.append(det)
+        if len(kept) != len(dets):
+            logger.info(
+                "过滤 %d 个与提示不符的分割结果（点=%d 框=%d）",
+                len(dets) - len(kept), len(positive_points), len(positive_boxes_px),
+            )
+        dets = kept
+
+    # 纯框提示：把结果裁回提示框，去掉被带进来的上下文
+    if positive_boxes_px and not req.text.strip():
+        dets = _clip_dets_to_boxes(dets, positive_boxes_px, width, height)
+
+    if (req.points or req.boxes) and not req.text.strip():
+        # 纯点/框提示：SAM3 会给出多个嵌套候选 mask（整体/局部/部件）。
+        # 交互场景默认只要最可信的一个，否则一次点击会往图上塞一堆重叠标注。
+        limit = max(1, min(int(req.max_results), 16))
+        dets = sorted(dets, key=lambda d: d.score, reverse=True)[:limit]
+
     records, rles = serialize_detections(
-        dets, width=width, height=height, smooth_level="medium", max_points=200,
+        dets, width=width, height=height,
+        smooth_level=req.smooth_level, max_points=req.max_points,
     )
     if not req.return_masks:
         rles = []
