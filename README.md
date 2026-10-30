@@ -19,6 +19,26 @@ YOLO / COCO / VOC / LabelMe 数据集。
 Agent 还支持：重复/嵌套标注分析与清理（人工标注优先保留）、主提示词零检出时用同义词
 兜底、以及逐检出裁剪放大的「精确边缘」模式（更慢，但 mask 更贴合）。
 
+### Agent 长期记忆（Mem0）
+
+对话原文仍存 SQLite（`agent_session` / `agent_message`），保证界面重放与断点续聊；
+跨会话有用的长期事实/偏好交给 **Mem0**：每轮结束自动抽取入库，下一轮按当前输入
+召回并拼进系统提示词。Mem0 不可用时自动降级为空实现，不影响标注主流程。
+
+```bash
+# 安装（复用 worker 环境的 torch，只补 mem0 及新增依赖）
+./scripts/install_mem0_env.sh
+API_PY=.venv-mem0/bin/python ./scripts/start_api.sh
+
+# 真后端验收
+python scripts/smoke_memory.py
+```
+
+配置见 `configs/default.yaml` 的 `memory:` 段：本地 qdrant（path 模式，无需起服务）、
+默认 embedding `BAAI/bge-small-zh-v1.5`（首次从 hf-mirror 下载）、事实抽取用 DeepSeek。
+记忆按项目隔离（`user_id = annotate_ag:<project_id>`），可用
+`GET /api/projects/{id}/agent/memories` 查看。
+
 也可以完全不用 Agent：手动框选、画多边形、改类别、导出。
 
 手动标注常用操作：

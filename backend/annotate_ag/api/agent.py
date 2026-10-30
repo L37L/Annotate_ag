@@ -92,6 +92,62 @@ def cancel_session(session_id: str) -> dict:
     return {"ok": True, "message": "已请求停止；当前步骤结束后生效"}
 
 
+# --------------------------------------------------------------------------- #
+# 长期记忆（Mem0）
+# --------------------------------------------------------------------------- #
+
+@router.get("/projects/{project_id}/agent/memories")
+def list_agent_memories(project_id: str, query: str = "", limit: int = 20) -> dict:
+    """查看/检索本项目的长期记忆（调试与验收用）。"""
+    if repo.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    from dataclasses import asdict
+
+    from ..services.memory import get_memory, memory_user_id
+
+    memory = get_memory()
+    user_id = memory_user_id(project_id)
+    limit = max(1, min(int(limit), 200))
+    if query.strip():
+        items = memory.search(query, user_id=user_id, limit=limit)
+    else:
+        items = memory.get_all(user_id=user_id, limit=limit)
+    return {
+        "available": memory.available,
+        "backend": memory.name,
+        "reason": memory.reason,
+        "user_id": user_id,
+        "memories": [asdict(item) for item in items],
+    }
+
+
+@router.delete("/projects/{project_id}/agent/memories/{memory_id}")
+def delete_agent_memory(project_id: str, memory_id: str) -> dict:
+    if repo.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    from ..services.memory import get_memory
+
+    memory = get_memory()
+    if not memory.available:
+        return {"ok": False, "error": memory.reason or "长期记忆不可用"}
+    return {"ok": memory.delete(memory_id)}
+
+
+@router.delete("/projects/{project_id}/agent/memories")
+def reset_agent_memories(project_id: str) -> dict:
+    if repo.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    from ..services.memory import get_memory, memory_user_id
+
+    memory = get_memory()
+    if not memory.available:
+        return {"ok": False, "error": memory.reason or "长期记忆不可用"}
+    return {"ok": memory.reset(user_id=memory_user_id(project_id))}
+
+
 @router.post("/agent/sessions/{session_id}/messages")
 def send_message(session_id: str, body: MessageIn) -> dict:
     """发一条消息，跑到 Agent 停下（说完 或 挂起等确认）。"""

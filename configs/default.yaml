@@ -112,3 +112,41 @@ verify:
   review_score_threshold: 0.5  # 综合分超过此值进入复核队列
   tta_enabled: false           # TTA 自一致性（成本 2x，Phase 3 默认关）
   vlm_enabled: false           # 本地 Qwen3-VL 三视图查验（Phase 3 按需开）
+
+# ── Agent 长期记忆（Mem0）──────────────────────────────────────────────
+# 对话原文仍存 SQLite（agent_session / agent_message）；Mem0 只存跨会话有用的
+# 长期事实/偏好。没装 mem0 或初始化失败时自动降级为空，不影响标注主流程。
+memory:
+  enabled: true
+  provider: mem0
+  # 每个 project 一个 user_id，避免不同项目的记忆互相污染
+  user_id: annotate_ag
+  top_k: 5                     # 每轮召回几条
+  infer: true                  # true=让 LLM 抽取事实；false=原文入库存
+  background: true             # 入库存放后台线程，避免拖慢对话
+  history_db_path: memory/history.db
+
+  # 本地嵌入式向量库（qdrant 的 path 模式，不需要起服务）
+  vector_store:
+    provider: qdrant
+    config:
+      path: memory/qdrant
+      collection_name: annotate_ag
+      # 必须与 embedder 的输出维度一致；bge-small-zh-v1.5 = 512。
+      # 换 embedding 模型时记得同步改这里（或设 MEMORY_EMBED_DIMS）。
+      embedding_model_dims: ${MEMORY_EMBED_DIMS:-512}
+
+  # 文本 embedding。优先用本地路径；留空则按 HF repo id 下载到项目 HF 缓存。
+  # 本机 huggingface.co 不通，config.py 会自动设置 HF_ENDPOINT=hf-mirror。
+  embedder:
+    provider: huggingface
+    config:
+      model: ${MEMORY_EMBED_MODEL:-BAAI/bge-small-zh-v1.5}
+
+  # 事实抽取用 DeepSeek（OpenAI 兼容）
+  llm:
+    provider: openai
+    config:
+      model: ${DEEPSEEK_MODEL:-deepseek-chat}
+      api_key: ${DEEPSEEK_API_KEY}
+      openai_base_url: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}

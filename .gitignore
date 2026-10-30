@@ -32,6 +32,7 @@ frontend/.vite/
 htmlcov/
 .venv/
 venv/
+.venv-mem0/
 problem.md
 
 # 编辑器/系统文件

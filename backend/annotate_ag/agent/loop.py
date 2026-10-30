@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,13 @@ from typing import Any
 from .. import db
 from ..config import get_config
 from ..services import repository as repo
+from ..services.memory import (
+    BaseMemory,
+    MemoryItem,
+    format_memory_context,
+    get_memory,
+    memory_user_id,
+)
 from .llm import LLMError, LLMProvider, get_provider
 from .tools import ToolContext, ToolRegistry
 
@@ -34,6 +42,31 @@ MAX_TOOL_ROUNDS = 12
 
 _SYSTEM_PROMPT_PATH = Path(__file__).parent / "prompts" / "system.md"
 _SYSTEM_PROMPT_CACHE: str | None = None
+
+# 会话取消信号。API 是单进程，内存事件足够；worker/工具会在轮次之间和
+# 探测循环里检查它。LLM 调用本身通常无法中断，只能等它返回。
+_CANCEL_EVENTS: dict[str, threading.Event] = {}
+_CANCEL_LOCK = threading.Lock()
+
+
+def _cancel_event(session_id: str) -> threading.Event:
+    with _CANCEL_LOCK:
+        ev = _CANCEL_EVENTS.get(session_id)
+        if ev is None:
+            ev = threading.Event()
+            _CANCEL_EVENTS[session_id] = ev
+        return ev
+
+
+def request_cancel(session_id: str) -> None:
+    _cancel_event(session_id).set()
+
+
+def clear_cancel(session_id: str) -> None:
+    with _CANCEL_LOCK:
+        ev = _CANCEL_EVENTS.get(session_id)
+    if ev is not None:
+        ev.clear()
 
 
 def system_prompt() -> str:
@@ -59,7 +92,8 @@ class LoopResult:
 class AgentLoop:
     """一个会话的编排器。"""
 
-    def __init__(self, session_id: str, provider: LLMProvider | None = None):
+    def __init__(self, session_id: str, provider: LLMProvider | None = None,
+                 memory: BaseMemory | None = None):
         self.session_id = session_id
         session = repo.get_session(session_id)
         if session is None:
@@ -67,6 +101,9 @@ class AgentLoop:
         self.session = session
         self.project_id = session.get("project_id") or ""
         self.provider = provider
+        # 长期记忆后端（Mem0）。注入式便于测试；默认走进程单例。
+        self.memory = memory
+        self._memory_hits: list[MemoryItem] = []
 
     # ------------------------------------------------------------------ #
     # 对外接口
@@ -76,7 +113,12 @@ class AgentLoop:
         """用户发一句话，跑到 Agent 停下（要么说完、要么挂起等确认）。"""
         repo.append_message(self.session_id, "user", user_message)
         repo.update_session(self.session_id, state="active", pending=None)
-        return self._run()
+        clear_cancel(self.session_id)
+        # 先召回长期记忆再跑：它会被拼进系统提示词
+        self._memory_hits = self._recall(user_message)
+        result = self._run()
+        self._remember(user_message, result.reply)
+        return result
 
     def confirm(self, *, approved: bool = True, spec: dict | None = None,
                 answer: str = "") -> LoopResult:
@@ -114,7 +156,95 @@ class AgentLoop:
                             content=json.dumps(result, ensure_ascii=False),
                             tool_call_id=call_id, name=action or "confirm")
         repo.update_session(self.session_id, state="active", pending=None)
-        return self._run()
+        clear_cancel(self.session_id)
+
+        # 确认/回答也是一次用户输入，同样参与记忆召回与写入
+        if answer:
+            memory_query = answer
+        elif approved:
+            memory_query = self._confirm_memory_text(pending, spec)
+        else:
+            memory_query = "用户拒绝了这次标注计划"
+        self._memory_hits = self._recall(memory_query)
+        result = self._run()
+        self._remember(memory_query, result.reply)
+        return result
+
+    @staticmethod
+    def _confirm_memory_text(pending: dict, spec: dict | None) -> str:
+        effective = spec or pending.get("spec") or {}
+        try:
+            text = json.dumps(effective, ensure_ascii=False)
+        except (TypeError, ValueError):
+            text = str(effective)
+        return f"用户确认了标注计划：{text[:800]}"
+
+    # ------------------------------------------------------------------ #
+    # 长期记忆（Mem0）
+    # ------------------------------------------------------------------ #
+
+    @property
+    def _memory_user_id(self) -> str:
+        return memory_user_id(self.project_id)
+
+    def _memory_backend(self) -> BaseMemory:
+        if self.memory is None:
+            self.memory = get_memory()
+        return self.memory
+
+    def _recall(self, query: str) -> list[MemoryItem]:
+        """按当前输入召回长期记忆。失败一律降级为空，不影响主流程。"""
+        if not query or not query.strip():
+            return []
+        try:
+            memory = self._memory_backend()
+            if not memory.available:
+                return []
+            limit = int(get_config().get("memory.top_k", 5))
+            return memory.search(query, user_id=self._memory_user_id, limit=limit)
+        except Exception:  # noqa: BLE001
+            logger.warning("长期记忆召回失败（忽略）", exc_info=True)
+            return []
+
+    def _remember(self, user_text: str, assistant_text: str) -> None:
+        """把本轮对话写入 Mem0（默认后台线程，不拖慢回复）。"""
+        if not user_text.strip() or not assistant_text.strip():
+            return
+        if assistant_text.startswith("（没有产生回复）"):
+            return
+        try:
+            memory = self._memory_backend()
+            if not memory.available:
+                return
+        except Exception:  # noqa: BLE001
+            return
+
+        messages = [
+            {"role": "user", "content": user_text},
+            {"role": "assistant", "content": assistant_text},
+        ]
+        metadata = {
+            "project_id": self.project_id,
+            "session_id": self.session_id,
+        }
+        task_id = (self.session or {}).get("task_id")
+        if task_id:
+            metadata["task_id"] = task_id
+        infer = bool(get_config().get("memory.infer", True))
+        user_id = self._memory_user_id
+
+        def work() -> None:
+            try:
+                memory.add(messages, user_id=user_id, metadata=metadata, infer=infer)
+            except Exception:  # noqa: BLE001
+                logger.warning("长期记忆写入失败（忽略）", exc_info=True)
+
+        if bool(get_config().get("memory.background", True)):
+            threading.Thread(
+                target=work, name=f"mem0-add-{self.session_id}", daemon=True,
+            ).start()
+        else:
+            work()
 
     # ------------------------------------------------------------------ #
     # 核心循环
@@ -122,10 +252,12 @@ class AgentLoop:
 
     def _run(self) -> LoopResult:
         provider = self.provider or get_provider()
+        cancel = _cancel_event(self.session_id)
         ctx = ToolContext(
             project_id=self.project_id,
             session_id=self.session_id,
             draft_spec=self.session.get("spec_json") or {},
+            cancel_event=cancel,
         )
         registry = ToolRegistry(ctx)
         tools = registry.schemas()
@@ -139,12 +271,20 @@ class AgentLoop:
         probe_stats: dict[str, Any] | None = None
 
         for round_index in range(MAX_TOOL_ROUNDS):
+            if cancel.is_set():
+                out.reply = "已停止。"
+                break
             try:
                 resp = provider.chat(messages, tools=tools)
             except LLMError as exc:
                 out.error = str(exc)
                 out.reply = f"（模型调用失败：{exc}）"
                 logger.warning("会话 %s 模型调用失败：%s", self.session_id, exc)
+                break
+
+            # 取消请求可能在模型思考期间到达：拿到回复后不再执行工具
+            if cancel.is_set():
+                out.reply = "已停止。"
                 break
 
             out.usage = _merge_usage(out.usage, resp.usage)
@@ -167,8 +307,12 @@ class AgentLoop:
 
             # 顺序执行工具（不假设模型支持并行工具调用，顺序最稳）
             paused = False
+            executed: set[str] = set()
             for tc in resp.tool_calls:
+                if cancel.is_set():
+                    break
                 result = registry.execute(tc.name, tc.arguments)
+                executed.add(tc.id)
                 out.tool_trace.append({"tool": tc.name, "arguments": tc.arguments,
                                        "result_ok": result.get("ok", True)})
 
@@ -224,6 +368,25 @@ class AgentLoop:
                 db.emit_event("agent_tool", {"tool": tc.name, "ok": result.get("ok", True)},
                               session_id=self.session_id)
 
+            if cancel.is_set() and not paused:
+                # 补齐未执行的 tool_call，保证下次发给模型的历史是完整的
+                for tc in resp.tool_calls:
+                    if tc.id in executed:
+                        continue
+                    skipped = json.dumps(
+                        {"ok": False, "error": "用户已停止本次操作"},
+                        ensure_ascii=False,
+                    )
+                    repo.append_message(
+                        self.session_id, "tool", content=skipped,
+                        tool_call_id=tc.id, name=tc.name,
+                    )
+                    messages.append({
+                        "role": "tool", "tool_call_id": tc.id, "content": skipped,
+                    })
+                out.reply = "已停止。"
+                break
+
             if paused:
                 break
         else:
@@ -236,6 +399,7 @@ class AgentLoop:
         ))
         db.emit_event("agent_message", {"reply": out.reply, "paused": out.paused},
                       session_id=self.session_id)
+        clear_cancel(self.session_id)
         return out
 
     # ------------------------------------------------------------------ #
@@ -361,6 +525,12 @@ class AgentLoop:
                 parts.append("\n".join(ctx_lines))
         except Exception as exc:  # noqa: BLE001 - 上下文取不到不该让对话失败
             logger.debug("组装项目上下文失败：%s", exc)
+
+        # 长期记忆放在项目上下文之后：它随每轮输入变化，放最后不会破坏
+        # 系统提示词前缀的稳定性（DeepSeek 上下文缓存仍然能命中前面的部分）。
+        memory_ctx = format_memory_context(self._memory_hits)
+        if memory_ctx:
+            parts.append(memory_ctx)
         return "\n".join(parts)
 
 
