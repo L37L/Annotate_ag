@@ -39,6 +39,36 @@ python scripts/smoke_memory.py
 记忆按项目隔离（`user_id = annotate_ag:<project_id>`），可用
 `GET /api/projects/{id}/agent/memories` 查看。
 
+### 视觉能力（方案 D：embedding 常开 + VLM 按需）
+
+Agent 现在能通过本地视觉栈获取**文字化的视觉证据**：
+
+| 工具 | 作用 | 成本 |
+|---|---|---|
+| `score_crop` | Qwen3-VL-Embedding 裁剪-文本相似度（余弦） | 最便宜，常开 |
+| `name_crop` | Qwen3-VL 看裁剪框，给出类别中英文名 | 按需 VLM |
+| `inspect_image` | VLM 看整图/裁剪并回答问题 | 按需 VLM |
+| `verify_annotation` | VLM + embedding 判断框/mask 是否真的是目标 | 按需 VLM |
+
+`probe_prompt` 会自动给每条检出打 embedding 分数（`clip_score_median` /
+`clip_margin_median` / `low_clip_margin_count`），探测从「只有 SAM3 分数」变成
+「SAM3 分数 + 裁剪-概念相似度」，低 margin 的样本更适合交给 `verify_annotation`。
+
+```bash
+# 单独启动视觉服务（默认 :9102，绑 A6000；embedding 常开、VLM 空闲卸载）
+./scripts/start_vision.sh
+
+# 或与 API/worker/前端一起启动（start_all 已包含）
+./scripts/start_all.sh
+
+# 验收
+python scripts/smoke_vision.py
+```
+
+配置在 `.env` 的 `VISION_*` 与 `configs/llm.yaml` 的 `vision:` 段：
+embedding 默认 `Qwen3-VL-Embedding-2B`，VLM 默认 `Qwen3-VL-4B-Instruct`（bf16/A6000）。
+视觉服务不可用时，工具返回 `available=false` + 建议，Agent 继续走 probe + 人工确认。
+
 也可以完全不用 Agent：手动框选、画多边形、改类别、导出。
 
 手动标注常用操作：
@@ -114,8 +144,10 @@ export DEEPSEEK_API_KEY=sk-...
 | `./scripts/run_tests.sh` | 单测：RLE / 划分 / 导出 / 路径沙箱 | 否 | 需 pytest |
 | `./scripts/smoke_sam3.sh` | SAM3 真实推理，产出叠加图供肉眼确认 | **是** | 通过 |
 | `./scripts/smoke_sam3.sh <图> <词> --via-worker` | 走 worker HTTP 的推理 + RLE 往返 | **是** | 通过 |
-| `./scripts/smoke_tools.py` | Agent 工具层（10 个工具、沙箱、探测） | 探测需要 | **18/18** |
+| `./scripts/smoke_tools.py` | Agent 工具层（沙箱、探测；旧 12 工具） | 探测需要 | **18/18** |
 | `./scripts/smoke_agent.py` | Agent 编排循环（假 provider，不联网） | 否 | **31/31** |
+| `./scripts/smoke_vision.py` | 视觉服务：embedding 打分 / 命名 / 查验 / 描述 | **是（A6000）** | 新增 |
+| `./scripts/smoke_memory.py` | Mem0：add/search/get_all/delete/reset（含 infer=True） | 否（本地 embedding） | **9/9** |
 | `./scripts/smoke_llm.py` | DeepSeek 连通性、function calling、JSON 模式 | 否 | 待 key |
 | `./scripts/smoke_frontend.py` | Vite 服务 + /api 代理 + 接口齐备 | 否 | **19/19** |
 | `./scripts/e2e_test.py` | 端到端：索引→标注→复核→导出 | **是** | **25/25** |
@@ -317,8 +349,8 @@ Annotate_ag/
 | 项 | 说明 |
 |---|---|
 | Agent 的真实模型验证 | 需要 `DEEPSEEK_API_KEY`；编排逻辑已用假 provider 全量测过（31/31） |
-| CLIP/SigLIP 视觉打分 | 方案里的 Track 1，代码未写 |
-| Qwen3-VL 三视图查验 | 方案里的 Track 2，代码未写（`name_crop` 会明确返回「不可用」而不是编造） |
+| 视觉打分 | 已接入：`Qwen3-VL-Embedding-2B` 常开，probe 自动打分 + `score_crop` 工具 |
+| VLM 查验 | 已接入：`inspect_image` / `name_crop` / `verify_annotation`；三视图叠加可继续扩展 |
 | TTA 自一致性、零检出二遍 | 复核管线目前只落了结构性检查 |
 | VOC/LabelMe 的端到端验证 | 导出器已实现，但只在单测里覆盖 |
 | 多类别的 UI/Agent 入口 | 引擎已支持逐类推理（worker 每类跑一次），但计划卡片和 `create_task` 工具仍默认单类别；多类任务可走 `/api/projects/{id}/tasks` |

@@ -48,27 +48,31 @@ llm:
       max_retries: 1
       context_cache: false
 
-# 视觉栈（本地，与上面的文本 LLM 完全独立）
+# 视觉栈（方案 D：embedding 常开 + VLM 按需 + SAM3 + 人）
+# 实际模型服务是 worker/vision_server.py（默认 :9102，绑 A6000）。
 vision:
-  # Track 1：常开，便宜，可批量。做裁剪-类别相似度打分。
+  enabled: ${VISION_ENABLED:-true}
+  # 按名称选卡，不要用 cuda:0：PCI 顺序下 cuda:0 是 2080 Ti。
+  device: ${VISION_DEVICE:-A6000}
+  service:
+    base_url: ${VISION_SERVICE_URL:-http://127.0.0.1:9102}
+    timeout: ${VISION_SERVICE_TIMEOUT:-180}
+
+  # Track 1：常开，便宜，可批量。做裁剪-类别相似度、候选排序。
   embedding:
     enabled: true
-    # 本机 HF cache 里已有 siglip2-base-patch16-naflex / clip-vit-base-patch16
-    model: /home/ddc/.cache/huggingface/hub/models--google--siglip2-base-patch16-naflex
-    backend: transformers
-    batch_size: 32
-    # 若本机路径不可用，回落到 HuggingFace repo id（需 HF_ENDPOINT=hf-mirror）
-    fallback_repo_id: google/siglip2-base-patch16-naflex
+    # 本地 Qwen3-VL-Embedding-2B（模型目录自带 scripts/qwen3_vl_embedding.py）
+    model: ${VISION_EMBED_MODEL:-/media/ddc/新加卷/hys/hysnew3/model/Qwen3-VL-Embedding-2B}
+    dtype: ${VISION_EMBED_DTYPE:-bfloat16}
+    instruction: "Represent the image or text for zero-shot classification."
 
-  # Track 2：按需加载，独立进程，空闲即卸。做三视图 Accept/Reject 查验与示例框命名。
+  # Track 2：按需加载，独立进程，空闲即卸。做命名、描述、Accept/Reject 查验。
   vlm:
-    enabled: false                       # Phase 3 再开
-    model: /media/ddc/新加卷/hys/hysnew3/model/Qwen3-VL-4B-BnB-NF4
-    fallback_model: /media/ddc/新加卷/hys/hysnew3/model/Qwen3-VL-4B-Instruct
-    quantization: nf4                    # nf4 | fp16 | none
-    device: cuda:0
-    # Turing 架构（2080 Ti）没有原生 bf16，必须用 fp16
-    dtype: fp16
+    enabled: ${VISION_VLM_ENABLED:-true}
+    base_url: ${VISION_VLM_BASE_URL:-http://127.0.0.1:9102}
+    model: ${VISION_VLM_MODEL:-/media/ddc/新加卷/hys/hysnew3/model/Qwen3-VL-4B-Instruct}
+    # A6000（sm_80+）用 bfloat16；若要绑 2080 Ti，改成 float16
+    dtype: ${VISION_VLM_DTYPE:-bfloat16}
     attn_implementation: sdpa            # 不要用 flash_attention_2
-    max_new_tokens: 256
-    idle_unload_seconds: 600
+    max_new_tokens: ${VISION_VLM_MAX_NEW_TOKENS:-256}
+    idle_unload_seconds: ${VISION_VLM_IDLE_UNLOAD_SECONDS:-600}

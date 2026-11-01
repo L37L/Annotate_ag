@@ -26,6 +26,7 @@ from ..config import get_config
 from ..services import repository as repo
 from ..services import storage
 from ..services import tasks as task_service
+from ..services.vision import get_vision_client
 from .llm import tool_schema
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,9 @@ _TOOL_ORDER = (
     "read_annotation_file",
     "probe_prompt",
     "name_crop",
+    "inspect_image",
+    "score_crop",
+    "verify_annotation",
     "list_tasks",
     "get_task_status",
     "analyze_annotations",
@@ -143,16 +147,80 @@ def tool_schemas() -> list[dict[str, Any]]:
         ),
         tool_schema(
             "name_crop",
-            "给出一张图和其中一个框，让视觉模型说出框里是什么物体，"
-            "返回中英文类别名。用于从示例图推断类别。",
+            "看一个裁剪框，让本地视觉模型（Qwen3-VL）给出类别中英文名和置信度。"
+            "可选候选类别：先用 embedding 排序，再让 VLM 在候选里选。"
+            "用于「类别不确定」「从示例图推断类别」。",
             {
-                "image_path": {"type": "string", "description": "图片绝对路径"},
+                "image_id": {"type": "integer", "description": "项目内图片 id（优先）"},
+                "image_path": {"type": "string", "description": "图片绝对路径（没有 image_id 时用）"},
                 "box": {
                     "type": "array", "items": {"type": "number"},
                     "description": "框 [x1, y1, x2, y2]（原图像素）",
                 },
+                "candidates": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "候选类别名（中文或英文）；留空则自由命名",
+                },
             },
-            required=["image_path", "box"],
+            required=["box"],
+        ),
+        tool_schema(
+            "inspect_image",
+            "让本地视觉模型看一张图或一个裁剪区域并回答问题。"
+            "用于规划前确认场景/目标、判断探测框是否落在正确物体上。"
+            "返回文字结论，不是像素级真相；最终仍需用户确认。",
+            {
+                "image_id": {"type": "integer", "description": "项目内图片 id（优先）"},
+                "image_path": {"type": "string", "description": "图片绝对路径（没有 image_id 时用）"},
+                "box": {
+                    "type": "array", "items": {"type": "number"},
+                    "description": "可选裁剪框 [x1, y1, x2, y2]（原图像素）",
+                },
+                "question": {
+                    "type": "string",
+                    "description": "要问的问题；留空则让模型描述画面",
+                },
+            },
+            required=[],
+        ),
+        tool_schema(
+            "score_crop",
+            "用 embedding 快速评估裁剪区域与若干文本概念的相似度（余弦分数，越高越像）。"
+            "便宜、可批量，适合预筛/排序；不调用 VLM，不产生文字解释。",
+            {
+                "image_id": {"type": "integer", "description": "项目内图片 id（优先）"},
+                "image_path": {"type": "string", "description": "图片绝对路径（没有 image_id 时用）"},
+                "box": {
+                    "type": "array", "items": {"type": "number"},
+                    "description": "可选裁剪框 [x1, y1, x2, y2]；留空用整图",
+                },
+                "texts": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "要比较的文本概念，如 ['water','sky','boat']",
+                },
+            },
+            required=["texts"],
+        ),
+        tool_schema(
+            "verify_annotation",
+            "让 VLM + embedding 判断一个框/区域是否真的是某类别，返回 "
+            "accept/reject/uncertain、置信度、理由和 embedding 分数。"
+            "用于低分、贴边、零检出或用户质疑的样本；结论是证据，不是最终标注。",
+            {
+                "image_id": {"type": "integer", "description": "项目内图片 id（优先）"},
+                "image_path": {"type": "string", "description": "图片绝对路径（没有 image_id 时用）"},
+                "box": {
+                    "type": "array", "items": {"type": "number"},
+                    "description": "框 [x1, y1, x2, y2]（原图像素）",
+                },
+                "class_name": {"type": "string", "description": "类别中文名"},
+                "class_name_en": {"type": "string", "description": "类别英文名/提示词"},
+                "mask_index": {
+                    "type": "integer",
+                    "description": "可选：该图 mask 文件里的下标；给了会在裁剪上叠加绿色 mask",
+                },
+            },
+            required=["box", "class_name"],
         ),
         tool_schema(
             "list_tasks",
@@ -276,6 +344,9 @@ class ToolRegistry:
             "read_annotation_file": self._read_annotation_file,
             "probe_prompt": self._probe_prompt,
             "name_crop": self._name_crop,
+            "inspect_image": self._inspect_image,
+            "score_crop": self._score_crop,
+            "verify_annotation": self._verify_annotation,
             "list_tasks": self._list_tasks,
             "get_task_status": self._get_task_status,
             "analyze_annotations": self._analyze_annotations,
@@ -502,6 +573,7 @@ class ToolRegistry:
 
         per_image: list[dict[str, Any]] = []
         sheet_items: list[tuple[str, list | None]] = []
+        abs_to_rel: dict[str, str] = {}
         errors: list[str] = []
 
         with httpx.Client(timeout=300.0) as cli:
@@ -527,6 +599,7 @@ class ToolRegistry:
 
                 dets = data.get("detections", [])
                 masks = data.get("masks", [])
+                abs_to_rel[str(ref.abs_path)] = ref.rel_path
                 scores = [float(d.get("score", 0)) for d in dets]
                 boxes = [d.get("bbox", [0, 0, 0, 0]) for d in dets]
                 ws = [float(b[2]) - float(b[0]) for b in boxes]
@@ -553,9 +626,58 @@ class ToolRegistry:
                     })
                 sheet_items.append((str(ref.abs_path), viz or None))
 
+        # 用常开的 embedding 给每条检出打「裁剪-提示词」相似度，并相对
+        # 「背景/其他物体/空场景」算 margin。视觉服务没启动时静默跳过。
+        clip_by_rel: dict[str, list[tuple[float, float]]] = {}
+        viz_map = {abs_path: viz for abs_path, viz in sheet_items if viz}
+        try:
+            vision = get_vision_client()
+            if vision.available() and viz_map:
+                batch: list[dict[str, Any]] = []
+                order: list[tuple[str, int]] = []  # (abs_path, viz index)
+                for abs_path, viz in viz_map.items():
+                    for i, item in enumerate(viz):
+                        batch.append({
+                            "image_path": abs_path,
+                            "box": item["bbox"],
+                            "texts": [prompt, "background or other object", "empty scene"],
+                        })
+                        order.append((abs_path, i))
+                if batch:
+                    res = vision.score_batch(batch)
+                    if res.get("available"):
+                        for (abs_path, i), item_res in zip(order, res.get("results") or []):
+                            scores = {s["text"]: float(s["score"])
+                                      for s in (item_res.get("scores") or [])}
+                            pos = scores.get(prompt)
+                            if pos is None:
+                                continue
+                            neg = max(scores.get("background or other object", 0.0),
+                                      scores.get("empty scene", 0.0))
+                            viz_map[abs_path][i]["clip_score"] = round(pos, 4)
+                            viz_map[abs_path][i]["clip_margin"] = round(pos - neg, 4)
+                            rel = abs_to_rel.get(abs_path)
+                            if rel:
+                                clip_by_rel.setdefault(rel, []).append((pos, pos - neg))
+        except Exception:  # noqa: BLE001 - 视觉打分失败不影响探测
+            logger.debug("probe embedding 打分失败（忽略）", exc_info=True)
+
+        # 把分数按相对路径贴回 per_image
+        for p in per_image:
+            vals = clip_by_rel.get(p["name"], [])
+            if vals:
+                p["clip_score_median"] = round(
+                    sorted(v[0] for v in vals)[len(vals) // 2], 4)
+                p["clip_margin_median"] = round(
+                    sorted(v[1] for v in vals)[len(vals) // 2], 4)
+
         total_det = sum(p["count"] for p in per_image)
         zero = sum(1 for p in per_image if p["count"] == 0)
         all_scores = [p["score_median"] for p in per_image if p["score_median"] is not None]
+        all_clip = [p["clip_score_median"] for p in per_image
+                    if p.get("clip_score_median") is not None]
+        all_margin = [p["clip_margin_median"] for p in per_image
+                      if p.get("clip_margin_median") is not None]
 
         stats = {
             "prompt": prompt,
@@ -568,6 +690,17 @@ class ToolRegistry:
             "mean_per_image": round(total_det / len(per_image), 2) if per_image else None,
             "median_of_medians_score": (
                 round(sorted(all_scores)[len(all_scores) // 2], 3) if all_scores else None
+            ),
+            "clip_scored": len(all_margin),
+            "clip_score_median": (
+                round(sorted(all_clip)[len(all_clip) // 2], 4) if all_clip else None
+            ),
+            "clip_margin_median": (
+                round(sorted(all_margin)[len(all_margin) // 2], 4)
+                if all_margin else None
+            ),
+            "low_clip_margin_count": (
+                sum(1 for m in all_margin if m < 0.03) if all_margin else 0
             ),
             "per_image": per_image,
         }
@@ -603,23 +736,173 @@ class ToolRegistry:
     # 视觉（依赖本地视觉栈）
     # ------------------------------------------------------------------ #
 
-    def _name_crop(self, image_path: str, box: list[float]) -> dict[str, Any]:
-        """让视觉模型说出框里是什么。
+    @staticmethod
+    def _vision_unavailable(health: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "available": False,
+            "reason": health.get("reason") or health.get("error") or "视觉服务不可用",
+            "suggestions": [
+                "启动视觉服务：./scripts/start_vision.sh",
+                "或直接问用户类别名（ask_human）",
+                "或跳过视觉检查，继续用 probe 的统计数字",
+            ],
+        }
 
-        视觉栈（Qwen3-VL）尚未接入时，明确返回「不可用 + 建议怎么做」，
-        而不是编一个名字出来——编名字会让 LLM 基于假信息继续规划。
-        """
-        cfg = get_config()
-        if not cfg.get("verify.vlm_enabled", False):
-            return {
-                "available": False,
-                "reason": "本地视觉栈（Qwen3-VL）尚未启用或未接入",
-                "suggestions": [
-                    "直接问用户类别名（用 ask_human）",
-                    "或让用户在确认卡片里填写类别名",
-                ],
-            }
-        raise ToolError("视觉栈已在配置中启用但尚未实现，请先完成 Phase 3")
+    def _resolve_image_ref(self, image_id: int | None,
+                           image_path: str | None) -> tuple[str, int | None]:
+        """把 image_id 或路径解析成绝对路径；优先 image_id。"""
+        if image_id:
+            img = repo.get_image(int(image_id))
+            if img is None:
+                raise ToolError(f"图片不存在：id={image_id}")
+            if self.ctx.project_id and img.get("project_id") != self.ctx.project_id:
+                raise ToolError("这张图不属于当前项目")
+            return str(img["abs_path"]), int(image_id)
+        if image_path:
+            try:
+                p = storage.resolve_under_roots(image_path)
+            except storage.PathNotAllowed as exc:
+                raise ToolError(f"路径不在允许范围内：{exc}") from exc
+            if not p.is_file():
+                raise ToolError(f"图片不存在：{p}")
+            return str(p), None
+        raise ToolError("需要 image_id 或 image_path 之一")
+
+    def _name_crop(self, box: list[float], image_id: int | None = None,
+                   image_path: str | None = None,
+                   candidates: list[str] | None = None) -> dict[str, Any]:
+        """看裁剪框，让本地 VLM 给出类别名；候选先按 embedding 排序。"""
+        path, _ = self._resolve_image_ref(image_id, image_path)
+        vision = get_vision_client()
+        health = vision.health()
+        if not health.get("available"):
+            return self._vision_unavailable(health)
+
+        classes = repo.list_classes(self.ctx.project_id) if self.ctx.project_id else []
+        cands = [c.strip() for c in (candidates or []) if c and c.strip()]
+        if not cands:
+            for c in classes:
+                for v in (c.get("name_en"), c.get("name")):
+                    if v and v not in cands:
+                        cands.append(v)
+
+        res = vision.name_crop(
+            image_path=path, box=box, candidates=cands,
+        )
+        if not res.get("available"):
+            return {"available": False, "error": res.get("error")}
+
+        name_en = str(res.get("name_en") or "")
+        name_zh = str(res.get("name_zh") or "")
+        class_id = None
+        matched = ""
+        for c in classes:
+            values = {str(c.get("name") or "").strip().lower(),
+                      str(c.get("name_en") or "").strip().lower()}
+            values.discard("")
+            if (name_en and name_en.strip().lower() in values) or \
+                    (name_zh and name_zh.strip().lower() in values):
+                class_id = int(c["id"])
+                matched = str(c.get("name") or "")
+                break
+        return {
+            "available": True,
+            "name_en": name_en,
+            "name_zh": name_zh,
+            "confidence": float(res.get("confidence") or 0.0),
+            "reason": str(res.get("reason") or ""),
+            "class_id": class_id,
+            "matched_class": matched,
+            "candidates": res.get("candidates") or [],
+            "image": path,
+            "box": [float(v) for v in box[:4]],
+        }
+
+    def _inspect_image(self, image_id: int | None = None,
+                       image_path: str | None = None,
+                       box: list[float] | None = None,
+                       question: str = "") -> dict[str, Any]:
+        """让本地 VLM 看整图或裁剪，回答关于画面内容的问题。"""
+        path, _ = self._resolve_image_ref(image_id, image_path)
+        vision = get_vision_client()
+        health = vision.health()
+        if not health.get("available"):
+            return self._vision_unavailable(health)
+        res = vision.describe(image_path=path, box=box, question=question)
+        if not res.get("available"):
+            return {"available": False, "error": res.get("error")}
+        return {
+            "available": True,
+            "text": str(res.get("text") or ""),
+            "model": res.get("model"),
+            "image": path,
+            "box": [float(v) for v in box[:4]] if box else None,
+            "question": question,
+        }
+
+    def _score_crop(self, texts: list[str],
+                    image_id: int | None = None,
+                    image_path: str | None = None,
+                    box: list[float] | None = None) -> dict[str, Any]:
+        """embedding 快速打分：裁剪区域与若干文本概念的余弦相似度。"""
+        texts = [t.strip() for t in (texts or []) if t and t.strip()]
+        if not texts:
+            raise ToolError("texts 不能为空")
+        path, _ = self._resolve_image_ref(image_id, image_path)
+        vision = get_vision_client()
+        health = vision.health()
+        if not health.get("available"):
+            return self._vision_unavailable(health)
+        res = vision.score(image_path=path, box=box, texts=texts)
+        if not res.get("available"):
+            return {"available": False, "error": res.get("error")}
+        return {
+            "available": True,
+            "scores": res.get("scores") or [],
+            "top": res.get("top"),
+            "image": path,
+            "box": [float(v) for v in box[:4]] if box else None,
+        }
+
+    def _verify_annotation(self, box: list[float], class_name: str,
+                           image_id: int | None = None,
+                           image_path: str | None = None,
+                           class_name_en: str = "",
+                           mask_index: int = -1) -> dict[str, Any]:
+        """VLM + embedding 判断一个框/区域是否真的是某类别。"""
+        path, resolved_id = self._resolve_image_ref(image_id, image_path)
+        vision = get_vision_client()
+        health = vision.health()
+        if not health.get("available"):
+            return self._vision_unavailable(health)
+
+        mask_rle = None
+        if resolved_id is not None and int(mask_index) >= 0:
+            img = repo.get_image(int(resolved_id))
+            if img is not None:
+                masks = repo.read_masks(img["project_id"], int(resolved_id))
+                if 0 <= int(mask_index) < len(masks):
+                    mask_rle = masks[int(mask_index)]
+
+        res = vision.verify(
+            image_path=path, box=box, class_name=class_name,
+            class_name_en=class_name_en or class_name,
+            mask_rle=mask_rle,
+        )
+        if not res.get("available"):
+            return {"available": False, "error": res.get("error")}
+        return {
+            "available": True,
+            "verdict": res.get("verdict") or "uncertain",
+            "confidence": float(res.get("confidence") or 0.0),
+            "reason": str(res.get("reason") or ""),
+            "clip_scores": res.get("clip_scores") or [],
+            "used_mask": bool(mask_rle),
+            "image": path,
+            "box": [float(v) for v in box[:4]],
+            "class_name": class_name,
+            "class_name_en": class_name_en or class_name,
+        }
 
     # ------------------------------------------------------------------ #
     # 动作类

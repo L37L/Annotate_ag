@@ -74,9 +74,18 @@ def agent_health() -> dict:
     try:
         provider = get_provider()
         info = provider.health()
-        return {"available": bool(info.get("has_key")), **info}
+        result = {"available": bool(info.get("has_key")), **info}
     except LLMError as exc:
-        return {"available": False, "error": str(exc)}
+        result = {"available": False, "error": str(exc)}
+
+    # 视觉服务状态：前端/Agent 面板据此提示「视觉工具是否可用」
+    try:
+        from ..services.vision import get_vision_client
+
+        result["vision"] = get_vision_client().health()
+    except Exception as exc:  # noqa: BLE001 - 视觉不可用不影响文本 Agent
+        result["vision"] = {"available": False, "reason": str(exc)}
+    return result
 
 
 @router.post("/agent/sessions/{session_id}/cancel")
