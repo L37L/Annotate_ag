@@ -73,8 +73,17 @@ export default function ProjectsPage() {
     ) {
       return
     }
+    // 先本地移除卡片，避免「后端已删、界面还挂着」的观感；
+    // 删除失败再把它放回去。
+    const snapshot = projects
+    setProjects((list) => list.filter((x) => x.id !== p.id))
     void runAction(p.id, async () => {
-      await api.deleteProject(p.id)
+      try {
+        await api.deleteProject(p.id)
+      } catch (e) {
+        setProjects(snapshot)
+        throw e
+      }
       return `项目「${p.name}」已删除`
     })
   }

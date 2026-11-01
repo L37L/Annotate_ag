@@ -38,6 +38,9 @@ export class ApiError extends Error {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
+    // 项目/标注这类元信息随时可能被别的窗口或 Agent 修改；
+    // 禁止浏览器用旧的 GET 响应（否则删除项目后刷新列表还会看到它）。
+    cache: init?.cache ?? 'no-store',
     headers: {
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
       ...(init?.headers ?? {}),
