@@ -48,11 +48,29 @@ Agent 现在能通过本地视觉栈获取**文字化的视觉证据**：
 | `score_crop` | Qwen3-VL-Embedding 裁剪-文本相似度（余弦） | 最便宜，常开 |
 | `name_crop` | Qwen3-VL 看裁剪框，给出类别中英文名 | 按需 VLM |
 | `inspect_image` | VLM 看整图/裁剪并回答问题 | 按需 VLM |
-| `verify_annotation` | VLM + embedding 判断框/mask 是否真的是目标 | 按需 VLM |
+| `verify_annotation` | VLM + embedding 判断一条标注；传 `annotation_id` 自动带框/类别/mask，`view=full` 查漏标 | 按需 VLM |
+| `list_annotations` | 按分数/面积检索标注，拿 `annotation_id` 去复查 | 纯数据库 |
+| `list_zero_detection_images` | 列出零检出图片，用于查漏标 | 纯数据库 |
+| `list_review_queue` | 查看复核队列各状态条数与待复核项 | 纯数据库 |
+| `flag_for_review` | 把可疑标注/图片加入复核队列（同图会更新已有项，不重复建） | 纯数据库 |
+| `delete_annotations` | 删除标注，必须经用户确认卡片（软删除） | 纯数据库 |
+
+`create_task` 支持 `image_ids=[...]`，可以只对个别漏标图片补跑，不必重跑全量。
+`analyze_annotations` 新增 `scan_all`（默认 true）和 `low_confidence`，
+返回的 `scope.images_scanned` 才是真实扫描范围。
 
 `probe_prompt` 会自动给每条检出打 embedding 分数（`clip_score_median` /
 `clip_margin_median` / `low_clip_margin_count`），探测从「只有 SAM3 分数」变成
 「SAM3 分数 + 裁剪-概念相似度」，低 margin 的样本更适合交给 `verify_annotation`。
+
+任务跑完后的复查流程：`list_zero_detection_images` 找零检出 →
+`inspect_image` 判断真漏还是真没有 → 漏标的用 `create_task(image_ids=[...])` 补跑；
+`list_annotations(order_by="score_asc")` 找最低分 → `verify_annotation(annotation_id=...)`
+判断误标 → `flag_for_review` 送复核，用户确认后才 `delete_annotations`。
+
+> 实测提醒：crop 级 VLM 对湿岩石、倒影、阴影这类「水状纹理」容易判成水
+> （6 条低分标注只判对 1 条）。**不要凭一次 verify 就删除**；判断漏标要用
+> `view="full"` 看整图 + mask 覆盖。
 
 ```bash
 # 单独启动视觉服务（默认 :9102，绑 A6000；embedding 常开、VLM 空闲卸载）
@@ -144,8 +162,8 @@ export DEEPSEEK_API_KEY=sk-...
 | `./scripts/run_tests.sh` | 单测：RLE / 划分 / 导出 / 路径沙箱 | 否 | 需 pytest |
 | `./scripts/smoke_sam3.sh` | SAM3 真实推理，产出叠加图供肉眼确认 | **是** | 通过 |
 | `./scripts/smoke_sam3.sh <图> <词> --via-worker` | 走 worker HTTP 的推理 + RLE 往返 | **是** | 通过 |
-| `./scripts/smoke_tools.py` | Agent 工具层（沙箱、探测；旧 12 工具） | 探测需要 | **18/18** |
-| `./scripts/smoke_agent.py` | Agent 编排循环（假 provider，不联网） | 否 | **31/31** |
+| `./scripts/smoke_tools.py` | Agent 工具层（20 工具、标注检索、复核、删除确认） | 探测需要 | **40/40** |
+| `./scripts/smoke_agent.py` | Agent 编排循环（假 provider，不联网） | 否 | **35/35** |
 | `./scripts/smoke_vision.py` | 视觉服务：embedding 打分 / 命名 / 查验 / 描述 | **是（A6000）** | 新增 |
 | `./scripts/smoke_memory.py` | Mem0：add/search/get_all/delete/reset（含 infer=True） | 否（本地 embedding） | **9/9** |
 | `./scripts/smoke_llm.py` | DeepSeek 连通性、function calling、JSON 模式 | 否 | 待 key |
@@ -225,7 +243,7 @@ Annotate_ag/
 ├── backend/annotate_ag/
 │   ├── config.py db.py schemas.py main.py     配置、表结构、TaskSpec、应用装配
 │   ├── api/            projects images annotations tasks exports review agent internal ws
-│   ├── agent/          llm（provider）tools（10个工具）loop（编排）prompts/
+│   ├── agent/          llm（provider）tools（20个工具）loop（编排）prompts/
 │   ├── services/       storage repository tasks exporters/
 │   └── utils/          rle polygons imageio
 ├── worker/
@@ -348,7 +366,7 @@ Annotate_ag/
 
 | 项 | 说明 |
 |---|---|
-| Agent 的真实模型验证 | 需要 `DEEPSEEK_API_KEY`；编排逻辑已用假 provider 全量测过（31/31） |
+| Agent 的真实模型验证 | 需要 `DEEPSEEK_API_KEY`；编排逻辑已用假 provider 全量测过（35/35），真实模型亦已跑通 |
 | 视觉打分 | 已接入：`Qwen3-VL-Embedding-2B` 常开，probe 自动打分 + `score_crop` 工具 |
 | VLM 查验 | 已接入：`inspect_image` / `name_crop` / `verify_annotation`；三视图叠加可继续扩展 |
 | TTA 自一致性、零检出二遍 | 复核管线目前只落了结构性检查 |

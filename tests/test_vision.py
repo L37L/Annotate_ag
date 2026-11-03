@@ -121,6 +121,28 @@ def test_client_http_error_is_graceful(monkeypatch):
     assert "500" in res["error"]
 
 
+def test_client_sends_full_image_flag(monkeypatch):
+    from annotate_ag.services import vision as vision_module
+
+    captured = {}
+
+    def handler(method, url, payload):
+        captured["payload"] = payload
+        return _Resp(200, {"verdict": "uncertain", "coverage_issues": ["左下角"]})
+
+    monkeypatch.setattr(
+        vision_module.httpx, "Client", lambda **kw: _Client(handler),
+    )
+    cfg = _StubConfig({
+        "vision.enabled": True, "vision.vlm.enabled": True,
+        "vision.service.base_url": "http://127.0.0.1:9102",
+    })
+    client = vision_module.VisionClient(cfg)
+    res = client.verify(image_path="/x.jpg", class_name="水", full_image=True)
+    assert captured["payload"]["full_image"] is True
+    assert res["coverage_issues"] == ["左下角"]
+
+
 def test_client_sends_mask_rle(monkeypatch):
     from annotate_ag.services import vision as vision_module
 
@@ -233,6 +255,66 @@ def test_agent_vision_tools(monkeypatch, tmp_image):
         "class_name": "水", "class_name_en": "water",
     })
     assert res["ok"] and res["verdict"] == "accept" and res["used_mask"] is False
+
+
+def test_verify_by_annotation_id_uses_stored_box_and_mask(monkeypatch, tmp_image):
+    """Agent 只传 annotation_id 时，框/类别/mask 都从库里取，不靠它自己拼坐标。"""
+    fake = _FakeVision()
+    reg = _tool_registry(monkeypatch, tmp_image, fake)
+    from annotate_ag.agent import tools as tools_module
+
+    def fake_ann(aid):
+        return {
+            "id": aid, "project_id": "p1", "image_id": 7, "rel_path": "x.jpg",
+            "bbox_x1": 1, "bbox_y1": 2, "bbox_x2": 11, "bbox_y2": 22,
+            "class_name": "水", "class_en": "water", "mask_index": 3,
+        }
+
+    monkeypatch.setattr(tools_module.repo, "get_annotation", fake_ann)
+    monkeypatch.setattr(
+        tools_module.repo, "get_image",
+        lambda iid: {"id": iid, "project_id": "p1", "abs_path": str(tmp_image)},
+    )
+    monkeypatch.setattr(
+        tools_module.repo, "read_masks",
+        lambda pid, iid: [{"size": [2, 2], "counts": [0, 4]}] * 4,
+    )
+
+    res = reg.execute("verify_annotation", {"annotation_id": 99})
+    assert res["ok"] is True
+    assert res["annotation_id"] == 99
+    assert res["used_mask"] is True
+    assert res["box"] == [1.0, 2.0, 11.0, 22.0]
+    assert res["class_name"] == "水"
+    kwargs = dict(fake.calls[-1][1])
+    assert kwargs["class_name"] == "水"
+    assert kwargs["mask_rle"] == {"size": [2, 2], "counts": [0, 4]}
+    assert kwargs["full_image"] is False
+
+
+def test_verify_full_view_passes_full_image_flag(monkeypatch, tmp_image):
+    fake = _FakeVision()
+    reg = _tool_registry(monkeypatch, tmp_image, fake)
+    from annotate_ag.agent import tools as tools_module
+
+    monkeypatch.setattr(
+        tools_module.repo, "get_annotation",
+        lambda aid: {
+            "id": aid, "project_id": "p1", "image_id": 7, "rel_path": "x.jpg",
+            "bbox_x1": 0, "bbox_y1": 0, "bbox_x2": 10, "bbox_y2": 10,
+            "class_name": "水", "class_en": "water", "mask_index": -1,
+        },
+    )
+    monkeypatch.setattr(
+        tools_module.repo, "get_image",
+        lambda iid: {"id": iid, "project_id": "p1", "abs_path": str(tmp_image)},
+    )
+    res = reg.execute("verify_annotation", {"annotation_id": 99, "view": "full"})
+    assert res["ok"] is True
+    assert res["view"] == "full"
+    assert res["used_mask"] is False
+    kwargs = dict(fake.calls[-1][1])
+    assert kwargs["full_image"] is True
 
 
 def test_agent_vision_tools_degrade(monkeypatch, tmp_image):

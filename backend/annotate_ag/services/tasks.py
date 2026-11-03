@@ -53,10 +53,21 @@ def resolve_image_ids(project_id: str, spec: TaskSpec) -> list[int]:
         if before == 0:
             logger.info("按 TaskSpec 自动索引了 %d 张图", len(refs))
 
-    rows = repo.list_images(project_id, limit=max_images_per_task())
-    ids = [int(r["id"]) for r in rows]
+    wanted = [int(i) for i in (spec.images.image_ids or [])] if spec.images else []
+    if wanted:
+        # 只重跑指定子集：按 id 直接取，避免 max_images_per_task 的截断把
+        # 靠后的图片悄悄漏掉。list_images 同时会校验这些 id 属于本项目。
+        rows = repo.list_images(project_id, ids=wanted, limit=len(wanted))
+        found = {int(r["id"]) for r in rows}
+        missing = [i for i in wanted if i not in found]
+        if missing:
+            raise TaskError(f"这些 image_id 不属于本项目或不存在：{missing[:10]}")
+        ids = [int(r["id"]) for r in rows]
+    else:
+        rows = repo.list_images(project_id, limit=max_images_per_task())
+        ids = [int(r["id"]) for r in rows]
 
-    if spec.images and spec.images.limit:
+    if spec.images and spec.images.limit and not wanted:
         ids = ids[: int(spec.images.limit)]
     return ids
 

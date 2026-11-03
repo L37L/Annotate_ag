@@ -300,6 +300,145 @@ def list_annotations(image_id: int, include_deleted: bool = False) -> list[dict[
     return db.rows_to_dicts(db.query_all(sql, (image_id,)), json_fields=["polygon_json"])
 
 
+def get_annotation(annotation_id: int) -> dict[str, Any] | None:
+    """按 id 取一条未删除的标注，并带上所属图片与类别信息。"""
+    return db.row_to_dict(
+        db.query_one(
+            """
+            SELECT a.*, i.project_id, i.rel_path, i.abs_path, i.width, i.height,
+                   c.name AS class_name, c.name_en AS class_en
+              FROM annotation a
+              JOIN image i ON i.id = a.image_id
+              JOIN class_label c ON c.id = a.class_id
+             WHERE a.id = ? AND a.deleted_at IS NULL
+            """,
+            (int(annotation_id),),
+        ),
+        json_fields=["polygon_json"],
+    )
+
+
+#: list_annotations 的排序白名单。绝不能把用户/模型给的字符串直接拼进 ORDER BY。
+_ANNOTATION_ORDERS = {
+    "score_asc": "a.score ASC, a.id ASC",
+    "score_desc": "a.score DESC, a.id ASC",
+    "area_asc": "a.area ASC, a.id ASC",
+    "area_desc": "a.area DESC, a.id ASC",
+    "id": "a.id ASC",
+}
+
+
+def search_annotations(
+    project_id: str,
+    *,
+    class_name: str = "",
+    image_id: int | None = None,
+    min_score: float | None = None,
+    max_score: float | None = None,
+    order_by: str = "score_asc",
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """跨图片检索标注，用于「找出最低分/最大/最小的标注去复查」。
+
+    返回 ``{total, items}``；total 是**符合筛选条件的全部条数**，
+    不受 limit 影响，避免 Agent 把「返回 20 条」误读成「全项目只有 20 条」。
+    """
+    where = ["i.project_id = ?", "a.deleted_at IS NULL"]
+    params: list[Any] = [project_id]
+
+    cls = (class_name or "").strip()
+    if cls:
+        where.append("(c.name = ? OR c.name_en = ?)")
+        params.extend([cls, cls])
+    if image_id:
+        where.append("a.image_id = ?")
+        params.append(int(image_id))
+    if min_score is not None:
+        where.append("a.score >= ?")
+        params.append(float(min_score))
+    if max_score is not None:
+        where.append("a.score <= ?")
+        params.append(float(max_score))
+
+    cond = " AND ".join(where)
+    total_row = db.query_one(
+        f"""
+        SELECT COUNT(*) AS n
+          FROM annotation a
+          JOIN image i ON i.id = a.image_id
+          JOIN class_label c ON c.id = a.class_id
+         WHERE {cond}
+        """,
+        tuple(params),
+    )
+    order = _ANNOTATION_ORDERS.get(order_by, _ANNOTATION_ORDERS["score_asc"])
+    rows = db.query_all(
+        f"""
+        SELECT a.id AS annotation_id, a.image_id, i.rel_path AS image,
+               a.bbox_x1, a.bbox_y1, a.bbox_x2, a.bbox_y2,
+               a.area, a.score, a.clip_score, a.mask_index, a.source, a.prompt,
+               c.name AS class_name, c.name_en AS class_en
+          FROM annotation a
+          JOIN image i ON i.id = a.image_id
+          JOIN class_label c ON c.id = a.class_id
+         WHERE {cond}
+         ORDER BY {order}
+         LIMIT ? OFFSET ?
+        """,
+        tuple(params) + (max(1, min(int(limit), 200)), max(0, int(offset))),
+    )
+    return {
+        "total": int(total_row["n"] or 0) if total_row is not None else 0,
+        "items": db.rows_to_dicts(rows),
+    }
+
+
+def images_without_annotations(
+    project_id: str,
+    *,
+    class_name: str = "",
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """列出项目里没有任何（该类）标注的图片——零检出图。"""
+    cls = (class_name or "").strip()
+    if cls:
+        not_exists = (
+            "NOT EXISTS (SELECT 1 FROM annotation a "
+            "JOIN class_label c ON c.id = a.class_id "
+            "WHERE a.image_id = i.id AND a.deleted_at IS NULL "
+            "AND (c.name = ? OR c.name_en = ?))"
+        )
+        params: list[Any] = [project_id, cls, cls]
+    else:
+        not_exists = (
+            "NOT EXISTS (SELECT 1 FROM annotation a "
+            "WHERE a.image_id = i.id AND a.deleted_at IS NULL)"
+        )
+        params = [project_id]
+
+    total_row = db.query_one(
+        f"SELECT COUNT(*) AS n FROM image i WHERE i.project_id = ? AND {not_exists}",
+        tuple(params),
+    )
+    rows = db.query_all(
+        f"""
+        SELECT i.id AS image_id, i.rel_path, i.width, i.height,
+               i.status, i.review_score
+          FROM image i
+         WHERE i.project_id = ? AND {not_exists}
+         ORDER BY i.id
+         LIMIT ? OFFSET ?
+        """,
+        tuple(params) + (max(1, min(int(limit), 500)), max(0, int(offset))),
+    )
+    return {
+        "total": int(total_row["n"] or 0) if total_row is not None else 0,
+        "images": db.rows_to_dicts(rows),
+    }
+
+
 def list_annotations_for_images(image_ids: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
     """批量取多张图的标注（导出用，避免 N+1 查询）。"""
     if not image_ids:
@@ -900,6 +1039,36 @@ def upsert_review_item(image_id: int, task_id: str | None, reason: str,
         "score": float(score), "signals_json": payload,
         "state": "pending", "created_at": db.now(),
     })
+
+
+def upsert_vision_review(image_id: int, reason: str, score: float,
+                         signals: dict) -> dict[str, Any]:
+    """把 Agent 的视觉复核结论挂到该图**现有**的待复核项上。
+
+    同一张图可能已经有「零检出」「低置信」等复核项（task_id 非空）。
+    再插一条会让界面出现两条重复项，所以优先更新最近一条 pending；
+    没有才新建（task_id=None）。
+
+    返回 ``{"review_id", "created"}``：调用方据此如实告诉 Agent 是新建还是
+    更新了已有条目——否则模型会看到 id 没变/变小，误判成「重复入队」。
+    """
+    existing = db.query_one(
+        "SELECT id FROM review_item WHERE image_id = ? AND state = 'pending' "
+        "ORDER BY id DESC LIMIT 1",
+        (int(image_id),),
+    )
+    payload = json.dumps(signals, ensure_ascii=False)
+    if existing is not None:
+        db.update("review_item", {
+            "reason": reason, "score": float(score), "signals_json": payload,
+        }, "id = ?", (existing["id"],))
+        return {"review_id": int(existing["id"]), "created": False}
+    rid = db.insert("review_item", {
+        "image_id": int(image_id), "task_id": None, "reason": reason,
+        "score": float(score), "signals_json": payload,
+        "state": "pending", "created_at": db.now(),
+    })
+    return {"review_id": int(rid), "created": True}
 
 
 def list_review_items(project_id: str, *, state: str = "pending",

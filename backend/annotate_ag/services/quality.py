@@ -145,6 +145,7 @@ def _candidate_images(
     task_id: str | None,
     image_ids: Sequence[int] | None,
     limit_images: int,
+    scan_all: bool = False,
 ) -> list[dict[str, Any]]:
     sql = [
         "SELECT i.id, i.rel_path, i.width, i.height, COUNT(a.id) AS annotation_count",
@@ -164,6 +165,11 @@ def _candidate_images(
         sql.append(f"AND i.id IN ({marks})")
         params.extend(ids)
         sql.append("GROUP BY i.id ORDER BY i.id LIMIT ?")
+    elif scan_all:
+        # 全量质量统计：单标注的图也要计入「贴边/极小/低置信」。
+        # 注意这只是不按标注数过滤；没有标注的图本来就不在 JOIN 结果里。
+        sql.append("GROUP BY i.id ORDER BY i.id")
+        sql.append("LIMIT ?")
     else:
         sql.append("GROUP BY i.id HAVING COUNT(a.id) > 1 ORDER BY COUNT(a.id) DESC, i.id")
         sql.append("LIMIT ?")
@@ -185,10 +191,17 @@ def analyze(
     containment_threshold: float = 0.85,
     limit_images: int = 200,
     low_confidence: float = 0.35,
+    scan_all: bool = False,
 ) -> dict[str, Any]:
-    """扫描重复标注并做质量统计。只读，不修改数据库。"""
+    """扫描重复标注并做质量统计。只读，不修改数据库。
+
+    ``scan_all=False``（旧行为）只扫「标注数 > 1」的图，因为它最初是为判重
+    服务的。但这会让「贴边/低置信」统计悄悄只覆盖一部分图片，Agent 很容易
+    把 ``images_scanned`` 误读成全项目图片数。需要全项目统计时传 True。
+    """
     images = _candidate_images(
-        project_id, task_id=task_id, image_ids=image_ids, limit_images=limit_images,
+        project_id, task_id=task_id, image_ids=image_ids,
+        limit_images=limit_images, scan_all=scan_all,
     )
 
     clusters: list[dict[str, Any]] = []
@@ -323,6 +336,16 @@ def analyze(
     return {
         "project_id": project_id,
         "task_id": task_id,
+        "scope": {
+            "scan_all": bool(scan_all),
+            "images_scanned": len(images),
+            "limit_images": int(limit_images),
+            "note": (
+                "全项目质量统计（含只有 1 条标注的图）"
+                if scan_all else
+                "只扫描了「标注数 > 1」的图片；贴边/低置信数字不代表全项目"
+            ),
+        },
         "images_scanned": len(images),
         "annotations_scanned": annotations_scanned,
         "images_with_duplicates": len({c["image_id"] for c in clusters}),
@@ -341,6 +364,7 @@ def analyze(
             "same_class_only": same_class_only,
             "iou": iou_threshold,
             "containment": containment_threshold,
+            "low_confidence": low_confidence,
         },
         "recommendation": _recommendation(
             len(removable_ids), border_touching, tiny, low_conf

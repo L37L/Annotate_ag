@@ -154,11 +154,12 @@ class VisionClient:
         self, *, image_path: str | None = None, image_b64: str | None = None,
         box: list[float] | None = None, class_name: str = "",
         class_name_en: str = "", mask_rle: dict | None = None,
-        max_new_tokens: int = 160,
+        full_image: bool = False, max_new_tokens: int = 160,
     ) -> dict[str, Any]:
         payload = self._image_payload(image_path, image_b64, box)
         payload["class_name"] = class_name
         payload["class_name_en"] = class_name_en
+        payload["full_image"] = bool(full_image)
         if mask_rle:
             payload["mask_rle"] = mask_rle
         payload["max_new_tokens"] = int(max_new_tokens)

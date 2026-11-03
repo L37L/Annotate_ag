@@ -1052,6 +1052,18 @@ function PendingCard({
     )
   }
 
+  if (pending.action === 'delete_annotations') {
+    return (
+      <DeleteCard
+        pending={pending}
+        busy={busy}
+        collapsed={collapsed}
+        onToggle={onToggle}
+        onConfirm={onConfirm}
+      />
+    )
+  }
+
   return (
     <div className="pending-card">
       <div className="pending-head">
@@ -1060,6 +1072,75 @@ function PendingCard({
       </div>
       {!collapsed && (
         <pre className="small">{JSON.stringify(pending, null, 2).slice(0, 1200)}</pre>
+      )}
+    </div>
+  )
+}
+
+/**
+ * 删除确认卡片。
+ *
+ * 视觉复查只能提供「疑似误标」的证据，删除必须有人的最终确认——
+ * 实测 crop 级 VLM 会把湿岩石/倒影判成水，单凭一次判断删除会误删。
+ * 这里把每一条的影响面（图片、分数、面积）摊开，并明确是软删除。
+ */
+function DeleteCard({
+  pending,
+  busy,
+  collapsed,
+  onToggle,
+  onConfirm,
+}: {
+  pending: AgentPending
+  busy: boolean
+  collapsed: boolean
+  onToggle: () => void
+  onConfirm: (body: { approved?: boolean }) => void
+}) {
+  const items = pending.annotations ?? []
+  const total = pending.count ?? items.length
+  return (
+    <div className="pending-card">
+      <div className="pending-head">
+        <span>Agent 想删除 {total} 条标注</span>
+        <CollapseButton collapsed={collapsed} onToggle={onToggle} />
+      </div>
+      {!collapsed && (
+        <>
+          {pending.reason && <p className="pending-q">{pending.reason}</p>}
+          <ul className="small" style={{ margin: '6px 0', paddingLeft: 18 }}>
+            {items.slice(0, 20).map((it) => (
+              <li key={it.annotation_id}>
+                #{it.annotation_id} · {it.image} · {it.class_name} · 分数{' '}
+                {it.score.toFixed(3)} · 面积 {Math.round(it.area)}
+              </li>
+            ))}
+          </ul>
+          {items.length > 20 && (
+            <p className="small">另有 {items.length - 20} 条未展开。</p>
+          )}
+          <div className="option-row">
+            <button
+              type="button"
+              className="btn-primary danger-primary"
+              disabled={busy}
+              onClick={() => onConfirm({ approved: true })}
+            >
+              确认删除
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={busy}
+              onClick={() => onConfirm({ approved: false })}
+            >
+              取消
+            </button>
+          </div>
+          <p className="small">
+            软删除（可恢复）。请先确认这些标注确实不是目标——视觉判断可能出错。
+          </p>
+        </>
       )}
     </div>
   )

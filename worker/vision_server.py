@@ -227,6 +227,7 @@ class VerifyIn(ImageBoxIn):
     class_name: str = ""
     class_name_en: str = ""
     mask_rle: dict[str, Any] | None = None
+    full_image: bool = False
     max_new_tokens: int = 160
 
 
@@ -490,7 +491,12 @@ def name_crop(req: NameCropIn) -> dict:
 def verify(req: VerifyIn) -> dict:
     img = _load_image(req)
     full_size = img.size
-    crop, box = _crop_box(img, req.box)
+    if req.full_image:
+        # 整图视图：用于判断「mask 有没有漏掉目标」，不能被裁剪框限制
+        crop = img
+        box = (0, 0, full_size[0], full_size[1])
+    else:
+        crop, box = _crop_box(img, req.box)
     crop = _overlay_mask(crop, req.mask_rle, box, full_size)
 
     cls = (req.class_name or "").strip()
@@ -498,12 +504,22 @@ def verify(req: VerifyIn) -> dict:
     if not cls and not cls_en:
         raise HTTPException(status_code=400, detail="需要 class_name 或 class_name_en")
 
-    prompt = (
-        f"这是从图中裁剪出的区域（若有绿色覆盖，表示待检查的 mask）。"
-        f"请判断它是否主要是「{cls or cls_en}」（英文：{cls_en}）。"
-        "只返回 JSON："
-        '{"verdict":"accept|reject|uncertain","confidence":0到1,"reason":"一句话"}'
-    )
+    if req.full_image:
+        prompt = (
+            f"这是整幅图（若有绿色覆盖，表示当前预测的「{cls or cls_en}」mask）。"
+            f"请判断绿色覆盖是否完整：画面里还有哪些明显的「{cls or cls_en}」区域"
+            "没有被绿色覆盖？如果没有绿色覆盖，则直接说明画面里的目标分布。"
+            "只返回 JSON："
+            '{"verdict":"accept|reject|uncertain","coverage_issues":["简短描述",...],'
+            '"confidence":0到1,"reason":"一句话"}'
+        )
+    else:
+        prompt = (
+            f"这是从图中裁剪出的区域（若有绿色覆盖，表示待检查的 mask）。"
+            f"请判断它是否主要是「{cls or cls_en}」（英文：{cls_en}）。"
+            "只返回 JSON："
+            '{"verdict":"accept|reject|uncertain","confidence":0到1,"reason":"一句话"}'
+        )
     raw = _vlm_generate(
         [{"role": "user", "content": [
             {"type": "image", "image": crop},
@@ -512,6 +528,9 @@ def verify(req: VerifyIn) -> dict:
         max_new_tokens=max(48, min(int(req.max_new_tokens), 512)),
     )
     parsed = _parse_json_object(raw)
+    issues = parsed.get("coverage_issues") or []
+    if not isinstance(issues, list):
+        issues = [str(issues)]
 
     # embedding 作为便宜的辅助证据
     texts = [t for t in {cls_en, cls, "background / other"} if t]
@@ -535,7 +554,9 @@ def verify(req: VerifyIn) -> dict:
         "verdict": _verdict(parsed.get("verdict")),
         "confidence": float(parsed.get("confidence") or 0.0),
         "reason": str(parsed.get("reason") or ""),
+        "coverage_issues": [str(x)[:200] for x in issues][:5],
         "clip_scores": clip_scores,
+        "full_image": bool(req.full_image),
         "raw": raw,
         "model": "qwen3-vl",
         "available": True,

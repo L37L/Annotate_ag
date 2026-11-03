@@ -262,7 +262,7 @@ export interface ProbeStats {
 }
 
 export interface AgentPending {
-  action?: 'create_task' | 'ask_human'
+  action?: 'create_task' | 'ask_human' | 'delete_annotations'
   awaiting_human?: boolean
   question?: string
   options?: string[]
@@ -273,6 +273,19 @@ export interface AgentPending {
     estimated_minutes?: number
     image_count_error?: string
   }
+  /** 删除确认卡片：待删除的标注预览（后端字段名为 annotations） */
+  annotations?: {
+    annotation_id: number
+    image_id: number
+    image: string
+    class_name: string
+    score: number
+    area: number
+    bbox: number[]
+  }[]
+  annotation_ids?: number[]
+  count?: number
+  reason?: string
   /** 最近一次探测的拼图与统计，供确认卡片展示 */
   probe_sheet_url?: string | null
   probe_stats?: ProbeStats | null

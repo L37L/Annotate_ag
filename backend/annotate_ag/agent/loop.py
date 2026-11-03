@@ -145,6 +145,8 @@ class AgentLoop:
 
         if action == "create_task":
             result = self._resolve_create_task(approved, spec or pending.get("spec") or {})
+        elif action == "delete_annotations":
+            result = self._resolve_delete_annotations(approved, pending)
         elif action == "ask_human":
             result = {"ok": True, "answer": answer or ("用户未作答" if not answer else answer)}
         else:
@@ -172,6 +174,9 @@ class AgentLoop:
 
     @staticmethod
     def _confirm_memory_text(pending: dict, spec: dict | None) -> str:
+        if pending.get("action") == "delete_annotations":
+            ids = pending.get("annotation_ids") or []
+            return f"用户确认删除 {len(ids)} 条标注：{ids[:20]}"
         effective = spec or pending.get("spec") or {}
         try:
             text = json.dumps(effective, ensure_ascii=False)
@@ -434,6 +439,35 @@ class AgentLoop:
             "task_id": task["id"],
             "total": task["total"],
             "note": "任务已创建，worker 会自动认领执行。用 get_task_status 查看进度。",
+        }
+
+    def _resolve_delete_annotations(self, approved: bool,
+                                    pending: dict[str, Any]) -> dict[str, Any]:
+        """用户确认后真正软删除标注。只允许删当前项目的标注。"""
+        if not approved:
+            return {"ok": True, "cancelled": True,
+                    "note": "用户取消了这次删除。不要声称已经删除。"}
+
+        ids = [int(i) for i in (pending.get("annotation_ids") or [])]
+        if not ids:
+            return {"ok": False, "error": "待删除列表为空"}
+
+        deleted: list[int] = []
+        for aid in ids:
+            ann = repo.get_annotation(aid)
+            if ann is None or ann.get("project_id") != self.project_id:
+                continue
+            if repo.soft_delete_annotation(aid):
+                deleted.append(aid)
+
+        return {
+            "ok": True,
+            "deleted": len(deleted),
+            "annotation_ids": deleted,
+            "note": (
+                "已软删除（可恢复）。"
+                "建议用 list_annotations / analyze_annotations 重新统计并向用户汇报。"
+            ),
         }
 
     # ------------------------------------------------------------------ #

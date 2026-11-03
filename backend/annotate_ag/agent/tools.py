@@ -86,10 +86,15 @@ _TOOL_ORDER = (
     "inspect_image",
     "score_crop",
     "verify_annotation",
+    "list_annotations",
+    "list_zero_detection_images",
     "list_tasks",
     "get_task_status",
     "analyze_annotations",
     "dedupe_annotations",
+    "list_review_queue",
+    "flag_for_review",
+    "delete_annotations",
     "create_task",
     "export_dataset",
     "ask_human",
@@ -203,24 +208,65 @@ def tool_schemas() -> list[dict[str, Any]]:
         ),
         tool_schema(
             "verify_annotation",
-            "让 VLM + embedding 判断一个框/区域是否真的是某类别，返回 "
+            "让 VLM + embedding 判断一条标注是否真的是某类别，返回 "
             "accept/reject/uncertain、置信度、理由和 embedding 分数。"
+            "优先传 annotation_id：会自动读取框、类别和 mask，并在图上叠加绿色 mask。"
+            "view='full' 时看整图，专门用来判断「mask 有没有漏掉水面」（recall）。"
             "用于低分、贴边、零检出或用户质疑的样本；结论是证据，不是最终标注。",
             {
-                "image_id": {"type": "integer", "description": "项目内图片 id（优先）"},
+                "annotation_id": {
+                    "type": "integer",
+                    "description": "标注 id（推荐）；给了就不必再传 box/class",
+                },
+                "image_id": {"type": "integer", "description": "项目内图片 id（没有 annotation_id 时用）"},
                 "image_path": {"type": "string", "description": "图片绝对路径（没有 image_id 时用）"},
                 "box": {
                     "type": "array", "items": {"type": "number"},
-                    "description": "框 [x1, y1, x2, y2]（原图像素）",
+                    "description": "框 [x1, y1, x2, y2]（原图像素）；有 annotation_id 时可省略",
                 },
-                "class_name": {"type": "string", "description": "类别中文名"},
-                "class_name_en": {"type": "string", "description": "类别英文名/提示词"},
+                "class_name": {"type": "string", "description": "类别中文名；有 annotation_id 时可省略"},
+                "class_name_en": {"type": "string", "description": "类别英文名/提示词；可省略"},
                 "mask_index": {
                     "type": "integer",
-                    "description": "可选：该图 mask 文件里的下标；给了会在裁剪上叠加绿色 mask",
+                    "description": "该图 mask 文件里的下标；有 annotation_id 时自动取",
+                },
+                "view": {
+                    "type": "string",
+                    "enum": ["crop", "full"],
+                    "description": "crop=只看标注区域（查误标）；full=看整图+mask（查漏标）",
                 },
             },
-            required=["box", "class_name"],
+            required=[],
+        ),
+        tool_schema(
+            "list_annotations",
+            "按分数/面积/图片检索标注，返回 annotation_id、所在图片、类别、框、分数、"
+            "mask 下标等。用于找「最低分的几条」「最大的几条」来复查；"
+            "返回的 total 是符合筛选条件的总条数，不受 limit 影响。",
+            {
+                "class_name": {"type": "string", "description": "只看某个类别（中/英文均可）"},
+                "image_id": {"type": "integer", "description": "只看某张图"},
+                "min_score": {"type": "number", "description": "最低分（含）"},
+                "max_score": {"type": "number", "description": "最高分（含）"},
+                "order_by": {
+                    "type": "string",
+                    "enum": ["score_asc", "score_desc", "area_asc", "area_desc", "id"],
+                    "description": "排序方式，默认 score_asc",
+                },
+                "limit": {"type": "integer", "description": "返回条数，默认 20，最多 200"},
+                "offset": {"type": "integer", "description": "跳过前多少条，用于翻页"},
+            },
+        ),
+        tool_schema(
+            "list_zero_detection_images",
+            "列出项目里没有任何标注（或没有某类别标注）的图片——零检出图。"
+            "用于复查漏标：拿到 image_id 后可 inspect_image 看画面、"
+            "再用 create_task(image_ids=[...]) 对单张补跑。",
+            {
+                "class_name": {"type": "string", "description": "只看这个类别的零检出；留空看全部标注"},
+                "limit": {"type": "integer", "description": "返回条数，默认 50，最多 500"},
+                "offset": {"type": "integer", "description": "跳过前多少条"},
+            },
         ),
         tool_schema(
             "list_tasks",
@@ -237,7 +283,8 @@ def tool_schemas() -> list[dict[str, Any]]:
             "analyze_annotations",
             "对项目或某个任务的标注做**只读**质量检查：重复/嵌套标注、贴边目标、"
             "极小目标、低置信标注各有多少，以及重复簇的保留/可删建议。"
-            "用于回答「有没有重复标注」「边缘为什么不准」，或清理前先看规模。",
+            "默认 scan_all=true 扫描所有有标注的图；返回的 scope.images_scanned "
+            "才是真实的扫描范围（旧行为只扫「标注数>1」的图，数字会被误读）。",
             {
                 "task_id": {"type": "string", "description": "只看某个任务；留空看全项目"},
                 "image_ids": {
@@ -247,6 +294,14 @@ def tool_schemas() -> list[dict[str, Any]]:
                 "same_class_only": {
                     "type": "boolean",
                     "description": "只在同类别内判重，默认 true；false 时跨类别也查",
+                },
+                "scan_all": {
+                    "type": "boolean",
+                    "description": "是否扫描所有有标注的图（含只有 1 条标注的），默认 true",
+                },
+                "low_confidence": {
+                    "type": "number",
+                    "description": "低置信阈值，默认 0.5（注意不要与标注阈值相同）",
                 },
                 "limit_images": {"type": "integer", "description": "最多扫描多少张有标注的图，默认 200"},
             },
@@ -266,6 +321,62 @@ def tool_schemas() -> list[dict[str, Any]]:
             },
         ),
         tool_schema(
+            "list_review_queue",
+            "查看复核队列：各状态条数 + 待复核项列表（图片、原因、分数、"
+            "signals）。用于汇报「还剩多少待复核」或确认 flag_for_review 是否生效。",
+            {
+                "state": {
+                    "type": "string",
+                    "enum": ["pending", "accepted", "fixed", "ignored"],
+                    "description": "查看哪个状态，默认 pending",
+                },
+                "limit": {"type": "integer", "description": "最多返回多少条，默认 50"},
+            },
+        ),
+        tool_schema(
+            "flag_for_review",
+            "把视觉复查发现的「可疑标注/图片」加入复核队列，附上原因和证据。"
+            "这是非破坏性动作：不改标注，只让人在界面里优先看到它们。"
+            "同一张图已有待复核项时会更新而不是重复新建（返回 created / updated_existing）。"
+            "适合 verify_annotation 返回 reject/uncertain，或整图复查发现漏标的场景。",
+            {
+                "annotation_ids": {
+                    "type": "array", "items": {"type": "integer"},
+                    "description": "要送复核的标注 id（与 image_ids 二选一或同时给）",
+                },
+                "image_ids": {
+                    "type": "array", "items": {"type": "integer"},
+                    "description": "要送复核的图片 id（适合整图漏标/零检出）",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "给用户看的原因，如「VLM 判断框内是天空，疑似误标」",
+                },
+                "score": {
+                    "type": "number",
+                    "description": "复核优先级 0~1，越高越靠前，默认 0.8",
+                },
+            },
+            required=["reason"],
+        ),
+        tool_schema(
+            "delete_annotations",
+            "删除指定标注（软删除，可恢复）。**不会立即执行**：会生成确认卡片，"
+            "用户在前端点头后才真正删除。只用于视觉复查 + 用户明确同意的误标；"
+            "单凭一次 VLM 判断不要删。",
+            {
+                "annotation_ids": {
+                    "type": "array", "items": {"type": "integer"},
+                    "description": "要删除的标注 id（最多 200 条）",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "为什么删（会显示在确认卡片上）",
+                },
+            },
+            required=["annotation_ids"],
+        ),
+        tool_schema(
             "create_task",
             "生成一张「标注计划卡片」等用户确认。**不会立刻开工**——用户在前端点头后"
             "任务才真正创建。调用前应先用 probe_prompt 确认提示词有效。"
@@ -275,6 +386,11 @@ def tool_schemas() -> list[dict[str, Any]]:
                 "class_name": {"type": "string", "description": "中文类别名，用于显示与导出"},
                 "confidence": {"type": "number", "description": "置信度阈值"},
                 "limit": {"type": "integer", "description": "最多处理多少张；不填则全部"},
+                "image_ids": {
+                    "type": "array", "items": {"type": "integer"},
+                    "description": "只处理这些图片 id（局部补跑，如漏标的那几张）；"
+                                   "给了就忽略 limit",
+                },
                 "tiling": {"type": "boolean", "description": "是否启用分块放大"},
                 "precision": {
                     "type": "string",
@@ -347,10 +463,15 @@ class ToolRegistry:
             "inspect_image": self._inspect_image,
             "score_crop": self._score_crop,
             "verify_annotation": self._verify_annotation,
+            "list_annotations": self._list_annotations,
+            "list_zero_detection_images": self._list_zero_detection_images,
             "list_tasks": self._list_tasks,
             "get_task_status": self._get_task_status,
             "analyze_annotations": self._analyze_annotations,
             "dedupe_annotations": self._dedupe_annotations,
+            "list_review_queue": self._list_review_queue,
+            "flag_for_review": self._flag_for_review,
+            "delete_annotations": self._delete_annotations,
             "create_task": self._create_task,
             "export_dataset": self._export_dataset,
             "ask_human": self._ask_human,
@@ -504,8 +625,14 @@ class ToolRegistry:
         image_ids: list[int] | None = None,
         same_class_only: bool = True,
         limit_images: int = 200,
+        scan_all: bool = True,
+        low_confidence: float = 0.5,
     ) -> dict[str, Any]:
-        """只读质量检查：重复、贴边、极小、低置信。"""
+        """只读质量检查：重复、贴边、极小、低置信。
+
+        ``scan_all`` 默认 True：旧实现只扫「标注数 > 1」的图，Agent 会把
+        ``images_scanned`` 误读成扫描上限，进而把贴边/低置信数字当成全量。
+        """
         from ..services import quality as quality_service
 
         return quality_service.analyze(
@@ -514,6 +641,8 @@ class ToolRegistry:
             image_ids=image_ids,
             same_class_only=bool(same_class_only),
             limit_images=int(limit_images),
+            scan_all=bool(scan_all),
+            low_confidence=float(low_confidence),
         )
 
     def _dedupe_annotations(
@@ -541,6 +670,141 @@ class ToolRegistry:
             "Agent 不会直接删除标注。"
         )
         return result
+
+    def _list_review_queue(self, state: str = "pending",
+                           limit: int = 50) -> dict[str, Any]:
+        """查看复核队列（只读）。"""
+        state = state if state in ("pending", "accepted", "fixed", "ignored") else "pending"
+        items = repo.list_review_items(
+            self.ctx.project_id, state=state,
+            limit=max(1, min(int(limit), 200)),
+        )
+        return {
+            "state": state,
+            "counts": repo.review_counts(self.ctx.project_id),
+            "returned": len(items),
+            "items": items,
+        }
+
+    def _flag_for_review(self, reason: str,
+                         annotation_ids: list[int] | None = None,
+                         image_ids: list[int] | None = None,
+                         score: float = 0.8) -> dict[str, Any]:
+        """把视觉复查结论送进复核队列（非破坏性）。"""
+        reason = (reason or "").strip()
+        if not reason:
+            raise ToolError("reason 不能为空")
+        ann_ids = [int(i) for i in (annotation_ids or [])][:200]
+        img_ids = [int(i) for i in (image_ids or [])][:200]
+        if not ann_ids and not img_ids:
+            raise ToolError("需要 annotation_ids 或 image_ids 至少一个")
+
+        targets: dict[int, list[int]] = {}
+        invalid: list[int] = []
+        for aid in ann_ids:
+            ann = repo.get_annotation(aid)
+            if ann is None or ann.get("project_id") != self.ctx.project_id:
+                invalid.append(aid)
+                continue
+            targets.setdefault(int(ann["image_id"]), []).append(aid)
+        for iid in img_ids:
+            img = repo.get_image(iid)
+            if img is None or img.get("project_id") != self.ctx.project_id:
+                invalid.append(iid)
+                continue
+            targets.setdefault(int(iid), [])
+
+        review_ids: list[int] = []
+        created = updated = 0
+        for image_id, aids in targets.items():
+            info = repo.upsert_vision_review(
+                image_id=image_id, reason=reason,
+                score=max(0.0, min(float(score), 1.0)),
+                signals={
+                    "source": "agent_vision",
+                    "annotation_ids": aids,
+                    "reason": reason,
+                    "review_score": float(score),
+                },
+            )
+            review_ids.append(int(info["review_id"]))
+            if info.get("created"):
+                created += 1
+            else:
+                updated += 1
+            repo.set_image_review_score(image_id, max(0.0, min(float(score), 1.0)))
+
+        return {
+            "flagged_images": len(targets),
+            "review_ids": review_ids,
+            "created": created,
+            "updated_existing": updated,
+            "invalid_ids": invalid[:20],
+            "reason": reason,
+            "note": (
+                "已加入复核队列，用户可以在「复核」页看到。"
+                "同一张图已有待复核项时是**更新**而不是重复新建"
+                "（看 created / updated_existing，不要凭 id 大小判断）。"
+                "这不会修改任何标注。"
+            ),
+        }
+
+    def _delete_annotations(self, annotation_ids: list[int],
+                            reason: str = "") -> dict[str, Any]:
+        """生成删除确认卡片；真正的删除在 loop.confirm → apply_delete_annotations。"""
+        ids = [int(i) for i in (annotation_ids or [])][:200]
+        if not ids:
+            raise ToolError("annotation_ids 不能为空")
+        preview: list[dict[str, Any]] = []
+        valid: list[int] = []
+        for aid in dict.fromkeys(ids):
+            ann = repo.get_annotation(int(aid))
+            if ann is None or ann.get("project_id") != self.ctx.project_id:
+                continue
+            valid.append(int(aid))
+            preview.append({
+                "annotation_id": int(aid),
+                "image_id": int(ann["image_id"]),
+                "image": ann.get("rel_path", ""),
+                "class_name": ann.get("class_name", ""),
+                "score": round(float(ann.get("score", 0.0)), 3),
+                "area": round(float(ann.get("area", 0.0))),
+                "bbox": [round(float(ann.get(k, 0.0))) for k in
+                         ("bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2")],
+            })
+        if not valid:
+            raise ToolError("这些标注不存在、已删除或不属于当前项目")
+        return {
+            "needs_confirmation": True,
+            "action": "delete_annotations",
+            "annotation_ids": valid,
+            "annotations": preview,
+            "count": len(valid),
+            "reason": reason,
+            "note": (
+                "已生成删除确认卡片，等待用户确认。"
+                "**不要**在回复里声称已经删除；用户点头后才会软删除。"
+            ),
+        }
+
+    def apply_delete_annotations(self, annotation_ids: list[int]) -> dict[str, Any]:
+        """用户确认后真正执行软删除（可恢复）。"""
+        deleted: list[int] = []
+        for aid in annotation_ids:
+            ann = repo.get_annotation(int(aid))
+            if ann is None or ann.get("project_id") != self.ctx.project_id:
+                continue
+            if repo.soft_delete_annotation(int(aid)):
+                deleted.append(int(aid))
+        return {
+            "ok": True,
+            "deleted": len(deleted),
+            "annotation_ids": deleted,
+            "note": (
+                "已软删除（deleted_at 置位，可恢复）。"
+                "建议重新跑 analyze_annotations 或 get_task_status 汇报剩余数量。"
+            ),
+        }
 
     # ------------------------------------------------------------------ #
     # 探测（最关键的一步）
@@ -864,13 +1128,69 @@ class ToolRegistry:
             "box": [float(v) for v in box[:4]] if box else None,
         }
 
-    def _verify_annotation(self, box: list[float], class_name: str,
+    def _find_annotation(self, image_id: int, box: list[float] | None,
+                         mask_index: int = -1) -> dict[str, Any] | None:
+        """在图片里找与给定框/下标匹配的标注（供 verify 自动取 mask）。"""
+        anns = repo.list_annotations(int(image_id))
+        if not anns:
+            return None
+        if int(mask_index) >= 0:
+            for ann in anns:
+                if int(ann.get("mask_index", -1)) == int(mask_index):
+                    return ann
+        if not box or len(box) < 4:
+            return None
+        target = [float(v) for v in box[:4]]
+        best, best_err = None, 4.0
+        for ann in anns:
+            cur = [float(ann.get(k, 0.0)) for k in
+                   ("bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2")]
+            err = max(abs(a - b) for a, b in zip(cur, target))
+            if err <= best_err:
+                best, best_err = ann, err
+        return best
+
+    def _verify_annotation(self, box: list[float] | None = None,
+                           class_name: str = "",
                            image_id: int | None = None,
                            image_path: str | None = None,
                            class_name_en: str = "",
-                           mask_index: int = -1) -> dict[str, Any]:
-        """VLM + embedding 判断一个框/区域是否真的是某类别。"""
+                           mask_index: int = -1,
+                           annotation_id: int = 0,
+                           view: str = "crop") -> dict[str, Any]:
+        """VLM + embedding 判断一条标注是否真的是某类别。
+
+        优先用 ``annotation_id``：从库里取框、类别、mask，避免 Agent 自己拼坐标
+        （实测它会拿探测摘要里的坐标去验，结果框错位、结论完全不可信）。
+        ``view="full"`` 时把整图和 mask 一起给 VLM，用来查「mask 漏了水面」。
+        """
+        view = "full" if str(view).lower() == "full" else "crop"
+        ann: dict[str, Any] | None = None
+        if annotation_id:
+            ann = repo.get_annotation(int(annotation_id))
+            if ann is None:
+                raise ToolError(f"标注不存在或已删除：id={annotation_id}")
+            if self.ctx.project_id and ann.get("project_id") != self.ctx.project_id:
+                raise ToolError("这条标注不属于当前项目")
+            image_id = int(ann["image_id"])
+            box = [float(ann.get(k, 0.0)) for k in
+                   ("bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2")]
+            class_name = class_name or str(ann.get("class_name") or "")
+            class_name_en = class_name_en or str(ann.get("class_en") or "")
+            mask_index = int(ann.get("mask_index", -1))
+
         path, resolved_id = self._resolve_image_ref(image_id, image_path)
+        if resolved_id is not None and ann is None:
+            # 只给了框时也尽量匹配到库里的一条标注，自动带上 mask
+            matched = self._find_annotation(int(resolved_id), box, int(mask_index))
+            if matched is not None:
+                ann = matched
+                mask_index = int(matched.get("mask_index", -1))
+                class_name = class_name or str(matched.get("class_name") or "")
+                class_name_en = class_name_en or str(matched.get("class_en") or "")
+        if not class_name and not class_name_en:
+            raise ToolError("需要 annotation_id，或至少给 class_name / class_name_en")
+
         vision = get_vision_client()
         health = vision.health()
         if not health.get("available"):
@@ -884,10 +1204,12 @@ class ToolRegistry:
                 if 0 <= int(mask_index) < len(masks):
                     mask_rle = masks[int(mask_index)]
 
+        if box is None:
+            box = [0.0, 0.0, 0.0, 0.0]  # full 视图不需要框，留给 client 判断
         res = vision.verify(
             image_path=path, box=box, class_name=class_name,
             class_name_en=class_name_en or class_name,
-            mask_rle=mask_rle,
+            mask_rle=mask_rle, full_image=(view == "full"),
         )
         if not res.get("available"):
             return {"available": False, "error": res.get("error")}
@@ -897,11 +1219,69 @@ class ToolRegistry:
             "confidence": float(res.get("confidence") or 0.0),
             "reason": str(res.get("reason") or ""),
             "clip_scores": res.get("clip_scores") or [],
+            "coverage_issues": res.get("coverage_issues") or [],
             "used_mask": bool(mask_rle),
+            "annotation_id": int(ann["id"]) if ann else None,
+            "mask_index": int(mask_index),
+            "view": view,
             "image": path,
+            "image_id": resolved_id,
             "box": [float(v) for v in box[:4]],
-            "class_name": class_name,
+            "class_name": class_name or class_name_en,
             "class_name_en": class_name_en or class_name,
+        }
+
+    def _list_annotations(self, class_name: str = "",
+                          image_id: int = 0,
+                          min_score: float | None = None,
+                          max_score: float | None = None,
+                          order_by: str = "score_asc",
+                          limit: int = 20,
+                          offset: int = 0) -> dict[str, Any]:
+        """按分数/面积检索标注，供 Agent 主动找低分/大目标复核。"""
+        result = repo.search_annotations(
+            self.ctx.project_id,
+            class_name=class_name,
+            image_id=int(image_id) or None,
+            min_score=min_score,
+            max_score=max_score,
+            order_by=order_by,
+            limit=limit,
+            offset=offset,
+        )
+        items = result.get("items") or []
+        return {
+            "total": result.get("total", 0),
+            "returned": len(items),
+            "offset": int(offset),
+            "order_by": order_by,
+            "items": items,
+            "note": (
+                "total 是符合筛选条件的全部条数，不是返回条数。"
+                "复查误标用 score_asc（最低分在前的；低分常是贴边/小水面），"
+                "复查大目标漏分割用 area_desc。"
+            ),
+        }
+
+    def _list_zero_detection_images(self, class_name: str = "",
+                                    limit: int = 50,
+                                    offset: int = 0) -> dict[str, Any]:
+        """零检出图：项目里没有该类标注的图片。"""
+        result = repo.images_without_annotations(
+            self.ctx.project_id, class_name=class_name,
+            limit=limit, offset=offset,
+        )
+        images = result.get("images") or []
+        return {
+            "total": result.get("total", 0),
+            "returned": len(images),
+            "offset": int(offset),
+            "class_name": class_name,
+            "images": images,
+            "note": (
+                "这些图没有检出，可能是确实没有目标，也可能是漏标。"
+                "先用 inspect_image 看画面，再决定是否 create_task(image_ids=[...]) 补跑。"
+            ),
         }
 
     # ------------------------------------------------------------------ #
@@ -911,7 +1291,8 @@ class ToolRegistry:
     def _create_task(self, prompt: str, class_name: str, confidence: float = 0.35,
                      limit: int | None = None, tiling: bool = False,
                      name_en: str = "", synonyms: list[str] | None = None,
-                     precision: str = "standard") -> dict[str, Any]:
+                     precision: str = "standard",
+                     image_ids: list[int] | None = None) -> dict[str, Any]:
         """**不直接建任务**，而是生成一张「计划确认卡片」等用户点头。
 
         为什么：建任务是全流程里唯一有真实副作用的昂贵动作（可能跑几万张图）。
@@ -919,6 +1300,8 @@ class ToolRegistry:
         所以这里只把将要执行的内容整理成可审阅、可编辑的形式，
         由前端渲染成卡片（含探测拼图），用户确认后才真正执行——
         真正的执行在 loop 的确认环节（见 agent/loop.py 的 confirm 处理）。
+
+        ``image_ids`` 用于「只补跑漏标的那几张」，避免为了 1 张图重跑全量。
         """
         from ..schemas import TaskSpec
 
@@ -927,10 +1310,17 @@ class ToolRegistry:
             raise ToolError("还不知道要标注哪个文件夹，请先用 folder_stats 确认路径，"
                             "或用 ask_human 问用户")
 
+        subset = [int(i) for i in (image_ids or [])][:500]
+        images: dict[str, Any] = {"source": source}
+        if subset:
+            images["image_ids"] = subset
+        elif limit:
+            images["limit"] = limit
+
         spec = {
             "intent": "annotate",
             "project_id": self.ctx.project_id,
-            "images": {"source": source, "limit": limit} if limit else {"source": source},
+            "images": images,
             "classes": [{
                 "name": class_name,
                 "name_en": name_en or prompt,
