@@ -17,7 +17,7 @@ frontend/vite.config.ts.timestamp-*
 
 # 运行时数据（数据库、缓存、导出产物）
 data/
-
+docs/
 # 数据集与下载产物
 dataset/
 *.filepart
