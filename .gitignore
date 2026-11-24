@@ -17,7 +17,9 @@ frontend/vite.config.ts.timestamp-*
 
 # 运行时数据（数据库、缓存、导出产物）
 data/
-docs/
+# 文档：只有 docs/spec 纳入版本管理；docs/ops 等本地文档不提交
+docs/*
+*.md
 # 数据集与下载产物
 dataset/
 *.filepart
@@ -43,3 +45,7 @@ Thumbs.db
 
 # FUSE/ntfs 删除打开中的文件时产生的隐藏临时文件
 .fuse_hidden*
+
+# 交付文档：仅 docs/spec 下的需求/架构/功能与测试文档纳入版本管理
+!docs/spec/
+!docs/spec/**

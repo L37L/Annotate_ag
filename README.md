@@ -3,6 +3,12 @@
 视觉标注 Agent —— 用自然语言驱动 SAM3 完成目标检测/分割标注，自我查验，并按需导出
 YOLO / COCO / VOC / LabelMe 数据集。
 
+## 文档
+
+- [需求文档](docs/spec/requirements.md)
+- [技术架构](docs/spec/architecture.md)
+- [功能与测试](docs/spec/features_and_testing.md)
+
 ---
 
 ## 现在能做什么
