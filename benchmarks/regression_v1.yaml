@@ -16,6 +16,10 @@ doc: docs/spec/benchmarks.md
 matching:
   match_iou: 0.5          # 实例匹配阈值（同类别、一对一）
   perfect_iou: 0.9        # >= 此值视为无需人工微调
+  # 新增报告口径（不改变下面的 tolerances / v1 门禁）
+  error_min_instances: 2  # 严重错误图：至少这么多 add+delete+adjust
+  error_min_fraction: 0.02  # 或者达到 GT 实例数的这个比例
+  review_budgets: [0.1, 0.2, 0.3]  # 复核召回@预算（每任务 top X% 图片）
 
 tolerances:
   recall_drop: 0.02       # 总实例召回下降超过此值 -> regression
@@ -60,10 +64,10 @@ datasets:
     sample: 150
     min_instance_area: 120
     classes:
-      car:            {gt_value: 13, prompt: car}
-      person:         {gt_value: 11, prompt: person}
-      bicycle:        {gt_value: 18, prompt: bicycle}
-      "traffic sign": {gt_value: 7,  prompt: traffic sign}
+      car:            {gt_value: 13, prompt: car, kind: thing}
+      person:         {gt_value: 11, prompt: person, kind: thing}
+      bicycle:        {gt_value: 18, prompt: bicycle, kind: thing}
+      "traffic sign": {gt_value: 7,  prompt: traffic sign, kind: thing}
 
   gqyyz:
     display: gqyyz test2 水
@@ -74,7 +78,7 @@ datasets:
     sample: 100
     min_instance_area: 400
     classes:
-      water: {gt_value: 1, prompt: water}
+      water: {gt_value: 1, prompt: water, kind: stuff}
 
   yz_seg:
     display: yz_seg val 水
@@ -85,7 +89,7 @@ datasets:
     sample: 100
     min_instance_area: 400
     classes:
-      water: {gt_value: 1, prompt: water}
+      water: {gt_value: 1, prompt: water, kind: stuff}
 
   yz_detect:
     display: YZ检测（船/浮标）
@@ -95,5 +99,5 @@ datasets:
     gt_type: yolo
     sample: 100
     classes:
-      boat: {gt_id: 1,  prompt: boat}
-      buoy: {gt_id: 10, prompt: buoy}
+      boat: {gt_id: 1,  prompt: boat, kind: thing}
+      buoy: {gt_id: 10, prompt: buoy, kind: thing}

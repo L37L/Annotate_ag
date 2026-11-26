@@ -198,6 +198,57 @@ def test_review_metrics():
     assert bm.review_metrics([])["hit_rate"] is None
 
 
+def test_summarize_rows_error_severity():
+    rows = [
+        {"gt": 10, "pred": 10, "matched": 10, "perfect": 10, "adjust": 0,
+         "add": 0, "delete": 0},
+        {"gt": 10, "pred": 10, "matched": 7, "perfect": 7, "adjust": 0,
+         "add": 0, "delete": 3},
+        {"gt": 10, "pred": 10, "matched": 9, "perfect": 9, "adjust": 0,
+         "add": 0, "delete": 1},
+    ]
+    s = bm.summarize_rows(
+        rows, error_min_instances=2, error_min_fraction=0.0,
+    )
+    assert s["error_images"] == 2
+    assert s["severe_error_images"] == 1
+    # fraction 阈值：3/10 也算严重，1/10 不算
+    s2 = bm.summarize_rows(
+        rows, error_min_instances=1, error_min_fraction=0.2,
+    )
+    assert s2["severe_error_images"] == 1
+
+
+def test_review_metrics_at_budget():
+    task_items = [
+        (
+            [(1, 0.9), (2, 0.5), (3, 0.1), (4, 0.0)],
+            {1, 3}, 4,
+        ),
+        (
+            [(5, 0.8), (6, 0.2)],
+            {6}, 2,
+        ),
+    ]
+    out = bm.review_metrics_at_budget(task_items, [0.25, 0.5, 1.0])
+    assert out["0.25"]["flagged"] == 2  # 每个任务各 1 张
+    assert out["0.25"]["hit"] == 1     # 只有图 1 是错误图
+    assert out["0.25"]["recall"] == pytest.approx(1 / 3, abs=1e-4)
+    assert out["0.50"]["flagged"] == 3
+    assert out["0.50"]["hit"] == 1
+    assert out["1.00"]["flagged"] == 6
+    assert out["1.00"]["hit"] == 3
+    assert out["1.00"]["recall"] == pytest.approx(1.0)
+
+
+def test_marginal_precision():
+    assert bm.marginal_precision(2124, 2014, 7167, 5285) == pytest.approx(
+        110 / 1882, abs=1e-4,
+    )
+    assert bm.marginal_precision(10, 10, 100, 100) is None
+    assert bm.marginal_precision(10, 10, 50, 100) is None
+
+
 def test_merge_summaries():
     a = bm.summarize_rows([
         {"gt": 2, "pred": 2, "matched": 2, "perfect": 2, "adjust": 0,

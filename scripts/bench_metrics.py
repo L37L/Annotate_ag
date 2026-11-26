@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -306,8 +307,29 @@ def class_image_metrics(
 _SUM_KEYS = ("gt", "pred", "perfect", "adjust", "add", "delete", "matched")
 
 
-def summarize_rows(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """把多张图的同类行汇总成一组指标。"""
+def _wrong_count(row: dict[str, Any]) -> int:
+    return int(row.get("add", 0)) + int(row.get("delete", 0)) + int(row.get("adjust", 0))
+
+
+def _severe_threshold(row: dict[str, Any], min_instances: int,
+                      min_fraction: float) -> int:
+    gt = int(row.get("gt", 0))
+    fraction = math.ceil(float(min_fraction) * max(gt, 1))
+    return max(int(min_instances), fraction, 1)
+
+
+def summarize_rows(
+    rows: Sequence[dict[str, Any]], *,
+    error_min_instances: int = 1,
+    error_min_fraction: float = 0.0,
+) -> dict[str, Any]:
+    """把多张图的同类行汇总成一组指标。
+
+    ``error_images`` 沿用旧口径（任一 add/delete/adjust > 0）；
+    ``severe_error_images`` 是新增报告口径，要求错误实例数达到
+    ``max(error_min_instances, ceil(error_min_fraction * gt))``。
+    两者都不改变 recall/precision/correction 的计算。
+    """
     total = {k: sum(int(r.get(k, 0)) for r in rows) for k in _SUM_KEYS}
     images = len(rows)
     images_with_gt = sum(1 for r in rows if int(r.get("gt", 0)) > 0)
@@ -322,6 +344,13 @@ def summarize_rows(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         fn = sum(int(r["fn"]) for r in pixel_rows)
         pixel = {"tp": tp, "fp": fp, "fn": fn, **prf(tp, fp, fn)}
     gt, matched = total["gt"], total["matched"]
+    error_images = sum(1 for r in rows if _wrong_count(r) > 0)
+    severe_error_images = sum(
+        1 for r in rows
+        if _wrong_count(r) >= _severe_threshold(
+            r, int(error_min_instances), float(error_min_fraction),
+        )
+    )
     return {
         **total,
         "images": images,
@@ -334,6 +363,8 @@ def summarize_rows(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         ),
         "correction_rate": correction_rate(total),
         "pixel": pixel,
+        "error_images": error_images,
+        "severe_error_images": severe_error_images,
     }
 
 
@@ -378,6 +409,10 @@ def merge_summaries(
         ),
         "correction_rate": correction_rate(total),
         "pixel": pixel,
+        "error_images": sum(int(s.get("error_images", 0) or 0) for s in summaries),
+        "severe_error_images": sum(
+            int(s.get("severe_error_images", 0) or 0) for s in summaries
+        ),
     }
 
 
@@ -387,6 +422,7 @@ def _empty_summary() -> dict[str, Any]:
         "images": 0, "images_with_gt": 0, "images_zero_pred_with_gt": 0,
         "zero_rate": None, "recall": None, "precision": None,
         "correction_rate": None, "pixel": None,
+        "error_images": 0, "severe_error_images": 0,
     }
 
 
@@ -410,3 +446,61 @@ def review_metrics(
         "missed_errors": error_total - hit,
         "false_flags": flagged_total - hit,
     }
+
+
+def review_metrics_at_budget(
+    task_items: Sequence[tuple[Sequence[tuple[int, float]], set[int], int]],
+    budgets: Sequence[float],
+) -> dict[str, Any]:
+    """按固定复核预算（每任务 top X% 图片）算召回。
+
+    task_items 的每一项是：
+      ([(image_id, review_score), ...], 该任务真有误差的 image_id 集合, 该任务图片数)。
+
+    复核项按分数从高到低取前 ``ceil(budget * n_images)`` 张；
+    同一任务内重复的 image_id 只算一次。结果按「任务-图片」累计。
+    """
+    out: dict[str, Any] = {}
+    for budget in budgets:
+        b = max(0.0, min(1.0, float(budget)))
+        flagged = hit = error_total = 0
+        for items, errors, n_images in task_items:
+            if n_images <= 0:
+                continue
+            k = max(1, int(math.ceil(b * n_images)))
+            best: dict[int, float] = {}
+            for image_id, score in items:
+                iid = int(image_id)
+                best[iid] = max(best.get(iid, -1.0), float(score or 0.0))
+            chosen = {
+                iid for iid, _ in sorted(
+                    best.items(), key=lambda kv: (-kv[1], kv[0]),
+                )[:k]
+            }
+            flagged += len(chosen)
+            hit += len(chosen & {int(i) for i in errors})
+            error_total += len(errors)
+        out[f"{b:.2f}"] = {
+            "budget": round(b, 3),
+            "flagged": flagged,
+            "error_images": error_total,
+            "hit": hit,
+            "hit_rate": round(hit / flagged, 4) if flagged else None,
+            "recall": round(hit / error_total, 4) if error_total else None,
+        }
+    return out
+
+
+def marginal_precision(
+    matched_new: int, matched_old: int, pred_new: int, pred_old: int,
+) -> float | None:
+    """新增预测里真正匹配上的比例：Δmatched / Δpred。
+
+    Δpred<=0 时返回 None。它比总精确率更直接地回答
+    “这次改动多出来的检出值不值得”。
+    """
+    delta_pred = int(pred_new) - int(pred_old)
+    if delta_pred <= 0:
+        return None
+    delta_matched = int(matched_new) - int(matched_old)
+    return round(delta_matched / delta_pred, 4)

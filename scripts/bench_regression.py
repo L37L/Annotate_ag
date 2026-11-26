@@ -653,6 +653,10 @@ def evaluate_class(
     api: Api, pid: str, task_id: str, entries: Sequence[dict[str, Any]],
     *, class_name: str, class_by_id: dict[int, str],
     match_iou: float, perfect_iou: float,
+    class_cfg: dict[str, Any] | None = None,
+    error_min_instances: int = 1,
+    error_min_fraction: float = 0.0,
+    review_budgets: Sequence[float] = (0.1, 0.2, 0.3),
 ) -> dict[str, Any]:
     task_ids = task_image_ids(api, task_id)
     eval_entries = [e for e in entries if int(e["image_id"]) in task_ids]
@@ -660,7 +664,11 @@ def evaluate_class(
         f"/api/projects/{pid}/review", state="pending",
         limit=10000, task_id=task_id,
     )
-    flagged = {int(i["image_id"]) for i in review["items"]}
+    review_items = [
+        (int(i["image_id"]), float(i.get("score") or 0.0))
+        for i in review["items"]
+    ]
+    flagged = {image_id for image_id, _ in review_items}
     rows: list[dict[str, Any]] = []
     error_ids: set[int] = set()
     for entry in eval_entries:
@@ -691,22 +699,70 @@ def evaluate_class(
         rows.append(row)
         if row["add"] + row["delete"] + row["adjust"] > 0:
             error_ids.add(int(entry["image_id"]))
-    summary = bm.summarize_rows(rows)
+    summary = bm.summarize_rows(
+        rows,
+        error_min_instances=int(error_min_instances),
+        error_min_fraction=float(error_min_fraction),
+    )
+    summary["kind"] = str((class_cfg or {}).get("kind") or "thing")
     review_m = bm.review_metrics([(flagged, error_ids)])
+    review_budget = bm.review_metrics_at_budget(
+        [(review_items, error_ids, len(eval_entries))],
+        list(review_budgets),
+    )
     return {
         "task_id": task_id,
         "images": len(eval_entries),
         "rows": rows,
         "summary": summary,
         "review": review_m,
+        "review_budget": review_budget,
         "flagged": sorted(flagged),
         "error_images": sorted(error_ids),
         "task_state": "done",
     }
 
 
+def _eval_options(cfg: dict[str, Any], class_cfg: dict[str, Any]) -> dict[str, Any]:
+    """新增报告所需的可选评测参数（不改变 v1 门禁）。"""
+    matching = cfg.get("matching") or {}
+    return {
+        "class_cfg": class_cfg,
+        "error_min_instances": int(matching.get("error_min_instances", 1)),
+        "error_min_fraction": float(matching.get("error_min_fraction", 0.0)),
+        "review_budgets": list(matching.get("review_budgets") or [0.1, 0.2, 0.3]),
+    }
+
+
 def _class_key(dataset: str, class_name: str) -> str:
     return f"{dataset}/{class_name}"
+
+
+def _merge_budgets(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """把多个 class 的 review_budget 合并成上级 summary。"""
+    keys = sorted({k for item in items for k in (item or {})})
+    out: dict[str, Any] = {}
+    for key in keys:
+        flagged = hit = errors = 0
+        for item in items:
+            row = (item or {}).get(key) or {}
+            flagged += int(row.get("flagged", 0) or 0)
+            hit += int(row.get("hit", 0) or 0)
+            errors += int(row.get("error_images", 0) or 0)
+        budget_value = next(
+            ((item.get(key) or {}).get("budget")
+             for item in items if (item.get(key) or {}).get("budget") is not None),
+            None,
+        )
+        out[key] = {
+            "budget": budget_value,
+            "flagged": flagged,
+            "error_images": errors,
+            "hit": hit,
+            "hit_rate": round(hit / flagged, 4) if flagged else None,
+            "recall": round(hit / errors, 4) if errors else None,
+        }
+    return out
 
 
 def aggregate_results(
@@ -718,6 +774,8 @@ def aggregate_results(
     task_sets_by_dataset: dict[str, list[tuple[set[int], set[int]]]] = defaultdict(list)
     all_task_sets: list[tuple[set[int], set[int]]] = []
     by_dataset: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_kind: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    budgets_by_class: list[dict[str, Any]] = []
     for key, result in results.items():
         dataset = key.split("/", 1)[0]
         summary = dict(result["summary"])
@@ -725,8 +783,11 @@ def aggregate_results(
         summary["task_id"] = result["task_id"]
         summary["task_state"] = result.get("task_state", "done")
         summary["review"] = result.get("review") or {}
+        summary["review_budget"] = result.get("review_budget") or {}
         classes[key] = summary
         by_dataset[dataset].append(summary)
+        by_kind[str(summary.get("kind") or "thing")].append(summary)
+        budgets_by_class.append(summary["review_budget"])
         pairs = (set(result["flagged"]), set(result["error_images"]))
         task_sets_by_dataset[dataset].append(pairs)
         all_task_sets.append(pairs)
@@ -736,12 +797,30 @@ def aggregate_results(
     for dataset, summaries in by_dataset.items():
         merged = bm.merge_summaries(summaries, name=dataset)
         merged["review"] = review_by_dataset[dataset]
+        merged["review_budget"] = _merge_budgets(
+            [s.get("review_budget") or {} for s in summaries]
+        )
         datasets[dataset] = merged
     overall = bm.merge_summaries(list(classes.values()), name="overall")
     overall["review"] = bm.review_metrics(all_task_sets)
+    overall["review_budget"] = _merge_budgets(budgets_by_class)
+    groups = {}
+    for kind, summaries in by_kind.items():
+        merged = bm.merge_summaries(summaries, name=kind)
+        merged["kind"] = kind
+        merged["review"] = bm.review_metrics([
+            (set(results[s["name"]].get("flagged") or []),
+             set(results[s["name"]].get("error_images") or []))
+            for s in summaries if s["name"] in results
+        ]) if summaries else bm.review_metrics([])
+        merged["review_budget"] = _merge_budgets(
+            [s.get("review_budget") or {} for s in summaries]
+        )
+        groups[kind] = merged
     return {
         "classes": classes,
         "datasets": datasets,
+        "groups": groups,
         "overall": overall,
         "review": overall["review"],
     }
@@ -761,9 +840,42 @@ def _git_info() -> dict[str, Any]:
             ["git", "status", "--porcelain"], cwd=ROOT,
             capture_output=True, text=True, timeout=10,
         ).stdout.strip()
-        return {"commit": commit, "dirty_lines": len(dirty.splitlines()) if dirty else 0}
+        diff = (
+            subprocess.run(
+                ["git", "diff"], cwd=ROOT, capture_output=True, text=True, timeout=20,
+            ).stdout
+            + subprocess.run(
+                ["git", "diff", "--cached"], cwd=ROOT,
+                capture_output=True, text=True, timeout=20,
+            ).stdout
+        )
+        diff_sha1 = (
+            hashlib.sha1(diff.encode("utf-8")).hexdigest() if diff.strip() else ""
+        )
+        return {
+            "commit": commit,
+            "dirty_lines": len(dirty.splitlines()) if dirty else 0,
+            "diff_sha1": diff_sha1,
+        }
     except Exception:  # noqa: BLE001
-        return {"commit": "", "dirty_lines": None}
+        return {"commit": "", "dirty_lines": None, "diff_sha1": ""}
+
+
+def _device_signature(worker_info: dict[str, Any] | None) -> tuple[Any, ...]:
+    data = (worker_info or {}).get("info") or (worker_info or {}).get("health") or {}
+    return (data.get("gpu"), data.get("dtype"), data.get("gpu_uuid"))
+
+
+def _device_mismatch(
+    baseline: dict[str, Any] | None, meta: dict[str, Any],
+) -> bool | None:
+    if not baseline:
+        return None
+    old = _device_signature(baseline.get("worker") or {})
+    new = _device_signature(meta.get("worker") or {})
+    if not any(old) or not any(new):
+        return None
+    return tuple(old) != tuple(new)
 
 
 def _worker_info(worker: str) -> dict[str, Any]:
@@ -779,13 +891,25 @@ def _worker_info(worker: str) -> dict[str, Any]:
         return {"error": str(exc)}
 
 
+REVIEW_POLICY_VERSION = 2
+
+
 def _compare(baseline: dict[str, Any] | None, agg: dict[str, Any],
              cfg: dict[str, Any]) -> dict[str, Any]:
     if not baseline:
-        return {"status": "no-baseline", "deltas": {}}
+        return {"status": "no-baseline", "deltas": {}, "warnings": []}
     tol = cfg["tolerances"]
     old = baseline.get("overall") or {}
     new = agg["overall"]
+    warnings: list[str] = []
+    baseline_review_version = baseline.get("review_policy_version")
+    review_comparable = baseline_review_version == REVIEW_POLICY_VERSION
+    if not review_comparable:
+        warnings.append(
+            "baseline 没有相同版本的复核策略（"
+            f"baseline={baseline_review_version!r}, current={REVIEW_POLICY_VERSION}）；"
+            "复核召回不参与状态判定"
+        )
     deltas = {
         "recall": _delta(new.get("recall"), old.get("recall")),
         "precision": _delta(new.get("precision"), old.get("precision")),
@@ -793,14 +917,34 @@ def _compare(baseline: dict[str, Any] | None, agg: dict[str, Any],
             (new.get("pixel") or {}).get("iou"),
             (old.get("pixel") or {}).get("iou"),
         ),
-        "review_recall": _delta(
-            (new.get("review") or {}).get("recall"),
-            ((baseline.get("overall") or {}).get("review") or {}).get("recall"),
+        "review_recall": (
+            _delta(
+                (new.get("review") or {}).get("recall"),
+                ((baseline.get("overall") or {}).get("review") or {}).get("recall"),
+            )
+            if review_comparable else None
         ),
         "correction_rate": _delta(
             new.get("correction_rate"), old.get("correction_rate"),
         ),
+        "marginal_precision": bm.marginal_precision(
+            int(new.get("matched") or 0), int(old.get("matched") or 0),
+            int(new.get("pred") or 0), int(old.get("pred") or 0),
+        ),
     }
+    groups = agg.get("groups") or {}
+    old_groups = baseline.get("groups") or {}
+    thing_new = groups.get("thing") or {}
+    thing_old = old_groups.get("thing") or {}
+    stuff_new = groups.get("stuff") or {}
+    stuff_old = old_groups.get("stuff") or {}
+    deltas["thing_recall"] = _delta(
+        thing_new.get("recall"), thing_old.get("recall"),
+    ) if thing_old else None
+    deltas["stuff_iou"] = _delta(
+        (stuff_new.get("pixel") or {}).get("iou"),
+        (stuff_old.get("pixel") or {}).get("iou"),
+    ) if stuff_old else None
     regression = False
     improved = False
     reasons: list[str] = []
@@ -842,7 +986,14 @@ def _compare(baseline: dict[str, Any] | None, agg: dict[str, Any],
         status = "improved"
     else:
         status = "ok"
-    return {"status": status, "deltas": deltas, "reasons": reasons}
+    return {
+        "status": status,
+        "deltas": deltas,
+        "reasons": reasons,
+        "warnings": warnings,
+        "review_policy_version": REVIEW_POLICY_VERSION,
+        "review_comparable": review_comparable,
+    }
 
 
 def _delta(new: Any, old: Any) -> float | None:
@@ -881,6 +1032,7 @@ def _run_meta(
         ),
         "manifest_sha1": runtime.get("manifest_sha1", ""),
         "seed": cfg["seed"],
+        "review_policy_version": REVIEW_POLICY_VERSION,
     }
 
 
@@ -896,6 +1048,7 @@ def write_run(
         "comparison": comparison,
         "classes": agg["classes"],
         "datasets": agg["datasets"],
+        "groups": agg.get("groups") or {},
         "overall": agg["overall"],
         "review": agg["review"],
         **(extra or {}),
@@ -965,42 +1118,67 @@ def _render_report(
         f"| 零检出率 | {_fmt(o.get('zero_rate'))} |",
         f"| 复核命中率 | {_fmt((o.get('review') or {}).get('hit_rate'))} |",
         f"| 复核召回率 | {_fmt((o.get('review') or {}).get('recall'))} |",
+        f"| 严重错误图（新增报告） | {_fmt(o.get('severe_error_images'))} |",
+        f"| 复核召回@20% 预算 | {_fmt(((o.get('review_budget') or {}).get('0.20') or {}).get('recall'))} |",
         f"| 人工修正率 | {_fmt(o.get('correction_rate'))} |",
         f"| GT / 预测 / 匹配 | {o.get('gt')} / {o.get('pred')} / {o.get('matched')} |",
         "",
         "## 分类别",
         "",
-        "| 类别 | 图 | GT | 预测 | 召回 | 精确率 | 像素 IoU | 零检出率 | 复核命中 | 复核召回 | 修正率 | 任务状态 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| 类别 | 图 | GT | 预测 | 召回 | 精确率 | 像素 IoU | 零检出率 | 严重错误 | 复核命中 | 复核召回@20% | 修正率 | 任务状态 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for key, s in agg["classes"].items():
         r = s.get("review") or {}
+        rb = (s.get("review_budget") or {}).get("0.20") or {}
         lines.append(
             f"| {key} | {s.get('images', 0)} | {s.get('gt', 0)} | "
             f"{s.get('pred', 0)} | {_fmt(s.get('recall'))} | "
             f"{_fmt(s.get('precision'))} | {_fmt((s.get('pixel') or {}).get('iou'))} | "
-            f"{_fmt(s.get('zero_rate'))} | {_fmt(r.get('hit_rate'))} | "
-            f"{_fmt(r.get('recall'))} | {_fmt(s.get('correction_rate'))} | "
-            f"{s.get('task_state', '')} |"
+            f"{_fmt(s.get('zero_rate'))} | {_fmt(s.get('severe_error_images'))} | "
+            f"{_fmt(r.get('hit_rate'))} | {_fmt(rb.get('recall'))} | "
+            f"{_fmt(s.get('correction_rate'))} | {s.get('task_state', '')} |"
         )
     lines += ["", "## 按数据集", ""]
     lines += [
-        "| 数据集 | 图 | GT | 召回 | 精确率 | 像素 IoU | 零检出率 | 复核命中 | 复核召回 | 修正率 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| 数据集 | 图 | GT | 召回 | 精确率 | 像素 IoU | 零检出率 | 严重错误 | 复核命中 | 复核召回@20% | 修正率 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for name, s in agg["datasets"].items():
         r = s.get("review") or {}
+        rb = (s.get("review_budget") or {}).get("0.20") or {}
         lines.append(
             f"| {name} | {s.get('images', 0)} | {s.get('gt', 0)} | "
             f"{_fmt(s.get('recall'))} | {_fmt(s.get('precision'))} | "
             f"{_fmt((s.get('pixel') or {}).get('iou'))} | {_fmt(s.get('zero_rate'))} | "
-            f"{_fmt(r.get('hit_rate'))} | {_fmt(r.get('recall'))} | "
+            f"{_fmt(s.get('severe_error_images'))} | "
+            f"{_fmt(r.get('hit_rate'))} | {_fmt(rb.get('recall'))} | "
             f"{_fmt(s.get('correction_rate'))} |"
         )
+    groups = agg.get("groups") or {}
+    if groups:
+        lines += ["", "## 分组（thing / stuff，新增报告；v1 门禁不变）", ""]
+        lines += [
+            "| 分组 | 图 | GT | 召回 | 精确率 | 像素 IoU | 严重错误 | 修正率 |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for kind, s in groups.items():
+            lines.append(
+                f"| {kind} | {s.get('images', 0)} | {s.get('gt', 0)} | "
+                f"{_fmt(s.get('recall'))} | {_fmt(s.get('precision'))} | "
+                f"{_fmt((s.get('pixel') or {}).get('iou'))} | "
+                f"{_fmt(s.get('severe_error_images'))} | {_fmt(s.get('correction_rate'))} |"
+            )
     if comparison.get("deltas"):
         lines += ["", "## 与基线差异", ""]
         for k, v in comparison["deltas"].items():
             lines.append(f"- {k}: {_fmt(v)}")
+    if comparison.get("warnings"):
+        lines += ["", "## 警告", ""]
+        for warning in comparison["warnings"]:
+            lines.append(f"- {warning}")
+    if comparison.get("device_mismatch") is not None:
+        lines += ["", f"- device_mismatch: {comparison['device_mismatch']}"]
     if any(r.get("agent") for r in results.values()):
         lines += ["", "## Agent 计划", ""]
         for key, result in results.items():
@@ -1100,9 +1278,22 @@ def _entry_groups(runtime: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     return groups
 
 
+def _rescore_clip(api: "Api", task_id: str) -> dict[str, Any]:
+    """可选：任务完成后补 clip 分并重算复核分（不改变标注）。"""
+    try:
+        result = api.post(
+            f"/api/tasks/{task_id}/rescore_clip", {}, timeout=1800.0,
+        )
+        print(f"  clip 补分：{result}", flush=True)
+        return result
+    except Exception as exc:  # noqa: BLE001
+        print(f"  clip 补分失败（忽略）：{exc}", flush=True)
+        return {"available": False, "error": str(exc)}
+
+
 def run_baseline(
     cfg: dict[str, Any], *, api_base: str, worker: str, change: str,
-    record: bool, force: bool,
+    record: bool, force: bool, rescore_clip: bool = False,
 ) -> int:
     baseline_path = ROOT / cfg["baseline_file"]
     if baseline_path.exists() and not force:
@@ -1126,11 +1317,14 @@ def run_baseline(
             )
             task = create_task(api, pid, spec, f"baseline · {dataset} · {class_name}")
             task = wait_task(api, str(task["id"]))
+            if rescore_clip:
+                _rescore_clip(api, str(task["id"]))
             ev = evaluate_class(
                 api, pid, str(task["id"]), entries, class_name=class_name,
                 class_by_id=classes,
                 match_iou=float(cfg["matching"]["match_iou"]),
                 perfect_iou=float(cfg["matching"]["perfect_iou"]),
+                **_eval_options(cfg, class_cfg),
             )
             ev["task_state"] = task["state"]
             ev["spec"] = spec
@@ -1153,7 +1347,9 @@ def run_baseline(
         "run_id": meta["run_id"], "date": meta["date"],
         "config_sha1": meta["config_sha1"],
         "manifest_sha1": meta["manifest_sha1"],
+        "review_policy_version": REVIEW_POLICY_VERSION,
         "classes": agg["classes"], "datasets": agg["datasets"],
+        "groups": agg.get("groups") or {},
         "overall": agg["overall"],
     }
     baseline_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1214,6 +1410,7 @@ def run_agent(
     cfg: dict[str, Any], *, api_base: str, worker: str, change: str,
     record: bool, smoke: int | None,
     reuse_project: bool = False, skip_existing: bool = False,
+    rescore_clip: bool = False, require_same_device: bool = False,
 ) -> int:
     if reuse_project:
         api = Api(api_base)
@@ -1266,11 +1463,14 @@ def run_agent(
                         f"（{existing.get('done')}/{existing.get('total')}）",
                         flush=True,
                     )
+                    if rescore_clip:
+                        _rescore_clip(api, str(existing["id"]))
                     ev = evaluate_class(
                         api, pid, str(existing["id"]), entries,
                         class_name=class_name, class_by_id=classes,
                         match_iou=float(cfg["matching"]["match_iou"]),
                         perfect_iou=float(cfg["matching"]["perfect_iou"]),
+                        **_eval_options(cfg, class_cfg),
                     )
                     ev["task_state"] = existing["state"]
                     ev["spec"] = existing.get("spec_json") or {}
@@ -1327,11 +1527,14 @@ def run_agent(
                 flush=True,
             )
             task = wait_task(api, str(task["id"]))
+            if rescore_clip:
+                _rescore_clip(api, str(task["id"]))
             ev = evaluate_class(
                 api, pid, str(task["id"]), entries, class_name=class_name,
                 class_by_id=classes,
                 match_iou=float(cfg["matching"]["match_iou"]),
                 perfect_iou=float(cfg["matching"]["perfect_iou"]),
+                **_eval_options(cfg, class_cfg),
             )
             ev["task_state"] = task["state"]
             ev["spec"] = conv.get("spec") or {}
@@ -1365,6 +1568,15 @@ def run_agent(
         change=change, api_base=api_base, worker=worker,
     )
     meta["project_id"] = pid
+    comparison["device_mismatch"] = _device_mismatch(baseline, meta)
+    if comparison["device_mismatch"]:
+        comparison.setdefault("warnings", []).append(
+            "baseline 与本次运行的 GPU/dtype 不同；跨设备比较需谨慎"
+        )
+        if require_same_device:
+            raise SystemExit(
+                "baseline 与本次运行的 GPU/dtype 不一致（--require-same-device）"
+            )
     write_run(cfg, meta, agg, results, comparison)
     print_summary(agg, comparison)
     if record and not smoke:
@@ -1422,29 +1634,31 @@ def reevaluate_run(cfg: dict[str, Any], run_id: str, api_base: str) -> int:
             task = api.get(f"/api/tasks/{task_id}")["task"]
         except Exception as exc:  # noqa: BLE001
             raise SystemExit(f"任务 {task_id} 不可用（项目可能已被重建）：{exc}") from exc
+        class_cfg = (
+            (cfg.get("datasets") or {}).get(dataset, {}).get("classes", {}).get(class_name)
+            or {}
+        )
         ev = evaluate_class(
             api, pid, task_id, groups[dataset], class_name=class_name,
             class_by_id=classes,
             match_iou=float(cfg["matching"]["match_iou"]),
             perfect_iou=float(cfg["matching"]["perfect_iou"]),
+            **_eval_options(cfg, class_cfg),
         )
         ev["task_state"] = task["state"]
         results[key] = ev
     agg = aggregate_results(results)
-    comparison = _compare(_load_baseline(cfg), agg, cfg)
-    payload = {
-        "meta": meta,
-        "comparison": comparison,
-        "classes": agg["classes"],
-        "datasets": agg["datasets"],
-        "overall": agg["overall"],
-        "review": agg["review"],
-    }
-    (path / "metrics_recheck.json").write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
-    )
+    baseline = _load_baseline(cfg)
+    comparison = _compare(baseline, agg, cfg)
+    comparison["device_mismatch"] = _device_mismatch(baseline, meta)
+    backup = path / "metrics_before_reeval.json"
+    if (path / "metrics.json").exists() and not backup.exists():
+        shutil.copy2(path / "metrics.json", backup)
+    # 用同一个写入函数覆盖全部产物，避免 run.json / metrics.json / report.md
+    # 各自保存不同版本的状态（2026-11-26 的 agent run 就出现过 improved vs mixed）。
+    write_run(cfg, meta, agg, results, comparison)
     print_summary(agg, comparison)
-    print(f"重算结果：{path}/metrics_recheck.json")
+    print(f"重算结果：{path}/metrics.json（旧版备份 metrics_before_reeval.json）")
     return 0
 
 
@@ -1454,6 +1668,7 @@ def _record_only(cfg: dict[str, Any], run_id: str) -> int:
     meta = metrics["meta"]
     agg = {
         "classes": metrics["classes"], "datasets": metrics["datasets"],
+        "groups": metrics.get("groups") or {},
         "overall": metrics["overall"], "review": metrics.get("review"),
     }
     record_doc(cfg, meta, agg, metrics.get("comparison") or {})
@@ -1474,16 +1689,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_base.add_argument("--change", default="初始纯 SAM3 固定基线")
     p_base.add_argument("--record", action="store_true")
     p_base.add_argument("--force", action="store_true", help="覆盖已有基线（谨慎）")
+    p_base.add_argument("--rescore-clip", action="store_true",
+                        help="任务完成后用 Vision 给标注补 clip 分并重算复核")
 
     p_run = sub.add_parser("run", help="Agent 驱动回归")
     p_run.add_argument("--change", required=True)
     p_run.add_argument("--record", action="store_true")
+    p_run.add_argument("--rescore-clip", action="store_true",
+                       help="任务完成后用 Vision 给标注补 clip 分并重算复核")
     p_run.add_argument("--smoke", type=int, default=None,
                        help="每组只跑前 N 张、每组第一个类（验证链路）")
     p_run.add_argument("--reuse-project", action="store_true",
                        help="复用同名回归项目，不删除重建（中断后续跑用）")
     p_run.add_argument("--skip-existing", action="store_true",
                        help="同类已有 done/partial 任务时直接沿用并评测")
+    p_run.add_argument("--require-same-device", action="store_true",
+                       help="baseline 与本次 GPU/dtype 不一致时直接失败")
 
     p_eval = sub.add_parser("eval", help="用已有 run 的项目重算（项目仍在时）")
     p_eval.add_argument("--run-id", required=True)
@@ -1512,6 +1733,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_baseline(
             cfg, api_base=args.api, worker=args.worker,
             change=args.change, record=bool(args.record), force=bool(args.force),
+            rescore_clip=bool(args.rescore_clip),
         )
     if args.command == "run":
         return run_agent(
@@ -1519,6 +1741,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             change=args.change, record=bool(args.record), smoke=args.smoke,
             reuse_project=bool(args.reuse_project),
             skip_existing=bool(args.skip_existing),
+            rescore_clip=bool(args.rescore_clip),
+            require_same_device=bool(args.require_same_device),
         )
     if args.command == "record":
         return _record_only(cfg, args.run_id)

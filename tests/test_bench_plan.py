@@ -95,6 +95,11 @@ def test_fix_plan_spec_forces_images_and_keeps_agent_params(tmp_path):
             "type": "text_prompt", "prompt": "car", "confidence": 0.5,
             "tiling": {"enabled": True}, "precision": "precise",
         },
+        "verification": {
+            "enabled": True, "level": "basic",
+            "review": {"expected_absence_rate": 0.1, "small_box_px": 12,
+                       "score_gray_floor": 0.45, "probe_n": 12},
+        },
     }
     fixed, notes = br._fix_plan_spec(
         original, pid="p1", folder=folder, class_name="car",
@@ -108,8 +113,96 @@ def test_fix_plan_spec_forces_images_and_keeps_agent_params(tmp_path):
     assert fixed["method"]["confidence"] == 0.5
     assert fixed["method"]["tiling"]["enabled"] is True
     assert fixed["method"]["precision"] == "precise"
+    assert fixed["verification"]["review"]["expected_absence_rate"] == 0.1
+    assert fixed["verification"]["review"]["probe_n"] == 12
     assert fixed["project_id"] == "p1"
     assert any("图片集已修正" in n for n in notes)
+
+
+def _compare_cfg():
+    return {"tolerances": {
+        "recall_drop": 0.02, "iou_drop": 0.01, "review_recall_drop": 0.02,
+        "precision_drop": 0.05, "correction_rise": 0.02,
+    }}
+
+
+def _overall(**overrides):
+    base = {
+        "recall": 0.65, "precision": 0.30, "matched": 2100, "pred": 7000,
+        "correction_rate": 0.93,
+        "pixel": {"iou": 0.95}, "review": {"recall": 0.2},
+    }
+    base.update(overrides)
+    return base
+
+
+def test_compare_skips_review_recall_when_policy_version_differs():
+    baseline = {
+        "overall": _overall(matched=2014, pred=5285, recall=0.62,
+                            precision=0.38, correction_rate=0.92,
+                            pixel={"iou": 0.95}, review={"recall": 0.08}),
+    }
+    agg = {"overall": _overall(), "groups": {}}
+    out = br._compare(baseline, agg, _compare_cfg())
+    assert out["review_comparable"] is False
+    assert out["deltas"]["review_recall"] is None
+    assert any("复核策略" in w for w in out["warnings"])
+    assert out["deltas"]["marginal_precision"] == round(86 / 1715, 4)
+
+
+def test_compare_marginal_precision_and_policy_version():
+    baseline = {
+        "review_policy_version": br.REVIEW_POLICY_VERSION,
+        "overall": _overall(matched=2014, pred=5285, recall=0.62,
+                            precision=0.38, correction_rate=0.92,
+                            pixel={"iou": 0.95}, review={"recall": 0.08}),
+    }
+    agg = {"overall": _overall(), "groups": {}}
+    out = br._compare(baseline, agg, _compare_cfg())
+    assert out["review_comparable"] is True
+    assert out["deltas"]["review_recall"] is not None
+    # (2100-2014)/(7000-5285) = 86/1715
+    assert out["deltas"]["marginal_precision"] == round(86 / 1715, 4)
+
+
+def test_render_report_includes_new_sections():
+    meta = {
+        "run_id": "r1", "date": "2026-11-26 00:00:00", "change": "test",
+        "mode": "agent", "git": {"commit": "abc", "dirty_lines": 0},
+    }
+    agg = {
+        "overall": {
+            "recall": 0.6, "precision": 0.3, "correction_rate": 0.9,
+            "pixel": {"iou": 0.95}, "review": {"hit_rate": 0.6, "recall": 0.2},
+            "review_budget": {"0.20": {"recall": 0.3}},
+            "severe_error_images": 12, "gt": 10, "pred": 20, "matched": 6,
+        },
+        "classes": {}, "datasets": {},
+        "groups": {"thing": {
+            "images": 1, "gt": 10, "recall": 0.6, "precision": 0.3,
+            "pixel": {"iou": 0.95}, "severe_error_images": 12,
+            "correction_rate": 0.9,
+        }},
+    }
+    comparison = {
+        "status": "mixed", "deltas": {"marginal_precision": 0.058},
+        "warnings": ["baseline 复核策略版本不同"], "device_mismatch": True,
+    }
+    report = br._render_report({}, meta, agg, comparison, {})
+    assert "严重错误" in report
+    assert "复核召回@20%" in report
+    assert "thing" in report
+    assert "警告" in report
+    assert "device_mismatch" in report
+
+
+def test_device_mismatch_detects_gpu_or_dtype_change():
+    baseline = {"worker": {"info": {"gpu": "A6000", "dtype": "bfloat16"}}}
+    same = {"worker": {"info": {"gpu": "A6000", "dtype": "bfloat16"}}}
+    other = {"worker": {"info": {"gpu": "2080 Ti", "dtype": "float16"}}}
+    assert br._device_mismatch(baseline, same) is False
+    assert br._device_mismatch(baseline, other) is True
+    assert br._device_mismatch(None, same) is None
 
 
 def test_fix_plan_spec_no_notes_when_plan_already_correct(tmp_path):
@@ -145,6 +238,7 @@ def test_compare_status():
         "precision_drop": 0.05, "correction_rise": 0.02,
     }}
     base = _agg(0.60, 0.90, 0.50)
+    base["review_policy_version"] = br.REVIEW_POLICY_VERSION
     assert br._compare(None, _agg(0.6, 0.9, 0.5), cfg)["status"] == "no-baseline"
     assert br._compare(base, _agg(0.63, 0.91, 0.50), cfg)["status"] == "improved"
     assert br._compare(base, _agg(0.55, 0.88, 0.50), cfg)["status"] == "regression"
