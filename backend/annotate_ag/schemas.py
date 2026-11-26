@@ -110,12 +110,34 @@ class ImageSelection(BaseModel):
     image_ids: list[int] | None = None
 
 
+class ReviewCalibration(BaseModel):
+    """复核信号的 per-task 校准值。
+
+    全部来自该任务自己的 probe 统计（agent/tools.py 的 _review_calibration），
+    不是类别常量；缺失时 API 用全局保守默认值。
+    """
+
+    expected_absence_rate: float | None = Field(
+        default=None,
+        description="probe 中该类别零检出的比例（平滑）；低才说明零检出可疑",
+    )
+    small_box_px: float | None = Field(
+        default=None, description="probe 框短边的低分位；小于它算极小目标",
+    )
+    score_gray_floor: float | None = Field(
+        default=None, description="probe 原始分的低分位；低于它算灰区分数",
+    )
+    probe_n: int = 0
+    probe_zero_rate: float | None = None
+
+
 class VerificationSpec(BaseModel):
     enabled: bool = True
     level: Literal["off", "basic", "standard", "strict"] = "standard"
     tta: bool = False
     vlm: bool = False
     zero_detection_retry: bool = True
+    review: ReviewCalibration | None = None
 
 
 class ExportSpec(BaseModel):

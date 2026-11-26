@@ -115,6 +115,23 @@ def list_task_images(task_id: str, cursor: int = 0, limit: int = 300) -> dict:
     }
 
 
+@router.post("/tasks/{task_id}/rescore_clip")
+def rescore_clip(task_id: str, limit: int | None = None) -> dict:
+    """用本地 Vision embedding 给该任务的 auto 标注补 clip 分并重算复核分。
+
+    同步执行（默认上限 `verify.clip_rescore_max_annotations`，2000 条），
+    Vision 不可用时返回 available=false，不修改任何数据。
+    """
+    from ..services.clip_review import rescore_task_clip
+
+    if repo.get_task(task_id) is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    try:
+        return rescore_task_clip(task_id, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/tasks/{task_id}/discard")
 def discard_task_results(task_id: str) -> dict:
     """丢弃该任务的自动标注（保留人工修改），用于「换方案重试」。"""

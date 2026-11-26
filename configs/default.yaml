@@ -119,9 +119,30 @@ verify:
   clip_low: 0.18               # 低于此值 -> 标记复核
   presence_low: 0.3            # SAM3 presence 分数低于此值 -> 整图标记
   zero_detection_retry_threshold: 0.15   # 零检出图片的二遍重扫阈值
-  review_score_threshold: 0.5  # 综合分超过此值进入复核队列
+  review_score_threshold: 0.5  # 综合分达到此值进入复核队列
+  # 零检出是否可疑：probe 里该类别的零检出率低于此值才加分。
+  # 类别在文件夹里经常缺失（例如 bicycle/boat 的空图）时不再误报。
+  zero_suspicious_absence_rate: 0.2
+  # 极小目标的相对回退阈值（图像短边的比例）；有 probe 校准时取更小者
+  small_box_ratio: 0.02
+  clip_rescore_max_annotations: 2000  # 单次任务补 clip 分的标注上限
   tta_enabled: false           # TTA 自一致性（成本 2x，Phase 3 默认关）
   vlm_enabled: false           # 本地 Qwen3-VL 三视图查验（Phase 3 按需开）
+
+# ── Agent 规划策略（probe 驱动，不按类别名/数据集名写阈值）────────────
+# 这些是全局保守默认值；每个任务的 confidence/tiling 由该任务自己的
+# probe 统计决定。要调整默认值，请用与 regression_v1 不重叠的校准集。
+agent:
+  plan_policy:
+    min_zero_gain: 0.10          # tiling 至少要把零检出率改善这么多
+    max_det_inflation: 2.0       # tiling 后检出数最多膨胀的倍数
+    max_score_drop: 0.10         # tiling 后分数中位数最多下降
+    max_clip_margin_drop: 0.05   # tiling 后 clip margin 最多下降
+    max_low_margin_rate_increase: 0.25
+    zero_rate_target: 0.10       # 阈值扫描的目标零检出率
+    gray_quantile: 0.10          # 复核灰区取 probe 分数的哪个分位
+    small_box_quantile: 0.10     # 复核极小目标取框短边的哪个分位
+    gray_band_max: 0.20          # 灰区最多比任务阈值高多少
 
 # ── Agent 长期记忆（Mem0）──────────────────────────────────────────────
 # 对话原文仍存 SQLite（agent_session / agent_message）；Mem0 只存跨会话有用的

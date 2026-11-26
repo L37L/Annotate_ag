@@ -89,6 +89,15 @@ class LoopResult:
     error: str = ""
 
 
+def _row_value(row: Any, key: str, default: Any = None) -> Any:
+    """兼容 sqlite3.Row（没有 .get）与测试里的 dict。"""
+    try:
+        value = row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return value if value is not None else default
+
+
 class AgentLoop:
     """一个会话的编排器。"""
 
@@ -272,6 +281,9 @@ class AgentLoop:
             draft_spec=self.session.get("spec_json") or {},
             cancel_event=cancel,
         )
+        # 探测与建任务常常不在同一轮；从已落库的工具消息恢复 probe 统计，
+        # 否则 create_task 拿不到复核校准值（校准必须来自本任务的 probe）。
+        self._restore_probe_cache(ctx)
         registry = ToolRegistry(ctx)
         tools = registry.schemas()
 
@@ -345,7 +357,12 @@ class AgentLoop:
                         want_prompt = str(
                             (spec.get("method") or {}).get("prompt") or ""
                         )
-                        found_url, found_stats = self._latest_probe(want_prompt)
+                        want_tiling = bool(
+                            ((spec.get("method") or {}).get("tiling") or {}).get("enabled")
+                        )
+                        found_url, found_stats = self._latest_probe(
+                            want_prompt, tiling=want_tiling,
+                        )
                         if sheet_url is None:
                             sheet_url = found_url
                         if sheet_stats is None:
@@ -520,21 +537,61 @@ class AgentLoop:
     # 消息组装
     # ------------------------------------------------------------------ #
 
-    def _latest_probe(self, prompt: str = "") -> tuple[str | None, dict[str, Any] | None]:
+    def _restore_probe_cache(self, ctx: ToolContext) -> None:
+        """把最近 probe/compare_tiling 的统计放回 ToolContext。
+
+        ``probe_cache`` 只在单次 ``_run`` 内有效；用户下一条消息才建任务时，
+        需要从落库的工具消息恢复，才能让 create_task 自动带上复核校准值。
+        按时间倒序读取，``setdefault`` 保证最新的结果优先。
+        """
+        rows = db.query_all(
+            "SELECT name, content FROM agent_message "
+            "WHERE session_id = ? AND role = 'tool' "
+            "AND name IN ('probe_prompt', 'compare_tiling') "
+            "ORDER BY id DESC LIMIT 40",
+            (self.session_id,),
+        )
+        for row in rows:
+            try:
+                payload = json.loads(row["content"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            name = _row_value(row, "name")
+            if name == "compare_tiling":
+                for key in ("off", "on"):
+                    stats = payload.get(key)
+                    if isinstance(stats, dict) and stats.get("prompt"):
+                        ctx.probe_cache.setdefault(
+                            (str(stats["prompt"]), bool(stats.get("tiling"))), stats,
+                        )
+                continue
+            prompt = str(payload.get("prompt") or "")
+            if prompt:
+                ctx.probe_cache.setdefault(
+                    (prompt, bool(payload.get("tiling"))), payload,
+                )
+
+    def _latest_probe(
+        self, prompt: str = "", *, tiling: bool | None = None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
         """从已落库的工具消息里找回最近一次探测结果。
 
         `probe_sheet` / `probe_stats` 只是 `_run()` 的局部变量，只在
         「探测 + create_task 同一轮」时有值。而 Agent 更常见的流程是：先探测，
         再用文字问用户「框对不对」，用户下一条消息才触发建任务——这时本轮
         变量为空，确认卡片就丢了拼图。工具消息本来就落库了，直接按时间倒序
-        找最近一次 probe_prompt 即可。
+        找最近一次 probe_prompt / compare_tiling 即可。
 
-        `prompt` 非空时只认同一个提示词的探测，避免会话中途换目标后把旧拼图
-        贴到新计划上；找不到匹配的就返回空，让卡片保持无图也不误导。
+        `prompt` 非空时只认同一个提示词的探测；`tiling` 给定时，
+        compare_tiling 结果按计划选择 on/off 的拼图。找不到匹配返回空，
+        让卡片保持无图也不误导。
         """
         rows = db.query_all(
-            "SELECT content FROM agent_message "
-            "WHERE session_id = ? AND role = 'tool' AND name = 'probe_prompt' "
+            "SELECT name, content FROM agent_message "
+            "WHERE session_id = ? AND role = 'tool' "
+            "AND name IN ('probe_prompt', 'compare_tiling') "
             "ORDER BY id DESC LIMIT 20",
             (self.session_id,),
         )
@@ -545,6 +602,14 @@ class AgentLoop:
                 continue
             if not isinstance(payload, dict):
                 continue
+            name = _row_value(row, "name")
+            if name == "compare_tiling":
+                if tiling is None:
+                    payload = payload.get("off") or payload.get("on") or {}
+                else:
+                    payload = payload.get("on" if tiling else "off") or {}
+                if not isinstance(payload, dict):
+                    continue
             url = payload.get("contact_sheet_url")
             if not (isinstance(url, str) and url):
                 continue

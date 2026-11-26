@@ -67,6 +67,9 @@ class ToolContext:
     draft_spec: dict[str, Any] = field(default_factory=dict)
     # 用户点「停止」时由 loop 设置；长循环（probe）需定期检查
     cancel_event: Any = None
+    # 最近一次 probe 统计，按 (prompt, tiling) 缓存；create_task 用它自动
+    # 生成复核校准值，避免让 LLM 手抄数字。
+    probe_cache: dict[tuple[str, bool], dict[str, Any]] = field(default_factory=dict)
 
     @property
     def worker_base(self) -> str:
@@ -83,6 +86,8 @@ _TOOL_ORDER = (
     "list_images_sample",
     "read_annotation_file",
     "probe_prompt",
+    "compare_tiling",
+    "recommend_params",
     "name_crop",
     "inspect_image",
     "score_crop",
@@ -144,12 +149,43 @@ def tool_schemas() -> list[dict[str, Any]]:
             "【关键】抽样试跑：用指定提示词在若干张图上跑一次 SAM3，"
             "返回每张图的检出数、分数分布、框尺寸分布等**统计数字**，"
             "并生成一张拼图供人查看。用于判断提示词是否有效、阈值是否合适。"
-            "成本与图片总量无关，只与抽样数有关。",
+            "成本与图片总量无关，只与抽样数有关。"
+            "传 thresholds 时只推理一次（按最低阈值），再按分数分档统计各阈值的"
+            "检出数/零检出率；分块与全图的分数分布不同，必须分别探测。",
             {
                 "prompt": {"type": "string", "description": "英文提示词，如 ship / person"},
                 "n": {"type": "integer", "description": "抽样张数，默认 12"},
                 "confidence": {"type": "number", "description": "置信度阈值，默认 0.35"},
                 "tiling": {"type": "boolean", "description": "是否启用分块放大（小目标用）"},
+                "thresholds": {
+                    "type": "array", "items": {"type": "number"},
+                    "description": "要比较的置信度档位，如 [0.35, 0.45, 0.5]；最多 5 档",
+                },
+            },
+            required=["prompt"],
+        ),
+        tool_schema(
+            "compare_tiling",
+            "在同一批抽样图上分别跑 tiling=false/true，返回两份统计和确定性建议。"
+            "只要考虑分块，必须先调用本工具；建议 enabled=false 时不要开分块，"
+            "除非用户明确要求。",
+            {
+                "prompt": {"type": "string", "description": "英文提示词"},
+                "n": {"type": "integer", "description": "抽样张数，默认 12"},
+                "confidence": {"type": "number", "description": "基准置信度，默认 0.35"},
+                "thresholds": {
+                    "type": "array", "items": {"type": "number"},
+                    "description": "要比较的置信度档位，如 [0.35, 0.45, 0.5]",
+                },
+            },
+            required=["prompt"],
+        ),
+        tool_schema(
+            "recommend_params",
+            "读取已有 probe 统计，给出置信度/分块建议和复核校准值。"
+            "只使用本任务/本文件夹的统计量，不使用类别经验值。",
+            {
+                "prompt": {"type": "string", "description": "英文提示词（需先 probe）"},
             },
             required=["prompt"],
         ),
@@ -502,6 +538,8 @@ class ToolRegistry:
             "list_images_sample": self._list_images_sample,
             "read_annotation_file": self._read_annotation_file,
             "probe_prompt": self._probe_prompt,
+            "compare_tiling": self._compare_tiling,
+            "recommend_params": self._recommend_params,
             "name_crop": self._name_crop,
             "inspect_image": self._inspect_image,
             "score_crop": self._score_crop,
@@ -900,11 +938,15 @@ class ToolRegistry:
     # ------------------------------------------------------------------ #
 
     def _probe_prompt(self, prompt: str, n: int = 12, confidence: float = 0.35,
-                      tiling: bool = False) -> dict[str, Any]:
+                      tiling: bool = False,
+                      thresholds: list[float] | None = None) -> dict[str, Any]:
         """抽样试跑并把**数字**返回给模型、**拼图**留给用户看。
 
         这是「DeepSeek 看不见图」这一约束下最重要的设计：
         模型拿统计量做判断，人拿拼图做判断，两者互补。
+
+        ``thresholds`` 不增加推理次数：取其中最低值与 ``confidence`` 的较小者
+        只跑一次，再按分数分档统计。分块与全图的分数分布不同，必须分别探测。
         """
         source = (self.ctx.draft_spec.get("images") or {}).get("source")
         if not source:
@@ -921,12 +963,17 @@ class ToolRegistry:
 
         n = max(1, min(int(n), 32))
         sampled = storage.sample_refs(refs, n, seed=0)
+        scan_thresholds = _normalize_thresholds(thresholds)
+        scan_min = min([float(confidence), *scan_thresholds]) if scan_thresholds \
+            else float(confidence)
 
         from ..utils import imageio
 
         per_image: list[dict[str, Any]] = []
         sheet_items: list[tuple[str, list | None]] = []
         abs_to_rel: dict[str, str] = {}
+        scores_by_image: list[list[float]] = []
+        box_mins: list[float] = []
         errors: list[str] = []
 
         with httpx.Client(timeout=300.0) as cli:
@@ -938,7 +985,7 @@ class ToolRegistry:
                         "image_path": str(ref.abs_path),
                         "text": prompt,
                         "label": prompt,
-                        "confidence": float(confidence),
+                        "confidence": float(scan_min),
                         "tiling": {"enabled": bool(tiling)},
                         "return_masks": True,
                         # 复用 backbone 特征：第二轮 probe（如开分块对比）不必重算编码
@@ -953,14 +1000,22 @@ class ToolRegistry:
                 dets = data.get("detections", [])
                 masks = data.get("masks", [])
                 abs_to_rel[str(ref.abs_path)] = ref.rel_path
-                scores = [float(d.get("score", 0)) for d in dets]
-                boxes = [d.get("bbox", [0, 0, 0, 0]) for d in dets]
+                raw_scores = [float(d.get("score", 0) or 0) for d in dets]
+                scores_by_image.append(raw_scores)
+                # 展示/统计按请求的 confidence 截断；更低分只用于阈值扫描
+                kept = [
+                    (i, d) for i, d in enumerate(dets)
+                    if float(d.get("score", 0) or 0) >= confidence
+                ]
+                scores = [float(d.get("score", 0) or 0) for _, d in kept]
+                boxes = [d.get("bbox", [0, 0, 0, 0]) for _, d in kept]
                 ws = [float(b[2]) - float(b[0]) for b in boxes]
                 hs = [float(b[3]) - float(b[1]) for b in boxes]
+                box_mins.extend(min(w, h) for w, h in zip(ws, hs) if w > 0 and h > 0)
 
                 per_image.append({
                     "name": ref.rel_path,
-                    "count": len(dets),
+                    "count": len(kept),
                     "score_min": round(min(scores), 3) if scores else None,
                     "score_median": round(sorted(scores)[len(scores) // 2], 3) if scores else None,
                     "score_max": round(max(scores), 3) if scores else None,
@@ -971,7 +1026,7 @@ class ToolRegistry:
 
                 # 拼图用的检测（带上 mask，画出来才是真实效果）
                 viz = []
-                for i, d in enumerate(dets):
+                for i, d in kept:
                     mi = int(d.get("mask_index", -1))
                     viz.append({
                         "bbox": d["bbox"], "score": d.get("score", 0), "label": prompt,
@@ -1055,8 +1110,21 @@ class ToolRegistry:
             "low_clip_margin_count": (
                 sum(1 for m in all_margin if m < 0.03) if all_margin else 0
             ),
+            "score_quantiles": _quantiles(
+                [s for scores in scores_by_image for s in scores],
+                [0.1, 0.25, 0.5, 0.75, 0.9],
+            ),
+            "box_min_side_quantiles": _quantiles(box_mins, [0.1, 0.25, 0.5]),
             "per_image": per_image,
         }
+        if scan_thresholds:
+            stats["threshold_scan"] = _threshold_scan(scores_by_image, scan_thresholds)
+            stats["scan_min_confidence"] = round(float(scan_min), 3)
+            stats["scan_note"] = (
+                "阈值统计来自一次推理（最低阈值）的分数后过滤；"
+                "NMS 之后的计数是近似值，用于比较档位，不是精确任务结果。"
+            )
+        self.ctx.probe_cache[(prompt, bool(tiling))] = dict(stats)
 
         # 拼图：给人看的。模型看不到图，必须让用户在确认卡片里能扫一眼。
         sheet_url = None
@@ -1084,6 +1152,72 @@ class ToolRegistry:
         if errors:
             stats["errors"] = errors[:5]
         return stats
+
+    def _compare_tiling(self, prompt: str, n: int = 12, confidence: float = 0.35,
+                        thresholds: list[float] | None = None) -> dict[str, Any]:
+        """同一批图分别跑 tiling=false/true，返回可审计的对照结果。"""
+        off = self._probe_prompt(
+            prompt, n=n, confidence=confidence, tiling=False, thresholds=thresholds,
+        )
+        on = self._probe_prompt(
+            prompt, n=n, confidence=confidence, tiling=True, thresholds=thresholds,
+        )
+        policy = _plan_policy()
+        advice = _tiling_advice(off, on, policy)
+        return {
+            "prompt": prompt,
+            "off": _slim_probe(off),
+            "on": _slim_probe(on),
+            "advice": advice,
+            "note": (
+                "两份统计来自同一批抽样图；advice 只使用统计量，不含类别经验值。"
+                "advice.enabled=false 时不要开分块，除非用户明确要求。"
+            ),
+        }
+
+    def _recommend_params(self, prompt: str) -> dict[str, Any]:
+        """读取该 prompt 最近的 probe 统计，给出参数建议与复核校准值。"""
+        off = self.ctx.probe_cache.get((prompt, False))
+        on = self.ctx.probe_cache.get((prompt, True))
+        if off is None and on is None:
+            raise ToolError("还没有这个提示词的 probe 统计，请先调用 probe_prompt/compare_tiling")
+        policy = _plan_policy()
+        if off is not None and on is not None:
+            advice = _tiling_advice(off, on, policy)
+        else:
+            advice = {
+                "enabled": False,
+                "reason": "只有单侧 probe；保守默认关闭 tiling，请先 compare_tiling",
+                "metrics": {},
+            }
+        chosen = on if advice["enabled"] and on is not None else off
+        if chosen is None:
+            chosen = on
+        confidence = _recommend_confidence(chosen or {}, policy)
+        calibration = _review_calibration(
+            chosen or {}, policy, threshold=float(confidence["confidence"]),
+        )
+        scan = (chosen or {}).get("threshold_scan") or []
+        alternatives = [
+            {
+                "confidence": row.get("threshold"),
+                "zero_rate": row.get("zero_rate"),
+                "mean_per_image": row.get("mean_per_image"),
+            }
+            for row in scan[:4]
+        ]
+        return {
+            "prompt": prompt,
+            "confidence": confidence["confidence"],
+            "tiling": bool(advice["enabled"]),
+            "reason": f"{confidence['reason']}；tiling：{advice['reason']}",
+            "review_calibration": calibration,
+            "alternatives": alternatives,
+            "note": (
+                "把这些值写进 create_task；复核校准值由 create_task 自动带入，"
+                "不要手抄。若候选档位差距大，请用 ask_human 让人选。"
+            ),
+        }
 
     # ------------------------------------------------------------------ #
     # 视觉（依赖本地视觉栈）
@@ -1406,6 +1540,15 @@ class ToolRegistry:
         elif limit:
             images["limit"] = limit
 
+        verification: dict[str, Any] = {"enabled": True, "level": "basic"}
+        probe = self.ctx.probe_cache.get((prompt, bool(tiling)))
+        if probe is not None:
+            calibration = _review_calibration(
+                probe, _plan_policy(), threshold=float(confidence),
+            )
+            if any(v is not None for v in calibration.values()):
+                verification["review"] = calibration
+
         spec = {
             "intent": "annotate",
             "project_id": self.ctx.project_id,
@@ -1424,7 +1567,7 @@ class ToolRegistry:
                 ("fast", "standard", "precise") else "standard",
             },
             "granularity": "mask+polygon",
-            "verification": {"enabled": True, "level": "basic"},
+            "verification": verification,
         }
         try:
             validated = TaskSpec.model_validate(spec)
@@ -1671,6 +1814,243 @@ def _decode_mask(rle: dict):
         return rle_utils.decode(rle)
     except Exception:  # noqa: BLE001
         return None
+
+
+# --------------------------------------------------------------------------- #
+# 由 probe 统计驱动的策略（纯函数；不按类别名/数据集名分支）
+# --------------------------------------------------------------------------- #
+
+_PLAN_POLICY_DEFAULTS: dict[str, float] = {
+    "min_zero_gain": 0.10,
+    "max_det_inflation": 2.0,
+    "max_score_drop": 0.10,
+    "max_clip_margin_drop": 0.05,
+    "max_low_margin_rate_increase": 0.25,
+    "zero_rate_target": 0.10,
+    "gray_quantile": 0.10,
+    "small_box_quantile": 0.10,
+    "gray_band_max": 0.20,
+}
+
+
+def _plan_policy() -> dict[str, float]:
+    out = dict(_PLAN_POLICY_DEFAULTS)
+    override = get_config().get("agent.plan_policy", {}) or {}
+    if isinstance(override, dict):
+        for key, value in override.items():
+            if key in out:
+                try:
+                    out[key] = float(value)
+                except (TypeError, ValueError):
+                    continue
+    return out
+
+
+def _percentile(values: list[float], q: float) -> float | None:
+    vals = sorted(float(v) for v in values if v is not None)
+    if not vals:
+        return None
+    q = min(1.0, max(0.0, float(q)))
+    if len(vals) == 1:
+        return vals[0]
+    pos = (len(vals) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(vals) - 1)
+    frac = pos - lo
+    return vals[lo] * (1.0 - frac) + vals[hi] * frac
+
+
+def _quantiles(values: list[float], qs: list[float]) -> dict[str, float | None]:
+    out: dict[str, float | None] = {}
+    for q in qs:
+        value = _percentile(values, q)
+        out[f"p{int(round(q * 100))}"] = round(value, 4) if value is not None else None
+    return out
+
+
+def _normalize_thresholds(values: list[float] | None) -> list[float]:
+    """阈值档位：去重、排序、限制在 0.01~1.0，最多 5 档。"""
+    out: list[float] = []
+    for value in values or []:
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            continue
+        f = round(min(1.0, max(0.01, f)), 4)
+        if f not in out:
+            out.append(f)
+    return sorted(out)[:5]
+
+
+def _threshold_scan(
+    scores_by_image: list[list[float]], thresholds: list[float],
+) -> list[dict[str, Any]]:
+    """按分数分档统计（同一批推理结果的后过滤，不额外跑模型）。"""
+    rows: list[dict[str, Any]] = []
+    n_images = len(scores_by_image)
+    for threshold in thresholds:
+        counts = [sum(1 for s in scores if s >= threshold)
+                  for scores in scores_by_image]
+        total = sum(counts)
+        zero = sum(1 for c in counts if c == 0)
+        rows.append({
+            "threshold": float(threshold),
+            "total_detections": total,
+            "mean_per_image": round(total / n_images, 2) if n_images else None,
+            "images_with_zero_detection": zero,
+            "zero_rate": round(zero / n_images, 3) if n_images else None,
+        })
+    return rows
+
+
+def _recommend_confidence(
+    stats: dict[str, Any], policy: dict[str, float],
+) -> dict[str, Any]:
+    """从 threshold_scan 选阈值：优先满足零检出目标的最低档，否则取拐点。"""
+    rows = [r for r in (stats.get("threshold_scan") or [])
+            if r.get("threshold") is not None]
+    fallback = float(stats.get("confidence") or 0.35)
+    if not rows:
+        return {"confidence": fallback, "reason": "没有 threshold_scan，沿用 probe 阈值"}
+    target = float(policy["zero_rate_target"])
+    eligible = [r for r in rows if float(r.get("zero_rate") or 0.0) <= target]
+    if eligible:
+        chosen = min(eligible, key=lambda r: float(r["threshold"]))
+        return {
+            "confidence": float(chosen["threshold"]),
+            "reason": (
+                f"最低满足零检出率≤{target:.0%} 的档位：阈值 {chosen['threshold']}，"
+                f"零检出 {chosen.get('zero_rate')}，每图 {chosen.get('mean_per_image')} 个"
+            ),
+        }
+    best = rows[0]
+    best_drop = -1.0
+    prev = None
+    for row in sorted(rows, key=lambda r: float(r["threshold"])):
+        total = float(row.get("total_detections") or 0)
+        if prev is not None:
+            drop = float(prev.get("total_detections") or 0) - total
+            if drop > best_drop:
+                best_drop = drop
+                best = row
+        prev = row
+    return {
+        "confidence": float(best["threshold"]),
+        "reason": (
+            f"没有档位满足零检出率≤{target:.0%}；取检出数下降最陡的拐点 "
+            f"阈值 {best['threshold']}（零检出 {best.get('zero_rate')}）"
+        ),
+    }
+
+
+def _tiling_advice(
+    off: dict[str, Any], on: dict[str, Any], policy: dict[str, float],
+) -> dict[str, Any]:
+    """比较 tiling 开/关；只有收益覆盖代价时才建议开启。"""
+    off_total = float(off.get("total_detections") or 0)
+    on_total = float(on.get("total_detections") or 0)
+    inflation = (on_total + 1.0) / (off_total + 1.0)
+    zero_gain = float(off.get("zero_rate") or 0.0) - float(on.get("zero_rate") or 0.0)
+    off_score = off.get("median_of_medians_score")
+    on_score = on.get("median_of_medians_score")
+    score_drop = (
+        float(off_score) - float(on_score)
+        if off_score is not None and on_score is not None else 0.0
+    )
+    off_margin = off.get("clip_margin_median")
+    on_margin = on.get("clip_margin_median")
+    margin_drop = (
+        float(off_margin) - float(on_margin)
+        if off_margin is not None and on_margin is not None else 0.0
+    )
+
+    def _low_rate(stats: dict[str, Any]) -> float | None:
+        scored = stats.get("clip_scored")
+        if not scored:
+            return None
+        return float(stats.get("low_clip_margin_count") or 0) / float(scored)
+
+    off_low, on_low = _low_rate(off), _low_rate(on)
+    low_rate_increase = (
+        (on_low or 0.0) - (off_low or 0.0)
+        if off_low is not None or on_low is not None else 0.0
+    )
+    metrics = {
+        "det_inflation": round(inflation, 3),
+        "zero_gain": round(zero_gain, 3),
+        "score_drop": round(score_drop, 3),
+        "clip_margin_drop": round(margin_drop, 3),
+        "low_margin_rate_increase": round(low_rate_increase, 3),
+        "off_total": int(off_total),
+        "on_total": int(on_total),
+    }
+    failures: list[str] = []
+    if zero_gain < float(policy["min_zero_gain"]):
+        failures.append(f"零检出改善 {zero_gain:+.3f} < {policy['min_zero_gain']:.2f}")
+    if inflation > float(policy["max_det_inflation"]):
+        failures.append(f"检出膨胀 {inflation:.2f}x > {policy['max_det_inflation']:.2f}x")
+    if score_drop > float(policy["max_score_drop"]):
+        failures.append(f"分数下降 {score_drop:.3f} > {policy['max_score_drop']:.2f}")
+    if margin_drop > float(policy["max_clip_margin_drop"]):
+        failures.append(
+            f"clip margin 下降 {margin_drop:.3f} > {policy['max_clip_margin_drop']:.2f}"
+        )
+    if low_rate_increase > float(policy["max_low_margin_rate_increase"]):
+        failures.append(
+            f"低 margin 比例增加 {low_rate_increase:+.3f} > "
+            f"{policy['max_low_margin_rate_increase']:.2f}"
+        )
+    return {
+        "enabled": not failures,
+        "reason": (
+            "tiling 的零检出收益覆盖了膨胀/分数/clip 代价"
+            if not failures else "；".join(failures)
+        ),
+        "metrics": metrics,
+    }
+
+
+def _review_calibration(
+    stats: dict[str, Any], policy: dict[str, float],
+    threshold: float | None = None,
+) -> dict[str, Any]:
+    """从 probe 统计生成 per-task 复核校准值（不是类别常量）。
+
+    ``threshold`` 是计划实际使用的 confidence；灰区下界必须相对它计算，
+    否则 probe 阈值和任务阈值不同时灰区会失效。
+    """
+    n = int(stats.get("sampled") or 0)
+    zero = int(stats.get("images_with_zero_detection") or 0)
+    absence = round((zero + 1.0) / (n + 2.0), 4) if n else None
+
+    box_qs = stats.get("box_min_side_quantiles") or {}
+    box_key = f"p{int(round(float(policy['small_box_quantile']) * 100))}"
+    small_box = box_qs.get(box_key)
+    small_box_px = round(float(small_box), 2) if small_box is not None else None
+
+    base_threshold = threshold if threshold is not None else stats.get("confidence")
+    score_qs = stats.get("score_quantiles") or {}
+    score_key = f"p{int(round(float(policy['gray_quantile']) * 100))}"
+    score_p = score_qs.get(score_key)
+    gray_floor = None
+    if base_threshold is not None and score_p is not None:
+        base = float(base_threshold)
+        if float(score_p) > base + 0.01:
+            gray_floor = round(
+                min(float(score_p), base + float(policy["gray_band_max"])), 4,
+            )
+    return {
+        "expected_absence_rate": absence,
+        "small_box_px": small_box_px,
+        "score_gray_floor": gray_floor,
+        "probe_n": n,
+        "probe_zero_rate": stats.get("zero_rate"),
+    }
+
+
+def _slim_probe(stats: dict[str, Any]) -> dict[str, Any]:
+    """去掉 per_image，避免 compare_tiling 的两次结果撑爆上下文。"""
+    return {k: v for k, v in stats.items() if k != "per_image"}
 
 
 def _parse_annotation(path: Path, width: int, height: int) -> list[dict[str, Any]]:

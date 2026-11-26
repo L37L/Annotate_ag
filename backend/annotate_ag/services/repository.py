@@ -1123,17 +1123,27 @@ def _safe_json(raw: str) -> Any:
 # --------------------------------------------------------------------------- #
 
 def upsert_review_item(image_id: int, task_id: str | None, reason: str,
-                       score: float, signals: dict) -> int:
+                       score: float, signals: dict, *,
+                       reopen: bool = True) -> int:
+    """新建或更新一张图的复核项。
+
+    ``reopen=False`` 用于任务跑完后的补分：只更新仍待处理的项，
+    已 accepted/fixed/ignored 的项保持原状。
+    """
     existing = db.query_one(
-        "SELECT id FROM review_item WHERE image_id = ? AND task_id IS ?",
+        "SELECT id, state FROM review_item WHERE image_id = ? AND task_id IS ?",
         (image_id, task_id),
     )
     payload = json.dumps(signals, ensure_ascii=False)
     if existing:
-        db.update("review_item", {
+        if not reopen and existing["state"] != "pending":
+            return int(existing["id"])
+        values = {
             "reason": reason, "score": float(score), "signals_json": payload,
-            "state": "pending",
-        }, "id = ?", (existing["id"],))
+        }
+        if reopen:
+            values["state"] = "pending"
+        db.update("review_item", values, "id = ?", (existing["id"],))
         return int(existing["id"])
     return db.insert("review_item", {
         "image_id": image_id, "task_id": task_id, "reason": reason,

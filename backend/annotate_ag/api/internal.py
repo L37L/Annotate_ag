@@ -20,6 +20,7 @@ from .. import db
 from ..config import get_config
 from ..schemas import TaskSpec
 from ..services import repository as repo
+from ..services.review_signals import basic_signals, should_enqueue
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -213,10 +214,22 @@ def submit_result(body: ResultIn) -> dict:
     else:
         repo.set_image_status(body.image_id, "empty")
 
-    # 基础校验信号（Phase 3 会扩展成完整的八级管线）
-    signals = _basic_signals(body.detections, body.presence,
-                             spec.method.confidence, written)
-    if signals["review_score"] > 0:
+    # 基础校验信号：probe 校准 + 全局保守默认值
+    cfg = get_config()
+    review_threshold = float(cfg.get("verify.review_score_threshold", 0.5))
+    signals = basic_signals(
+        body.detections, body.presence, spec.method.confidence, written,
+        image_width=int(image.get("width") or 0),
+        image_height=int(image.get("height") or 0),
+        calibration=getattr(spec.verification, "review", None),
+        clip_low=float(cfg.get("verify.clip_low", 0.18)),
+        small_box_ratio=float(cfg.get("verify.small_box_ratio", 0.02)),
+        zero_suspicious_absence_rate=float(
+            cfg.get("verify.zero_suspicious_absence_rate", 0.2)
+        ),
+    )
+    signals["review_threshold"] = review_threshold
+    if should_enqueue(signals, review_threshold):
         repo.upsert_review_item(
             image_id=body.image_id, task_id=task["id"],
             reason=signals["reason"], score=signals["review_score"],
@@ -244,59 +257,6 @@ def _clear_auto_annotations(image_id: int, class_id: int) -> int:
         "image_id = ? AND class_id = ? AND source = 'auto' AND deleted_at IS NULL",
         (image_id, class_id),
     )
-
-
-def _basic_signals(detections: list[dict], presence: float | None,
-                   threshold: float, written: int) -> dict[str, Any]:
-    """廉价的结构性检查，合成一个「需不需要人看一眼」的分数。
-
-    完整管线在方案第八节（CLIP 打分、TTA、VLM 三视图、零检出二遍），
-    这里先落地最便宜且立刻有用的三项。
-    """
-    low_conf = 0
-    tiny = 0
-    degenerate = 0
-
-    for d in detections:
-        score = float(d.get("score", 0.0))
-        if score < threshold:
-            low_conf += 1
-        bbox = d.get("bbox") or [0, 0, 0, 0]
-        w = float(bbox[2]) - float(bbox[0])
-        h = float(bbox[3]) - float(bbox[1])
-        if w > 0 and h > 0:
-            if w < 8 or h < 8:
-                tiny += 1
-            if w / max(h, 1e-6) > 20 or h / max(w, 1e-6) > 20:
-                degenerate += 1
-
-    reasons = []
-    score = 0.0
-    if low_conf:
-        reasons.append(f"{low_conf} 个低置信目标")
-        score += min(0.5, 0.1 * low_conf)
-    if tiny:
-        reasons.append(f"{tiny} 个极小目标")
-        score += min(0.3, 0.05 * tiny)
-    if degenerate:
-        reasons.append(f"{degenerate} 个异常长宽比")
-        score += min(0.3, 0.1 * degenerate)
-    if written == 0:
-        reasons.append("零检出")
-        score += 0.4
-    if presence is not None and presence < 0.3:
-        reasons.append(f"概念存在性低({presence:.2f})")
-        score += 0.2
-
-    return {
-        "review_score": round(min(1.0, score), 3),
-        "reason": "、".join(reasons) or "",
-        "low_conf": low_conf,
-        "tiny": tiny,
-        "degenerate": degenerate,
-        "written": written,
-        "presence": presence,
-    }
 
 
 def _bump_task(task_id: str) -> None:
