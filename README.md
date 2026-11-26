@@ -98,6 +98,12 @@ Agent 现在能通过本地视觉栈获取**文字化的视觉证据**：
 `clip_margin_median` / `low_clip_margin_count`），探测从「只有 SAM3 分数」变成
 「SAM3 分数 + 裁剪-概念相似度」，低 margin 的样本更适合交给 `verify_annotation`。
 
+`probe_prompt` 支持 `thresholds=[...]`：一次推理后按分数分档统计检出数/零检出率，
+不额外跑模型。只要考虑分块，先用 `compare_tiling(prompt, thresholds=[...])`
+在同一批图上开/关各跑一次；`recommend_params` 会基于本任务 probe 分布给出
+confidence/tiling 和复核校准值（零检出率、框尺寸分位、分数分位），
+不按类别写死阈值。`create_task` 自动把这些校准值写进 `verification.review`。
+
 任务跑完后的复查流程：`list_zero_detection_images` 找零检出 →
 `inspect_image` 判断真漏还是真没有 → 漏标的用 `create_task(image_ids=[...])` 补跑；
 `list_annotations(order_by="score_asc")` 找最低分 → `verify_annotation(annotation_id=...)`
@@ -197,7 +203,7 @@ export DEEPSEEK_API_KEY=sk-...
 | `./scripts/run_tests.sh` | 单测：RLE / 划分 / 导出 / 路径沙箱 | 否 | 需 pytest |
 | `./scripts/smoke_sam3.sh` | SAM3 真实推理，产出叠加图供肉眼确认 | **是** | 通过 |
 | `./scripts/smoke_sam3.sh <图> <词> --via-worker` | 走 worker HTTP 的推理 + RLE 往返 | **是** | 通过 |
-| `./scripts/smoke_tools.py` | Agent 工具层（22 工具、标注检索、复核、删除确认） | 探测需要 | **42/42** |
+| `./scripts/smoke_tools.py` | Agent 工具层（24 工具、标注检索、复核、删除确认） | 探测需要 | **42/42** |
 | `./scripts/smoke_agent.py` | Agent 编排循环（假 provider，不联网） | 否 | **35/35** |
 | `./scripts/smoke_vision.py` | 视觉服务：embedding 打分 / 命名 / 查验 / 描述 | **是（A6000）** | 新增 |
 | `./scripts/smoke_memory.py` | Mem0：add/search/get_all/delete/reset（含 infer=True） | 否（本地 embedding） | **9/9** |
@@ -229,6 +235,11 @@ python scripts/bench_regression.py run --change "改了什么" --record
 
 输出：实例召回/精确率@0.5、像素 micro IoU、零检出率、复核命中率/召回率、
 人工修正率；按类别 / 数据集 / 总体汇总，并与 `benchmarks/baseline.json` 比较状态。
+2026-11-26 起新增报告字段（v1 门禁不变）：严重错误图、复核召回@10/20/30% 预算、
+thing/stuff 分组、边际精度（Δmatched/Δpred）、设备差异 warning、
+复核策略版本；`--rescore-clip` 可选补 clip 分，`--require-same-device` 要求
+baseline 与本次 GPU/dtype 一致。状态判定仍用原来的 tolerances；复核策略版本
+不一致时复核召回不参与判定。
 
 初始纯 SAM3 基线（2026-11-25）：实例召回 **0.617**、精确率 0.381、像素 IoU 0.957、
 零检出率 0.016、复核命中率 0.316、复核召回率 **0.083**、人工修正率 0.915。

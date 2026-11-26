@@ -208,13 +208,28 @@ SAM 交互：
 用户消息 → POST /api/agent/sessions/{id}/messages
   → loop 召回 Mem0 记忆 + 拼系统提示词
   → DeepSeek 选择工具
-  → 顺序执行工具（folder_stats / probe_prompt / inspect_image / ...）
+  → 顺序执行工具（folder_stats / probe_prompt / compare_tiling / recommend_params / ...）
+       probe 的 threshold_scan 只做分数后过滤，不额外跑模型；
+       compare_tiling 用同一批图开/关各跑一次，由 plan_policy 给确定性建议；
   → 若 create_task / create_comparison / delete_annotations / ask_human：
        写 pending，会话挂起 awaiting_confirm
+        create_task 会把最近一次 probe 的复核校准值写入 verification.review
   → 用户确认 POST /confirm
   → 真正建任务 / 删除 / 继续
   → 回复用户；后台写入 Mem0
 ```
+
+复核信号（api/internal.py → services/review_signals.py）：
+```text
+worker 回传 detections
+  → gray：score < probe 的灰区分位（不是 score < task threshold）
+  → tiny：框短边 < probe 框分位 / 图像短边比例
+  → zero：仅当 probe 的 expected_absence_rate < verify.zero_suspicious_absence_rate
+  → clip_low：可选 rescore_clip 补分后统计
+  → review_score >= verify.review_score_threshold 才入队
+```
+`services/clip_review.py` 的 `POST /api/tasks/{id}/rescore_clip` 是显式补分，
+Vision 不可用时不改数据；`reopen=False` 不重开已处理项。
 
 ### 4.5 固定回归评测（v1）
 
@@ -232,9 +247,13 @@ run（每次改动）
          confidence/tiling/precision/prompt）→ POST /confirm
   → worker 执行单类任务 → 复核项按 task_id 过滤
   → bench_metrics：实例匹配 / 像素 IoU / 零检出 / 复核命中/召回 / 修正率
+       + 严重错误图 / 复核召回@预算 / thing-stuff 分组 / 边际精度
   → data/benchmarks/<run_id>/（metrics/per_image/report/agent transcript）
   → 与 benchmarks/baseline.json 比较 → 状态（improved/mixed/ok/regression）
+       review_policy_version 不一致时复核召回不参与状态判定；
+       GPU/dtype 不一致写 device_mismatch warning
   → 追加 docs/spec/benchmarks.md；中断后用 --reuse-project --skip-existing 续跑
+  → reevaluate 用同一个 write_run 重写四份产物，避免状态不一致
 
 baseline（仅第一次）
   → 同样的 8 个单类任务，但直接 POST /api/projects/{id}/tasks，不经过 Agent

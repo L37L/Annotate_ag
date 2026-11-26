@@ -28,6 +28,23 @@
 **人工修正率是最粗的上限估算**：它假设人只做「补、删、微调」三类动作，且把语义 GT 的
 连通域近似成实例。它不衡量画错类别的额外成本，也不考虑多类共用一个目标的合并。
 
+### 1.1 新增报告（v1 门禁不变）
+
+2026-11-26 起增加以下**报告字段**，`tolerances` 和状态判定保持 v1 不变；
+它们的作用是让下一次改动更容易判断，而不是立刻改变结论：
+
+| 字段 | 口径 | 用途 |
+|---|---|---|
+| 严重错误图 | `add+delete+adjust >= max(error_min_instances, ceil(error_min_fraction×GT))` | 过滤 GT 碎片造成的“每图必错”，让复核召回有可比性 |
+| 复核召回@预算 | 每任务按复核分排序，取 top 10%/20%/30% 图片 | 固定人工预算下比较队列质量，避免“多 flag 就赢” |
+| thing / stuff 分组 | 类别配置 `kind: thing/stuff`；水为 stuff | thing 看实例指标，stuff 主要看像素 IoU |
+| 边际精度 | `Δmatched / Δpred` | 直接回答“多出来的检出值不值得”；本次 agent run 为 5.8% |
+| 设备差异 | baseline 与本次的 GPU/dtype 不同时写 `device_mismatch` | 避免把跨设备差异当成模型差异 |
+| 状态产物一致 | `write_run` 统一写 metrics/per_image/report/run 四份 | 避免 run.json 与 metrics.json 状态不一致 |
+
+复核策略变更后，旧的 `benchmarks/baseline.json` 没有 `review_policy_version`，
+因此 `review_recall` 不参与状态判定，并在报告里写 warning；其他 v1 门禁不变。
+
 ---
 
 ## 2. 固定回归集
@@ -250,3 +267,22 @@ Agent 候选约 1–1.5 小时。结果在 `data/benchmarks/<run_id>/`，项目�
   切到 2080 Ti fp16，跨设备比较要把这个差异算进去，最好的做法是同一设备重跑一次。
 - **旧 Cityscapes 人工评测（2026-10-27，6 图/125 实例 micro IoU 0.8678）** 是
   人工辅助标注流程的历史结果，不是本回归基线；旧评测项目已在回归集建立时清理。
+
+---
+
+## 8. 非过拟合协议（2026-11-26 起）
+
+回归集只做**最终验收**，不参与选参。任何阈值/策略都必须满足：
+
+1. 代码里没有按类别名/数据集名的分支或阈值表；
+2. per-task 参数只能来自该任务自己的 `probe_prompt` 统计（零检出率、分数分位、
+   框尺寸分位、threshold_scan）；全局默认值集中在 `agent.plan_policy` 和
+   `verify.*`，并有 `policy_version`；
+3. 需要调整全局默认值时，使用与 `benchmarks/regression_v1.json` **不重叠**的
+   calibration split（同数据集另抽图）；调完冻结代码，再在 regression_v1 上跑一次；
+4. 如果某个改动只在 regression_v1 变好、calibration split 不变好，则拒绝；
+5. `ablate`/`run` 记录 `config_sha1`、`manifest_sha1`、`git.diff_sha1` 和
+   `review_policy_version`；跨设备比较写 `device_mismatch` warning。
+
+配套工具：`scripts/bench_regression.py` 的 `--rescore-clip`、`--require-same-device`；
+`scripts/bench_metrics.py` 的 `review_metrics_at_budget` / `marginal_precision`。
