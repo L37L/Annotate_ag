@@ -26,6 +26,9 @@ class AnnotationIn(BaseModel):
     source: str = "manual"
     model: str = ""
     prompt: str = ""
+    import_id: str | None = None
+    external_id: str | None = None
+    external_class: str | None = None
 
 
 class ReplaceIn(BaseModel):
@@ -89,57 +92,62 @@ def replace_annotations(image_id: int, body: ReplaceIn) -> dict:
     if img is None:
         raise HTTPException(status_code=404, detail="图片不存在")
 
-    # 内容指纹优先；expected_version 保留给旧客户端
-    current_fp = repo.annotations_fingerprint(image_id)
-    if body.expected_fingerprint is not None and body.expected_fingerprint != current_fp:
-        raise HTTPException(
-            status_code=409,
-            detail="标注已被其他操作修改（任务/Agent/另一个窗口）。"
-                   "请重新加载本图后再保存，避免覆盖新结果。",
-        )
-    if body.expected_version is not None:
-        current = repo.list_annotations(image_id)
-        current_max = max((a["version"] for a in current), default=0)
-        if current_max != body.expected_version:
+    # 与 adopt/worker 回写互斥：否则「指纹检查 → 整图重写」之间插入的
+    # 采用标注可能被这次保存顺手软删。
+    with repo.locked_image(img["project_id"], image_id):
+        # 内容指纹优先；expected_version 保留给旧客户端
+        current_fp = repo.annotations_fingerprint(image_id)
+        if body.expected_fingerprint is not None and body.expected_fingerprint != current_fp:
             raise HTTPException(
                 status_code=409,
-                detail=f"标注已被其他操作修改（期望版本 {body.expected_version}，"
-                       f"当前 {current_max}）。请重新加载后再保存。",
+                detail="标注已被其他操作修改（任务/Agent/另一个窗口）。"
+                       "请重新加载本图后再保存，避免覆盖新结果。",
             )
+        if body.expected_version is not None:
+            current = repo.list_annotations(image_id)
+            current_max = max((a["version"] for a in current), default=0)
+            if current_max != body.expected_version:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"标注已被其他操作修改（期望版本 {body.expected_version}，"
+                           f"当前 {current_max}）。请重新加载后再保存。",
+                )
 
-    valid_classes = {c["id"] for c in repo.list_classes(img["project_id"])}
-    items = []
-    for a in body.annotations:
-        if a.class_id not in valid_classes:
-            raise HTTPException(
-                status_code=400,
-                detail=f"标注引用了不属于本项目的类别 id={a.class_id}",
-            )
-        if len(a.bbox) < 4:
-            raise HTTPException(status_code=400, detail="bbox 需要 4 个数值")
-        items.append({
-            "class_id": a.class_id, "bbox": a.bbox, "polygon": a.polygon,
-            "mask_index": a.mask_index, "area": a.area, "score": a.score,
-            "clip_score": a.clip_score, "source": a.source,
-            "model": a.model, "prompt": a.prompt,
-        })
+        valid_classes = {c["id"] for c in repo.list_classes(img["project_id"])}
+        items = []
+        for a in body.annotations:
+            if a.class_id not in valid_classes:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"标注引用了不属于本项目的类别 id={a.class_id}",
+                )
+            if len(a.bbox) < 4:
+                raise HTTPException(status_code=400, detail="bbox 需要 4 个数值")
+            items.append({
+                "class_id": a.class_id, "bbox": a.bbox, "polygon": a.polygon,
+                "mask_index": a.mask_index, "area": a.area, "score": a.score,
+                "clip_score": a.clip_score, "source": a.source,
+                "model": a.model, "prompt": a.prompt,
+                "import_id": a.import_id, "external_id": a.external_id,
+                "external_class": a.external_class,
+            })
 
-    # 内容完全没变：不软删重建、不重写 mask、不清复核队列
-    if repo.annotations_equal(image_id, items):
+        # 内容完全没变：不软删重建、不重写 mask、不清复核队列
+        if repo.annotations_equal(image_id, items):
+            return {
+                "ok": True, "count": len(items), "unchanged": True,
+                "fingerprint": current_fp,
+            }
+
+        n = repo.replace_annotations(image_id, items)
+
+        # 只有真的改动了标注，才把这张图的待复核项标为已修正
+        repo.resolve_pending_reviews(image_id)
+
         return {
-            "ok": True, "count": len(items), "unchanged": True,
-            "fingerprint": current_fp,
+            "ok": True, "count": n, "unchanged": False,
+            "fingerprint": repo.annotations_fingerprint(image_id),
         }
-
-    n = repo.replace_annotations(image_id, items)
-
-    # 只有真的改动了标注，才把这张图的待复核项标为已修正
-    repo.resolve_pending_reviews(image_id)
-
-    return {
-        "ok": True, "count": n, "unchanged": False,
-        "fingerprint": repo.annotations_fingerprint(image_id),
-    }
 
 
 @router.patch("/annotations/{annotation_id}")

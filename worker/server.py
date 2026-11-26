@@ -325,7 +325,7 @@ def load(req: LoadRequest) -> dict[str, Any]:
     try:
         adapter = rt.get(req.name)
     except device_utils.DeviceError as exc:
-        raise HTTPException(status_code=507, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"加载失败: {exc}") from exc
     return {"ok": True, "name": req.name, "seconds": round(time.time() - t0, 2),
@@ -380,9 +380,9 @@ def annotate(req: AnnotateRequest) -> dict[str, Any]:
                 nms_iou=req.nms_iou,
             )
     except OutOfVram as exc:
-        raise HTTPException(status_code=507, detail=f"显存不足: {exc}") from exc
+        raise HTTPException(status_code=503, detail=f"GPU 显存不足（不是磁盘空间）: {exc}") from exc
     except device_utils.DeviceError as exc:
-        raise HTTPException(status_code=507, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     records, rles = serialize_detections(
         dets, width=width, height=height,
@@ -456,7 +456,7 @@ def refine(req: RefineRequest) -> dict[str, Any]:
                 cache_key=req.image_path,
             )
     except OutOfVram as exc:
-        raise HTTPException(status_code=507, detail=f"显存不足: {exc}") from exc
+        raise HTTPException(status_code=503, detail=f"GPU 显存不足（不是磁盘空间）: {exc}") from exc
 
     # 交互式提示也可能一次召回多个重叠实例，按与批量一致的规则去重/合并
     dets = nms(

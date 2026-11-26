@@ -22,6 +22,7 @@ from typing import Any
 
 import httpx
 
+from .. import db
 from ..config import get_config
 from ..services import repository as repo
 from ..services import storage
@@ -90,12 +91,14 @@ _TOOL_ORDER = (
     "list_zero_detection_images",
     "list_tasks",
     "get_task_status",
+    "list_imports",
     "analyze_annotations",
     "dedupe_annotations",
     "list_review_queue",
     "flag_for_review",
     "delete_annotations",
     "create_task",
+    "create_comparison",
     "export_dataset",
     "ask_human",
 )
@@ -280,6 +283,13 @@ def tool_schemas() -> list[dict[str, Any]]:
             required=["task_id"],
         ),
         tool_schema(
+            "list_imports",
+            "列出项目已导入的数据集标签批次与覆盖类别。"
+            "当用户说「检查这批已有标注」「和原来的标签对比」「看看有没有漏标」时，"
+            "先用它确认存在 active 导入批次以及参与对比的类别名。",
+            {"limit": {"type": "integer", "description": "最多返回几个批次，默认 10"}},
+        ),
+        tool_schema(
             "analyze_annotations",
             "对项目或某个任务的标注做**只读**质量检查：重复/嵌套标注、贴边目标、"
             "极小目标、低置信标注各有多少，以及重复簇的保留/可删建议。"
@@ -405,6 +415,39 @@ def tool_schemas() -> list[dict[str, Any]]:
             required=["prompt", "class_name"],
         ),
         tool_schema(
+            "create_comparison",
+            "生成一张「对比任务」确认卡片：以已导入标签为 baseline，用 SAM3 重新推理，"
+            "结果只写候选，不覆盖原标注。用户确认后才真正创建；任务结束后差异会进入"
+            "**现有复核队列**，由用户逐实例选择采用新/保留原/两者都留。"
+            "仅在项目有 active 导入批次时可用；类别必须是项目已有类别。",
+            {
+                "class_names": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "参与对比的类别名（项目已有类别，可用中文名/英文名/同义词）",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "英文提示词；留空用第一个类别的英文名",
+                },
+                "confidence": {"type": "number", "description": "置信度阈值，默认 0.35"},
+                "tiling": {"type": "boolean", "description": "是否启用分块放大"},
+                "precision": {
+                    "type": "string",
+                    "enum": ["fast", "standard", "precise"],
+                    "description": "默认 standard；precise 更贴合但更慢",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["baseline", "all"],
+                    "description": "baseline=只对比导入批次图片（默认）；all=全项目",
+                },
+                "match_iou": {"type": "number", "description": "匹配阈值，默认 0.5"},
+                "unchanged_iou": {"type": "number", "description": "视为未变化阈值，默认 0.8"},
+                "import_id": {"type": "string", "description": "指定导入批次；留空用最新 active 批次"},
+            },
+            required=["class_names"],
+        ),
+        tool_schema(
             "export_dataset",
             "把当前项目的标注导出成数据集。",
             {
@@ -467,12 +510,14 @@ class ToolRegistry:
             "list_zero_detection_images": self._list_zero_detection_images,
             "list_tasks": self._list_tasks,
             "get_task_status": self._get_task_status,
+            "list_imports": self._list_imports,
             "analyze_annotations": self._analyze_annotations,
             "dedupe_annotations": self._dedupe_annotations,
             "list_review_queue": self._list_review_queue,
             "flag_for_review": self._flag_for_review,
             "delete_annotations": self._delete_annotations,
             "create_task": self._create_task,
+            "create_comparison": self._create_comparison,
             "export_dataset": self._export_dataset,
             "ask_human": self._ask_human,
         }
@@ -618,6 +663,50 @@ class ToolRegistry:
             return task_service.summarize(task_id)
         except task_service.TaskError as exc:
             raise ToolError(str(exc)) from exc
+
+    def _list_imports(self, limit: int = 10) -> dict[str, Any]:
+        """列出导入批次及每个批次覆盖的类别，供对比任务选类别。"""
+        from ..services import import_store
+
+        active = import_store.get_active_import(self.ctx.project_id)
+        rows = import_store.list_imports(
+            self.ctx.project_id, limit=max(1, min(int(limit), 50)),
+        )
+        out = []
+        for imp in rows:
+            class_rows = db.query_all(
+                "SELECT c.id, c.name, c.name_en, COUNT(a.id) AS n "
+                "FROM annotation a JOIN class_label c ON c.id = a.class_id "
+                "WHERE a.import_id = ? AND a.deleted_at IS NULL "
+                "GROUP BY c.id ORDER BY n DESC",
+                (imp["id"],),
+            )
+            out.append({
+                "id": imp["id"],
+                "name": imp.get("name", ""),
+                "format": imp.get("format", ""),
+                "state": imp.get("state", ""),
+                "image_count": len(import_store.list_import_image_ids(imp["id"])),
+                "classes": [
+                    {"id": int(r["id"]), "name": r["name"],
+                     "name_en": r["name_en"], "count": int(r["n"])}
+                    for r in class_rows
+                ],
+            })
+        return {
+            "active_import_id": active["id"] if active else None,
+            "imports": out,
+            "project_classes": [
+                {"id": int(c["id"]), "name": c["name"], "name_en": c["name_en"]}
+                for c in repo.list_classes(self.ctx.project_id)
+            ],
+            "note": (
+                "有 active 导入批次时，可用 create_comparison 发起「原标签 vs 新推理」对比；"
+                "对比结果统一进入复核队列。"
+                if active else
+                "项目还没有 active 导入批次。需要先让用户在「导入标签」里导入已有标签。"
+            ),
+        }
 
     def _analyze_annotations(
         self,
@@ -1358,6 +1447,134 @@ class ToolRegistry:
             "preview": preview,
             "note": "已生成计划，等待用户确认。请把要处理多少张图、用什么提示词和阈值"
                     "清楚地告诉用户，并提醒他查看探测拼图。",
+        }
+
+    def _create_comparison(
+        self,
+        class_names: list[str],
+        prompt: str = "",
+        confidence: float = 0.35,
+        tiling: bool = False,
+        precision: str = "standard",
+        scope: str = "baseline",
+        match_iou: float = 0.5,
+        unchanged_iou: float = 0.8,
+        import_id: str = "",
+    ) -> dict[str, Any]:
+        """生成对比任务确认卡片；真正创建由 loop 在用户确认后完成。
+
+        对比任务与普通任务的用户流程一致：对话 → 确认 → worker 推理 → 复核队列。
+        区别只在于结果写候选表，复核页逐实例显示原标注/新推理的差异。
+        """
+        from ..schemas import TaskSpec
+        from ..services import import_store
+
+        if scope not in ("baseline", "all"):
+            raise ToolError("scope 只能是 baseline 或 all")
+        if not (0.0 <= float(match_iou) <= float(unchanged_iou) <= 1.0):
+            raise ToolError("阈值必须满足 0 <= match_iou <= unchanged_iou <= 1")
+
+        if import_id:
+            imp = import_store.get_import(import_id)
+            if imp is None or imp["project_id"] != self.ctx.project_id:
+                raise ToolError(f"导入批次不存在：{import_id}")
+            if imp["state"] != "active":
+                raise ToolError(f"导入批次不是 active（当前 {imp['state']}）")
+        else:
+            imp = import_store.get_active_import(self.ctx.project_id)
+            if imp is None:
+                raise ToolError(
+                    "项目还没有 active 的导入标签批次。请先让用户在「导入标签」里"
+                    "导入 COCO/YOLO 标签，再进行对比。"
+                )
+
+        classes = repo.list_classes(self.ctx.project_id)
+        index: dict[str, dict[str, Any]] = {}
+        for c in classes:
+            for name in (c.get("name"), c.get("name_en"),
+                         *(c.get("synonyms_json") or [])):
+                key = str(name or "").strip().casefold()
+                if key:
+                    index.setdefault(key, c)
+
+        wanted: list[dict[str, Any]] = []
+        missing: list[str] = []
+        for raw in class_names or []:
+            name = str(raw or "").strip()
+            c = index.get(name.casefold())
+            if c is None:
+                missing.append(name)
+            elif int(c["id"]) not in {int(x["id"]) for x in wanted}:
+                wanted.append(c)
+        if missing:
+            available = "、".join(c["name"] for c in classes) or "（项目还没有类别）"
+            raise ToolError(
+                f"这些类别不在项目里：{missing}；可用类别：{available}。"
+                "对比只能使用项目已有类别。"
+            )
+        if not wanted:
+            raise ToolError("至少选择一个参与对比的类别")
+
+        base_prompt = prompt.strip() or str(
+            wanted[0].get("name_en") or wanted[0]["name"]
+        )
+        spec = {
+            "intent": "annotate",
+            "project_id": self.ctx.project_id,
+            "classes": [{
+                "name": c["name"],
+                "name_en": c.get("name_en") or c["name"],
+                "synonyms_en": list(c.get("synonyms_json") or []),
+                "color": c.get("color") or "#22d3ee",
+            } for c in wanted],
+            "method": {
+                "type": "text_prompt",
+                "prompt": base_prompt,
+                "confidence": float(confidence),
+                "tiling": {"enabled": bool(tiling)},
+                "precision": precision if precision in
+                ("fast", "standard", "precise") else "standard",
+            },
+            "granularity": "mask+polygon",
+            "verification": {"enabled": True, "level": "basic"},
+        }
+        try:
+            validated = TaskSpec.model_validate(spec)
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(f"对比任务参数不合法：{exc}") from exc
+
+        if scope == "baseline":
+            image_count = len(import_store.list_import_image_ids(imp["id"]))
+        else:
+            image_count = repo.count_images(self.ctx.project_id)
+
+        comparison = {
+            "import_id": imp["id"],
+            "class_ids": [int(c["id"]) for c in wanted],
+            "scope": scope,
+            "match_iou": float(match_iou),
+            "unchanged_iou": float(unchanged_iou),
+            "name": "、".join(str(c["name"]) for c in wanted) + " · 标签对比",
+        }
+        return {
+            "needs_confirmation": True,
+            "action": "create_task",
+            "comparison": comparison,
+            "spec": spec,
+            "preview": {
+                "summary": validated.summary(),
+                "image_count": image_count,
+                "estimated_minutes": _estimate_minutes(image_count),
+                "import_id": imp["id"],
+                "import_name": imp.get("name", ""),
+                "scope": scope,
+                "match_iou": float(match_iou),
+                "unchanged_iou": float(unchanged_iou),
+                "classes": [c["name"] for c in wanted],
+            },
+            "note": "这是对比任务：重新推理的结果只写候选，不覆盖原标注。"
+                    "确认并跑完后，请让用户去**复核队列**逐实例选择"
+                    "「采用新 / 保留原 / 两者都留」；没有独立的对比页面。",
         }
 
     def _export_dataset(self, format: str, split_mode: str = "none",

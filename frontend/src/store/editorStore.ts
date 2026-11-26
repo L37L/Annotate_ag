@@ -143,6 +143,9 @@ export const useEditor = create<EditorState>((set, get) => ({
           maskIndex: a.mask_index,
           score: a.score,
           source: a.source,
+          importId: a.import_id ?? null,
+          externalId: a.external_id ?? null,
+          externalClass: a.external_class ?? null,
           version: a.version,
           dirty: false,
         })),
@@ -338,14 +341,19 @@ export const useEditor = create<EditorState>((set, get) => ({
           polygon: a.polygon,
           mask_index: a.maskIndex,
           score: a.score,
-          // 只把「真正被用户改过」的 auto/verified 降级为 edited。
+          import_id: a.importId ?? null,
+          external_id: a.externalId ?? null,
+          external_class: a.externalClass ?? null,
+          // 只把「真正被用户改过」的 auto/verified/imported 降级为 edited。
           // 没动过的保持原来源，避免一次保存把整图的来源统计洗成 manual。
           source:
             a.source === 'auto'
               ? (a.dirty ? 'edited' : 'auto')
               : a.source === 'verified'
                 ? (a.dirty ? 'edited' : 'verified')
-                : a.source,
+                : a.source === 'imported'
+                  ? (a.dirty ? 'edited' : 'imported')
+                  : a.source,
         })),
         expected_fingerprint: fingerprint || null,
       })

@@ -91,13 +91,23 @@ def main() -> int:
         return 1
 
     if projects:
-        pid = projects[0]["id"]
+        # 优先选有图片的项目：没有图片时后面 3 个画布相关检查会被跳过，
+        # 导致通过项数随项目顺序变化，不利于回归对比。
+        pid = next(
+            (
+                p["id"] for p in projects
+                if sum((p.get("image_counts") or {}).values()) > 0
+            ),
+            projects[0]["id"],
+        )
         endpoints = [
             (f"/api/projects/{pid}", "项目详情"),
             (f"/api/projects/{pid}/classes", "类别列表"),
             (f"/api/projects/{pid}/images?limit=5", "图片列表"),
             (f"/api/projects/{pid}/tasks", "任务列表"),
             (f"/api/projects/{pid}/review?limit=5", "复核队列（新增）"),
+            (f"/api/projects/{pid}/imports", "导入批次列表（v2）"),
+            (f"/api/projects/{pid}/comparisons", "对比任务列表（v2）"),
             (f"/api/projects/{pid}/agent/sessions", "Agent 会话列表"),
             ("/api/agent/health", "Agent 健康检查"),
             ("/api/exports", "导出记录"),

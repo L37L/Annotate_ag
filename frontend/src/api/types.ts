@@ -9,8 +9,9 @@ export type ImageStatus =
   | 'verified'    // 人工确认无误
   | 'needs_review'// 需要复核
   | 'empty'       // 跑过但没有检出
+  | 'imported'    // 从数据集已有标签导入
 
-export type AnnotationSource = 'auto' | 'manual' | 'edited' | 'verified'
+export type AnnotationSource = 'auto' | 'manual' | 'edited' | 'verified' | 'imported'
 
 export interface ClassLabel {
   id: number
@@ -70,6 +71,10 @@ export interface Annotation {
   clip_score: number
   source: AnnotationSource
   version: number
+  /** 导入批次/源标注 id（v2） */
+  import_id?: string | null
+  external_id?: string | null
+  external_class?: string | null
   /** 后端附带的展示字段 */
   class_name?: string
   color?: string
@@ -91,6 +96,9 @@ export interface EditAnnotation {
   maskIndex: number
   score: number
   source: AnnotationSource
+  importId?: string | null
+  externalId?: string | null
+  externalClass?: string | null
   /** 后端标注版本（新画的没有） */
   version?: number
   /** 本次加载后被用户改过；保存时据此决定 auto/verified 是否降级为 edited */
@@ -184,6 +192,8 @@ export interface Task {
   name: string
   /** 后端返回的任务说明书（TaskSpec），用于判断全量/小批量 */
   spec_json?: Record<string, unknown>
+  /** 对比任务：非空表示结果写候选、复核页逐实例处理 */
+  comparison_id?: string | null
   state: 'pending' | 'running' | 'done' | 'partial' | 'failed' | 'cancelled'
   total: number
   done: number
@@ -223,8 +233,8 @@ export interface TaskImagesResponse {
 export interface TaskSummary {
   task_id: string
   task_name?: string
-  /** 实际处理张数少于项目总图数时是 batch；否则 full */
-  task_kind: 'batch' | 'full'
+  /** 实际处理张数少于项目总图数时是 batch；否则 full；对比任务是 comparison */
+  task_kind: 'batch' | 'full' | 'comparison'
   image_limit: number | null
   project_image_count: number
   state: Task['state']
@@ -237,6 +247,13 @@ export interface TaskSummary {
   failure_reasons: Record<string, number>
   results: TaskResultStats
   elapsed_seconds: number | null
+  /** 对比任务才有：差异统计与待处理数 */
+  comparison?: {
+    id: string
+    state: string
+    stats: ComparisonStats
+    pending: number
+  }
 }
 
 /** 探测返回的统计量。**这些数字是给模型看的**（模型看不到图）。 */
@@ -267,11 +284,25 @@ export interface AgentPending {
   question?: string
   options?: string[]
   spec?: Record<string, unknown>
+  /** 对比任务计划：存在时确认后创建 comparison，而不是普通标注任务 */
+  comparison?: {
+    import_id: string
+    class_ids: number[]
+    scope: 'baseline' | 'all'
+    match_iou: number
+    unchanged_iou: number
+    name: string
+  }
   preview?: {
     summary?: Record<string, unknown>
     image_count?: number
     estimated_minutes?: number
     image_count_error?: string
+    import_name?: string
+    scope?: 'baseline' | 'all'
+    match_iou?: number
+    unchanged_iou?: number
+    classes?: string[]
   }
   /** 删除确认卡片：待删除的标注预览（后端字段名为 annotations） */
   annotations?: {
@@ -369,10 +400,167 @@ export interface ReviewItem {
   task_id: string | null
   reason: string
   score: number
-  signals_json: Record<string, number | string | null>
+  signals_json: Record<string, unknown>
   state: 'pending' | 'accepted' | 'fixed' | 'ignored'
   rel_path: string
   width: number
   height: number
   thumb_path: string
+}
+
+// --------------------------------------------------------------------------- //
+// v2：导入已有标签 + 对比复核
+// --------------------------------------------------------------------------- //
+
+export type ImportFormat =
+  | 'auto'
+  | 'coco'
+  | 'yolo'
+  | 'yolo-detect'
+  | 'yolo-segment'
+
+export interface ImportClassRow {
+  key: string
+  name: string
+  count: number
+  suggested_class_id: number | null
+}
+
+export interface ImportPreview {
+  format: string
+  path: string
+  images_matched: number
+  images_with_annotations: number
+  images_without_annotations: number
+  annotations: number
+  classes: ImportClassRow[]
+  splits: Record<string, number>
+  skipped: Record<string, number>
+  warnings: string[]
+  existing_import: {
+    id: string
+    name: string
+    state: string
+    stats: Record<string, unknown>
+    annotation_count: number
+    image_count: number
+  } | null
+  max_annotations: number
+}
+
+export interface ImportBatch {
+  id: string
+  project_id: string
+  name: string
+  format: string
+  source_path: string
+  class_map_json: Record<string, unknown>
+  stats_json: Record<string, unknown>
+  state: 'importing' | 'activating' | 'active' | 'replaced' | 'deleted' | 'failed'
+  error: string
+  created_at: number
+  updated_at: number
+  annotation_count?: number
+  image_count?: number
+}
+
+export interface ComparisonStats {
+  by_type: Record<string, number>
+  by_state: Record<string, number>
+  pending: number
+  total: number
+  images: number
+}
+
+export interface Comparison {
+  id: string
+  project_id: string
+  import_id: string | null
+  task_id: string | null
+  name: string
+  baseline_kind: string
+  scope: 'baseline' | 'all'
+  class_ids_json: number[]
+  match_iou: number
+  unchanged_iou: number
+  state:
+    | 'created'
+    | 'running'
+    | 'ready'
+    | 'reviewing'
+    | 'closed'
+    | 'cancelled'
+    | 'failed'
+  stats?: ComparisonStats
+  error: string
+  created_at: number
+  updated_at: number
+  finished_at: number | null
+  task?: {
+    id: string
+    state: Task['state']
+    progress: { total: number; done: number; failed: number; running: number }
+  }
+}
+
+export interface ComparisonItemView {
+  item_id: number
+  diff_type: 'unchanged' | 'modified' | 'class_changed' | 'added' | 'missing'
+  iou: number
+  iou_kind: string
+  state:
+    | 'pending'
+    | 'adopting'
+    | 'unchanged'
+    | 'adopted'
+    | 'kept_original'
+    | 'kept_both'
+    | 'deleted_baseline'
+    | 'ignored'
+  baseline: {
+    annotation_id: number
+    class_id: number
+    class_name: string
+    color: string
+    bbox: number[]
+    polygon: number[][]
+    deleted: boolean
+    stale: boolean
+  } | null
+  candidate: {
+    candidate_id: number
+    class_id: number
+    class_name: string
+    color: string
+    bbox: number[]
+    polygon: number[][]
+    score: number
+  } | null
+}
+
+export interface ComparisonImageDetail {
+  comparison: Comparison
+  image: { id: number; rel_path: string; width: number; height: number }
+  items: ComparisonItemView[]
+  pending_count: number
+  stale: boolean
+}
+
+/** 单条逐实例决策的返回：不再需要二次拉整页详情。 */
+export interface ComparisonResolveResult {
+  ok: boolean
+  state: ComparisonItemView['state']
+  pending: number
+  comparison: Comparison
+  counts?: Record<string, number>
+  review_resolved: boolean
+}
+
+/** 本图批量决策的返回。 */
+export interface ComparisonResolveAllResult {
+  results: { item_id: number; state: string; error?: string }[]
+  pending: number
+  comparison: Comparison
+  counts?: Record<string, number>
+  review_resolved: boolean
 }

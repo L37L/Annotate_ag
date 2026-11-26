@@ -110,24 +110,56 @@ def to_coco(rle: dict, compressed: bool = False) -> dict:
     return {"size": encoded["size"], "counts": encoded["counts"].decode("utf-8")}
 
 
+def decode_compressed_counts(raw: str) -> list[int]:
+    """解码 COCO 压缩 RLE 的 counts 字符串（纯 Python，不依赖 pycocotools）。
+
+    编码规则：每个值按 6-bit 分组，低 5 位是数据、0x20 表示还有下一组；
+    0x10 是符号位。第一个之后的游程要加上「前两个之前那个」的累计值
+    （COCO 的 delta 编码）。顺序仍是 Fortran（先列后行）。
+    """
+    counts: list[int] = []
+    p = 0
+    n = len(raw)
+    while p < n:
+        x = 0
+        k = 0
+        more = True
+        while more:
+            c = ord(raw[p]) - 48
+            x |= (c & 0x1F) << (5 * k)
+            more = bool(c & 0x20)
+            p += 1
+            k += 1
+            if not more and (c & 0x10):
+                x |= -1 << (5 * k)
+            if p >= n and more:
+                raise ValueError("压缩 RLE 在分组中间结束")
+        if len(counts) > 2:
+            x += counts[-2]
+        counts.append(x)
+    return counts
+
+
 def from_coco(segm: dict) -> dict:
     """把 COCO annotation 的 segmentation 统一转成未压缩 RLE。
 
-    支持压缩 RLE / 未压缩 RLE / 多边形列表三种输入。
+    支持压缩 RLE / 未压缩 RLE；多边形列表需要尺寸，调用方先 rasterize。
     """
-    from pycocotools import mask as mask_util
-
     if isinstance(segm, list):
-        # 多边形列表（可能多段）：逐段光栅化后合并。需要尺寸才能光栅化，
-        # 因此调用方应先取到图像的 H/W。
         raise ValueError(
             "多边形输入的 segmentation 需要图像尺寸才能光栅化，"
             "请改用 polygons.polygon_to_rle(points, height, width)"
         )
-    if isinstance(segm.get("counts"), list):
-        return {"size": list(segm["size"]), "counts": list(segm["counts"])}
-    # 压缩 RLE
-    return encode(mask_util.decode(segm))
+    counts = segm.get("counts")
+    if isinstance(counts, list):
+        return {"size": list(segm["size"]), "counts": list(counts)}
+    if isinstance(counts, (bytes, bytearray)):
+        raw = counts.decode("ascii")
+    elif isinstance(counts, str):
+        raw = counts
+    else:
+        raise ValueError(f"不支持的 COCO RLE counts 类型：{type(counts)!r}")
+    return {"size": list(segm["size"]), "counts": decode_compressed_counts(raw)}
 
 
 def iou(rle_a: dict, rle_b: dict) -> float:

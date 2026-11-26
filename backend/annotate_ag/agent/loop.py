@@ -144,7 +144,9 @@ class AgentLoop:
             action = "ask_human"
 
         if action == "create_task":
-            result = self._resolve_create_task(approved, spec or pending.get("spec") or {})
+            result = self._resolve_create_task(
+                approved, spec or pending.get("spec") or {}, pending,
+            )
         elif action == "delete_annotations":
             result = self._resolve_delete_annotations(approved, pending)
         elif action == "ask_human":
@@ -177,6 +179,12 @@ class AgentLoop:
         if pending.get("action") == "delete_annotations":
             ids = pending.get("annotation_ids") or []
             return f"用户确认删除 {len(ids)} 条标注：{ids[:20]}"
+        if pending.get("comparison"):
+            comp = pending["comparison"]
+            return (
+                "用户确认了标签对比任务："
+                f"导入批次 {comp.get('import_id')}，类别 {comp.get('class_ids')}"
+            )
         effective = spec or pending.get("spec") or {}
         try:
             text = json.dumps(effective, ensure_ascii=False)
@@ -411,33 +419,71 @@ class AgentLoop:
     # 确认后的执行
     # ------------------------------------------------------------------ #
 
-    def _resolve_create_task(self, approved: bool, spec: dict) -> dict[str, Any]:
-        """用户点了确认（或拒绝）之后，真正建任务。"""
+    def _resolve_create_task(self, approved: bool, spec: dict,
+                             pending: dict[str, Any] | None = None) -> dict[str, Any]:
+        """用户点了确认（或拒绝）之后，真正建任务。
+
+        pending.comparison 非空时创建的是「导入标签 vs 新推理」对比任务；
+        对用户来说流程完全一样，差异只在结果进入复核队列逐实例处理。
+        """
         if not approved:
             return {"ok": True, "cancelled": True,
-                    "note": "用户取消了这次标注任务。可以询问他想调整什么。"}
+                    "note": "用户取消了这次任务。可以询问他想调整什么。"}
 
         from ..schemas import TaskSpec
         from ..services import tasks as task_service
 
+        comparison_args = (pending or {}).get("comparison") or None
         try:
             validated = TaskSpec.model_validate({**spec, "project_id": self.project_id})
-            task = task_service.create_annotation_task(
-                self.project_id, validated, name="Agent 创建的任务"
-            )
+            if comparison_args:
+                from ..services import comparison as comparison_service
+
+                comp = comparison_service.create_comparison(
+                    self.project_id,
+                    import_id=comparison_args.get("import_id"),
+                    name=str(comparison_args.get("name") or ""),
+                    scope=str(comparison_args.get("scope") or "baseline"),
+                    class_ids=[int(c) for c in comparison_args.get("class_ids") or []],
+                    spec=validated,
+                    match_iou=float(comparison_args.get("match_iou", 0.5)),
+                    unchanged_iou=float(comparison_args.get("unchanged_iou", 0.8)),
+                )
+                task_id = str(comp.get("task_id") or "")
+                total = int(db.query_scalar(
+                    "SELECT COUNT(*) FROM job WHERE task_id = ?", (task_id,), default=0,
+                ))
+                comparison_id = comp.get("id")
+            else:
+                task = task_service.create_annotation_task(
+                    self.project_id, validated, name="Agent 创建的任务"
+                )
+                task_id = task["id"]
+                total = int(task["total"])
+                comparison_id = None
         except Exception as exc:  # noqa: BLE001
             logger.exception("确认后建任务失败")
             return {"ok": False, "error": f"创建任务失败：{exc}"}
 
         # 记住已确认的 spec，后续工具（导出等）要用到
-        repo.update_session(self.session_id, spec=spec, task_id=task["id"])
-        db.emit_event("task_created", {"task_id": task["id"], "total": task["total"]},
-                      task_id=task["id"], session_id=self.session_id)
+        repo.update_session(self.session_id, spec=spec, task_id=task_id)
+        db.emit_event("task_created", {"task_id": task_id, "total": total},
+                      task_id=task_id, session_id=self.session_id)
 
+        if comparison_id:
+            return {
+                "ok": True,
+                "task_id": task_id,
+                "comparison_id": comparison_id,
+                "total": total,
+                "note": "对比任务已创建，worker 会自动认领。结果只写候选，不覆盖原标注；"
+                        "跑完后请让用户打开**复核队列**逐实例处理差异。"
+                        "没有独立的“对比复核”入口。",
+            }
         return {
             "ok": True,
-            "task_id": task["id"],
-            "total": task["total"],
+            "task_id": task_id,
+            "total": total,
             "note": "任务已创建，worker 会自动认领执行。用 get_task_status 查看进度。",
         }
 

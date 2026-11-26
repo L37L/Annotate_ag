@@ -5,7 +5,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { api, errorText } from '../api/client'
 import type { ClassLabel, ImageRow, Project, Task } from '../api/types'
@@ -13,9 +13,9 @@ import AgentPanel from '../components/AgentPanel'
 import AnnotationList from '../components/AnnotationList'
 import AnnotationCanvas from '../components/Canvas/AnnotationCanvas'
 import ClassPanel from '../components/ClassPanel'
+import ImportDialog from '../components/ImportDialog'
 import ErrorBoundary from '../components/ErrorBoundary'
 import ImageGrid from '../components/ImageGrid'
-import QualityDialog from '../components/QualityDialog'
 import SheetViewer from '../components/SheetViewer'
 import TaskProgress from '../components/TaskProgress'
 import { useEditor } from '../store/editorStore'
@@ -55,21 +55,32 @@ function readStoredBool(key: string, fallback: boolean): boolean {
   }
 }
 
+interface ComparisonDoneNotice {
+  name: string
+  adopted: number
+  kept: number
+  unchanged: number
+  ignored: number
+  deleted: number
+}
+
 export default function WorkspacePage() {
   const { projectId = '' } = useParams()
   const nav = useNavigate()
+  const location = useLocation()
   const [searchParams] = useSearchParams()
   const focusId = Number(searchParams.get('focus') || '') || null
   // ?task=xxx 时左侧网格切换为「某个小批量任务的图片批次」
   const batchTaskId = searchParams.get('task') || ''
 
+  const comparisonDone = (
+    location.state as { comparisonDone?: ComparisonDoneNotice } | null
+  )?.comparisonDone ?? null
+
   const [viewerUrl, setViewerUrl] = useState<string | null>(null)
-  const [showQuality, setShowQuality] = useState(false)
+  const [showImport, setShowImport] = useState(false)
   const [showGrid, setShowGrid] = useState(() =>
     readStoredBool('annotate.workspace.showGrid', true),
-  )
-  const [showCanvas, setShowCanvas] = useState(() =>
-    readStoredBool('annotate.workspace.showCanvas', true),
   )
 
   const [project, setProject] = useState<Project | null>(null)
@@ -107,11 +118,10 @@ export default function WorkspacePage() {
   useEffect(() => {
     try {
       localStorage.setItem('annotate.workspace.showGrid', showGrid ? '1' : '0')
-      localStorage.setItem('annotate.workspace.showCanvas', showCanvas ? '1' : '0')
     } catch {
       /* 忽略 */
     }
-  }, [showGrid, showCanvas])
+  }, [showGrid])
 
   useEffect(() => () => resizeCleanup.current?.(), [])
 
@@ -141,7 +151,7 @@ export default function WorkspacePage() {
     clampWidths()
     window.addEventListener('resize', clampWidths)
     return () => window.removeEventListener('resize', clampWidths)
-  }, [clampWidths, showGrid, showCanvas])
+  }, [clampWidths, showGrid])
 
   const startResize = (side: ResizeSide) => (e: ReactPointerEvent<HTMLDivElement>) => {
     e.preventDefault()
@@ -375,14 +385,19 @@ export default function WorkspacePage() {
   }, [images, imageId, pick, viewerUrl])
 
   const openSheet = useCallback((url: string) => {
-    setShowCanvas(true)
     setViewerUrl(url)
   }, [])
 
   const toggleGrid = () => setShowGrid((v) => !v)
-  const toggleCanvas = () => {
-    if (showCanvas) setViewerUrl(null)
-    setShowCanvas((v) => !v)
+
+  const saveBeforeDialog = async () => {
+    if (!useEditor.getState().dirty) return true
+    return useEditor.getState().save(false)
+  }
+
+  const openImport = async () => {
+    if (!(await saveBeforeDialog())) return
+    setShowImport(true)
   }
 
   const counts = project?.image_counts ?? {}
@@ -401,11 +416,8 @@ export default function WorkspacePage() {
           <button type="button" className="btn-ghost tiny" onClick={toggleGrid}>
             {showGrid ? '隐藏图库' : '显示图库'}
           </button>
-          <button type="button" className="btn-ghost tiny" onClick={toggleCanvas}>
-            {showCanvas ? '隐藏画布' : '显示画布'}
-          </button>
-          <button type="button" className="btn-ghost" onClick={() => setShowQuality(true)}>
-            检查重复
+          <button type="button" className="btn-ghost" onClick={() => void openImport()}>
+            导入标签
           </button>
           <Link className="btn-ghost" to={`/p/${projectId}/review`} onClick={guardLeave}>
             复核队列{reviewCount > 0 ? ` (${reviewCount})` : ''}
@@ -416,12 +428,15 @@ export default function WorkspacePage() {
         </div>
       </header>
 
-      {showQuality && (
-        <QualityDialog
+      {showImport && (
+        <ImportDialog
           projectId={projectId}
-          onClose={() => setShowQuality(false)}
-          onChanged={() => {
-            void loadProject()
+          classes={classes}
+          initialPath={project?.root_dir ?? ''}
+          onClose={() => setShowImport(false)}
+          onImported={async () => {
+            setShowImport(false)
+            await loadProject()
             void loadImages(true)
             if (!useEditor.getState().dirty) {
               void useEditor.getState().reload()
@@ -431,6 +446,25 @@ export default function WorkspacePage() {
       )}
 
       {error && <div className="err top-err">{error}</div>}
+
+      {comparisonDone && (
+        <div className="notice top-err compare-done">
+          <span>
+            对比「{comparisonDone.name}」已完成：采用新 {comparisonDone.adopted} 条，
+            保留原 {comparisonDone.kept} 条，一致 {comparisonDone.unchanged} 条，
+            忽略 {comparisonDone.ignored} 条
+            {comparisonDone.deleted > 0 ? `，删除原标注 ${comparisonDone.deleted} 条` : ''}。
+            工作台显示的是最终标注。
+          </span>
+          <button
+            type="button"
+            className="btn-ghost tiny"
+            onClick={() => nav(`${location.pathname}${location.search}`, { replace: true, state: null })}
+          >
+            知道了
+          </button>
+        </div>
+      )}
 
       <div className="workspace-body" ref={bodyRef}>
         {showGrid && (
@@ -463,6 +497,7 @@ export default function WorkspacePage() {
                   <option value="auto">自动标注 ({(counts.auto ?? 0)})</option>
                   <option value="manual">已改过 ({(counts.manual ?? 0)})</option>
                   <option value="verified">已确认 ({(counts.verified ?? 0)})</option>
+                  <option value="imported">导入 ({(counts.imported ?? 0)})</option>
                   <option value="needs_review">待复核 ({(counts.needs_review ?? 0)})</option>
                   <option value="empty">无检出 ({(counts.empty ?? 0)})</option>
                 </select>
@@ -482,7 +517,7 @@ export default function WorkspacePage() {
           </aside>
         )}
 
-        {showGrid && showCanvas && (
+        {showGrid && (
           <div
             className="splitter"
             role="separator"
@@ -493,30 +528,23 @@ export default function WorkspacePage() {
           />
         )}
 
-        {showCanvas && (
-          <main className="col-center">
-            <ErrorBoundary label="画布">
-              <AnnotationCanvas />
-            </ErrorBoundary>
-            {viewerUrl && (
-              <SheetViewer url={viewerUrl} onClose={() => setViewerUrl(null)} />
-            )}
-          </main>
-        )}
+        <main className="col-center">
+          <ErrorBoundary label="画布">
+            <AnnotationCanvas />
+          </ErrorBoundary>
+          {viewerUrl && (
+            <SheetViewer url={viewerUrl} onClose={() => setViewerUrl(null)} />
+          )}
+        </main>
 
-        {showCanvas && (
-          <div
-            className="splitter"
-            role="separator"
-            aria-label="调整标注/Agent 栏宽度"
-            onPointerDown={startResize('right')}
-          />
-        )}
+        <div
+          className="splitter"
+          role="separator"
+          aria-label="调整标注/Agent 栏宽度"
+          onPointerDown={startResize('right')}
+        />
 
-        <aside
-          className="col-right"
-          style={showCanvas ? { width: rightWidth } : { flex: '1 1 0' }}
-        >
+        <aside className="col-right" style={{ width: rightWidth }}>
           <div className="tabs">
             <button
               type="button"

@@ -46,6 +46,22 @@ def locked_masks(project_id: str, image_id: int):
         yield
 
 
+def image_write_lock(project_id: str, image_id: int) -> threading.RLock:
+    """图像级写锁：整图保存、worker 回写、导入激活、adopt 共用。
+
+    与 mask 锁是同一把 RLock。除了 mask 文件，还要覆盖
+    「读指纹 → 软删/重写 annotation」整个窗口，避免 adopt 插入的标注
+    被并发的整图保存顺手软删。
+    """
+    return mask_lock(project_id, image_id)
+
+
+@contextlib.contextmanager
+def locked_image(project_id: str, image_id: int):
+    with image_write_lock(project_id, image_id):
+        yield
+
+
 # --------------------------------------------------------------------------- #
 # 项目
 # --------------------------------------------------------------------------- #
@@ -108,7 +124,8 @@ def touch_project(project_id: str) -> None:
 # 类别
 # --------------------------------------------------------------------------- #
 
-def add_class(project_id: str, name: str, name_en: str = "", color: str = "#22d3ee",
+def add_class(project_id: str, name: str, name_en: str = "",
+              color: str | None = None,
               synonyms: Sequence[str] | None = None,
               order_index: int | None = None) -> dict[str, Any]:
     if order_index is None:
@@ -116,6 +133,10 @@ def add_class(project_id: str, name: str, name_en: str = "", color: str = "#22d3
             "SELECT COALESCE(MAX(order_index), -1) + 1 FROM class_label WHERE project_id = ?",
             (project_id,), default=0,
         )
+    if not color:
+        from ..utils.colors import color_for_name
+
+        color = color_for_name(name)
     cid = db.insert("class_label", {
         "project_id": project_id, "name": name, "name_en": name_en,
         "synonyms_json": json.dumps(list(synonyms or []), ensure_ascii=False),
@@ -160,6 +181,36 @@ def find_or_create_class(project_id: str, name: str, name_en: str = "") -> dict[
         if name in (c["synonyms_json"] or []):
             return c
     return add_class(project_id, name=name, name_en=name_en or "")
+
+
+def normalize_class_colors(project_id: str) -> int:
+    """修复重复/缺失的类别颜色，返回修改条数。
+
+    老版本导入时用数据库默认色，多个新类别会全是同一个青色；
+    这里只改“重复或为空”的颜色，不动用户自己设过的唯一颜色。
+    """
+    from ..utils.colors import PALETTE, next_color
+
+    classes = list_classes(project_id)
+    used: set[str] = set()
+    changed = 0
+    for c in classes:
+        color = str(c.get("color") or "").strip().lower()
+        if color and color in PALETTE and color not in used:
+            used.add(color)
+            continue
+        if not color:
+            color = next_color(used, str(c["name"]))
+        else:
+            # 非调色板颜色（用户自定义）只要不重复就保留
+            if color not in used:
+                used.add(color)
+                continue
+            color = next_color(used, str(c["name"]))
+        db.update("class_label", {"color": color}, "id = ?", (int(c["id"]),))
+        used.add(color)
+        changed += 1
+    return changed
 
 
 # --------------------------------------------------------------------------- #
@@ -272,6 +323,22 @@ def set_image_review_score(image_id: int, score: float) -> None:
 
 def set_image_thumbnail(image_id: int, thumb_path: str) -> None:
     db.update("image", {"thumb_path": thumb_path}, "id = ?", (image_id,))
+
+
+def set_image_thumbnails(items: Sequence[tuple[int, str]]) -> None:
+    """批量写缩略图路径。
+
+    预热每 50 张提交一次，而不是每张一个事务：数据盘是 FUSE 时，单条
+    UPDATE 的连接+提交开销就能到几百毫秒，逐张写会让预热拖上十几分钟，
+    还会长期占着写锁、阻塞删除/索引等前台操作。
+    """
+    if not items:
+        return
+    with db.transaction() as conn:
+        conn.executemany(
+            "UPDATE image SET thumb_path = ? WHERE id = ?",
+            [(str(path), int(image_id)) for image_id, path in items],
+        )
 
 
 def set_image_sha1(image_id: int, sha1: str) -> None:
@@ -463,6 +530,8 @@ def add_annotation(
     polygon: list | None = None, mask_index: int = -1, area: float = 0.0,
     score: float = 0.0, clip_score: float = 0.0, source: str = "auto",
     model: str = "", prompt: str = "",
+    import_id: str | None = None, external_id: str | None = None,
+    external_class: str | None = None, deleted_at: float | None = None,
 ) -> int:
     ts = db.now()
     x1, y1, x2, y2 = (float(v) for v in bbox[:4])
@@ -473,7 +542,10 @@ def add_annotation(
         "mask_index": int(mask_index), "area": float(area),
         "score": float(score), "clip_score": float(clip_score),
         "source": source, "model": model, "prompt": prompt,
-        "version": 1, "created_at": ts, "updated_at": ts,
+        "import_id": import_id, "external_id": external_id,
+        "external_class": external_class,
+        "version": 1, "deleted_at": deleted_at,
+        "created_at": ts, "updated_at": ts,
     })
 
 
@@ -489,7 +561,8 @@ def update_annotation(annotation_id: int, *, expected_version: int | None = None
     """
     allowed = {"class_id", "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2",
                "polygon_json", "mask_index", "area", "score", "clip_score",
-               "source", "model", "prompt", "deleted_at"}
+               "source", "model", "prompt", "deleted_at",
+               "import_id", "external_id", "external_class"}
     values = {k: v for k, v in fields.items() if k in allowed}
     if "polygon" in fields:
         values["polygon_json"] = json.dumps(fields["polygon"] or [], ensure_ascii=False)
@@ -620,6 +693,8 @@ def replace_annotations(image_id: int, items: Sequence[dict[str, Any]]) -> int:
             clip_score=float(it.get("clip_score", 0.0)),
             source=str(it.get("source", "manual")), model=str(it.get("model", "")),
             prompt=str(it.get("prompt", "")),
+            import_id=it.get("import_id"), external_id=it.get("external_id"),
+            external_class=it.get("external_class"),
         )
         n += 1
     # 有任何人工标注就标记为 manual
@@ -664,6 +739,29 @@ def _compact_masks(
 # --------------------------------------------------------------------------- #
 # Mask 文件（每张图一个 JSON，一次读全该图所有 mask）
 # --------------------------------------------------------------------------- #
+
+def compact_masks_for_image(project_id: str, image_id: int) -> int:
+    """按当前未删除标注重建 mask 文件，并同步更新 DB 里的 mask_index。
+
+    只用于导入替换/删除批次后的清理。不能裸调 `_compact_masks()`：
+    它只返回重映射后的 items，不负责更新数据库行。
+    """
+    with locked_image(project_id, image_id):
+        anns = list_annotations(image_id)
+        compacted = _compact_masks(image_id, anns)
+        # 按 id 写回当前下标；即使下标没变，UPDATE 也是幂等的。
+        updates = [
+            (int(it["mask_index"]), int(it["id"]))
+            for it in compacted if it.get("id") is not None
+        ]
+        if updates:
+            with db.transaction() as conn:
+                conn.executemany(
+                    "UPDATE annotation SET mask_index = ? WHERE id = ?",
+                    updates,
+                )
+        return len(updates)
+
 
 def read_masks(project_id: str, image_id: int) -> list[dict]:
     from .storage import mask_file
@@ -721,7 +819,8 @@ def load_annotation_masks(project_id: str, image_id: int,
 # --------------------------------------------------------------------------- #
 
 def create_task(project_id: str, spec: dict, name: str = "",
-                image_ids: Sequence[int] | None = None) -> dict[str, Any]:
+                image_ids: Sequence[int] | None = None,
+                comparison_id: str | None = None) -> dict[str, Any]:
     """建任务并把作业拆好（每张图一个 job）。"""
     tid = uuid.uuid4().hex[:12]
     ts = db.now()
@@ -730,6 +829,7 @@ def create_task(project_id: str, spec: dict, name: str = "",
         "id": tid, "project_id": project_id, "name": name,
         "spec_json": json.dumps(spec, ensure_ascii=False),
         "state": "pending", "total": len(ids), "created_at": ts,
+        "comparison_id": comparison_id,
     })
     if ids:
         with db.transaction() as conn:
@@ -762,7 +862,8 @@ def list_tasks(project_id: str | None = None, limit: int = 50) -> list[dict[str,
 
 
 def update_task(task_id: str, **fields: Any) -> None:
-    allowed = {"state", "total", "done", "failed", "error", "started_at", "finished_at"}
+    allowed = {"state", "total", "done", "failed", "error", "started_at", "finished_at",
+               "comparison_id"}
     values = {k: v for k, v in fields.items() if k in allowed}
     if "stats" in fields:
         values["stats_json"] = json.dumps(fields["stats"], ensure_ascii=False)
@@ -1054,6 +1155,7 @@ def upsert_vision_review(image_id: int, reason: str, score: float,
     """
     existing = db.query_one(
         "SELECT id FROM review_item WHERE image_id = ? AND state = 'pending' "
+        "AND COALESCE(json_extract(signals_json, '$.kind'), '') != 'comparison' "
         "ORDER BY id DESC LIMIT 1",
         (int(image_id),),
     )
@@ -1072,18 +1174,21 @@ def upsert_vision_review(image_id: int, reason: str, score: float,
 
 
 def list_review_items(project_id: str, *, state: str = "pending",
-                      limit: int = 200) -> list[dict[str, Any]]:
-    rows = db.query_all(
-        """
+                      limit: int = 200,
+                      task_id: str | None = None) -> list[dict[str, Any]]:
+    sql = """
         SELECT r.*, i.rel_path, i.abs_path, i.width, i.height, i.thumb_path
           FROM review_item r
           JOIN image i ON i.id = r.image_id
          WHERE i.project_id = ? AND r.state = ?
-         ORDER BY r.score DESC, r.id
-         LIMIT ?
-        """,
-        (project_id, state, limit),
-    )
+    """
+    params: list[Any] = [project_id, state]
+    if task_id:
+        sql += " AND r.task_id = ?"
+        params.append(task_id)
+    sql += " ORDER BY r.score DESC, r.id LIMIT ?"
+    params.append(int(limit))
+    rows = db.query_all(sql, params)
     return db.rows_to_dicts(rows, json_fields=["signals_json"])
 
 
@@ -1109,7 +1214,33 @@ def resolve_pending_reviews(image_id: int, state: str = "fixed") -> int:
     """
     return db.update(
         "review_item", {"state": state, "resolved_at": db.now()},
-        "image_id = ? AND state = 'pending'", (image_id,),
+        "image_id = ? AND state = 'pending' "
+        "AND COALESCE(json_extract(signals_json, '$.kind'), '') != 'comparison'",
+        (image_id,),
+    )
+
+
+def resolve_review_for_task(image_id: int, task_id: str, state: str) -> int:
+    """收尾某张图属于某个任务的复核项（对比任务用）。"""
+    return db.update(
+        "review_item",
+        {"state": state, "resolved_at": db.now()},
+        "image_id = ? AND task_id = ? AND state = 'pending'",
+        (int(image_id), task_id),
+    )
+
+
+def resolve_review_items_for_task(task_id: str, state: str = "accepted") -> int:
+    """收尾某个任务下所有仍未处理的复核项。
+
+    对比收尾时用：逐图处理已按 changed/accepted 写好，这里只兜底清理
+    没有对应差异图、但仍挂在任务上的 pending 项。
+    """
+    return db.update(
+        "review_item",
+        {"state": state, "resolved_at": db.now()},
+        "task_id = ? AND state = 'pending'",
+        (task_id,),
     )
 
 

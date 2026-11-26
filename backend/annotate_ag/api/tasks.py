@@ -118,7 +118,13 @@ def list_task_images(task_id: str, cursor: int = 0, limit: int = 300) -> dict:
 @router.post("/tasks/{task_id}/discard")
 def discard_task_results(task_id: str) -> dict:
     """丢弃该任务的自动标注（保留人工修改），用于「换方案重试」。"""
-    if repo.get_task(task_id) is None:
+    task = repo.get_task(task_id)
+    if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
+    if task.get("comparison_id"):
+        raise HTTPException(
+            status_code=409,
+            detail="对比任务不能丢弃结果；请关闭/删除对比，或逐实例处理",
+        )
     result = repo.discard_task_results(task_id)
     return {"ok": True, **result}

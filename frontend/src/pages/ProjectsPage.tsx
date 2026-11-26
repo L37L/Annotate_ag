@@ -244,7 +244,9 @@ function NewProjectDialog({
       setBrowsePath(data.path)
       setImageHere(data.image_count_here)
       setRoots(data.roots)
-      if (!path) setDir(data.path)
+      // 点进哪个目录，就选中哪个目录。之前只有“选这个目录”按钮才更新，
+      // 用户很容易看着子目录的图片数、实际却在索引整个白名单根目录。
+      setDir(data.path)
     } catch (e) {
       setError(errorText(e))
     }
@@ -258,6 +260,18 @@ function NewProjectDialog({
     if (!name.trim()) {
       setError('请填项目名')
       return
+    }
+    if (!dir.trim()) {
+      setError('请选择图片目录')
+      return
+    }
+    if (roots.includes(dir)) {
+      const ok = window.confirm(
+        `当前选择的是白名单根目录：\n${dir}\n\n` +
+          '系统会递归扫描它下面的所有子目录，可能包含几十万张图片，耗时很长。\n' +
+          '建议先进入具体的数据集目录，再点“创建”。\n\n仍要继续吗？',
+      )
+      if (!ok) return
     }
     setBusy(true)
     setError('')
@@ -321,10 +335,13 @@ function NewProjectDialog({
           </div>
           <div className="browser-foot">
             当前目录有 <strong>{imageHere}</strong> 张图片
-            <button type="button" className="btn-ghost" onClick={() => setDir(browsePath ?? '')}>
-              选这个目录
-            </button>
+            <span className="muted small">（点文件夹即选中）</span>
           </div>
+          {dir && roots.includes(dir) && (
+            <div className="warn-box small">
+              当前选的是白名单根目录，会递归索引其下所有子目录。建议进入具体数据集目录。
+            </div>
+          )}
           {roots.length > 0 && (
             <div className="muted small">
               允许访问的根目录：{roots.join('、')}
@@ -352,7 +369,11 @@ function NewProjectDialog({
             取消
           </button>
           <button type="button" className="btn-primary" disabled={busy} onClick={() => void create()}>
-            {busy ? '创建中（会索引目录，可能较慢）…' : '创建'}
+            {busy
+              ? imageHere > 0
+                ? `正在索引 ${imageHere} 张图片…`
+                : '正在扫描目录…'
+              : '创建'}
           </button>
         </div>
       </div>

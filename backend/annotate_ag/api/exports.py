@@ -57,7 +57,7 @@ def _build_snapshot(project_id: str, image_ids: list[int] | None = None,
     for r in rows:
         anns = anns_by_image.get(r["id"], [])
         if only_verified:
-            anns = [a for a in anns if a["source"] in ("manual", "edited", "verified")]
+            anns = [a for a in anns if a["source"] in ("manual", "edited", "verified", "imported")]
         # 只导出有标注的图时，无标注的图在这里就排除掉，
         # 使后续的划分统计与实际写出的内容一致
         if not anns and not include_empty:

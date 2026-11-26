@@ -104,15 +104,29 @@ def submit_result(body: ResultIn) -> dict:
     job = db.query_one("SELECT * FROM job WHERE id = ?", (body.job_id,))
     if job is None:
         raise HTTPException(status_code=404, detail=f"作业不存在: {body.job_id}")
+    if int(job["image_id"]) != int(body.image_id):
+        raise HTTPException(status_code=409, detail="job 与 image_id 不一致")
+    if job["worker_id"] and body.worker_id and job["worker_id"] != body.worker_id:
+        raise HTTPException(status_code=409, detail="job 已被其他 worker 认领")
+    if job["state"] != "running":
+        raise HTTPException(
+            status_code=409, detail=f"job 状态为 {job['state']}，拒绝回传"
+        )
 
     task = repo.get_task(job["task_id"])
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
+    if task["state"] not in ("pending", "running"):
+        raise HTTPException(
+            status_code=409, detail=f"任务状态为 {task['state']}，拒绝迟到结果"
+        )
 
     image = repo.get_image(body.image_id)
     if image is None:
         repo.complete_job(body.job_id, {}, state="failed", error="图片记录不存在")
         return {"ok": False, "error": "图片记录不存在"}
+    if image["project_id"] != task["project_id"]:
+        raise HTTPException(status_code=409, detail="图片与任务不属于同一项目")
 
     if body.error:
         repo.complete_job(body.job_id, {}, state="failed", error=body.error)
@@ -121,6 +135,23 @@ def submit_result(body: ResultIn) -> dict:
 
     project_id = image["project_id"]
     spec = TaskSpec.model_validate(task["spec_json"])
+
+    # 对比任务：候选写独立表，不碰主 annotation/mask
+    if task.get("comparison_id"):
+        from ..services import comparison as comparison_service
+
+        try:
+            result = comparison_service.process_result(
+                task, body.image_id,
+                detections=body.detections, masks=body.masks,
+            )
+        except comparison_service.ComparisonConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except comparison_service.ComparisonError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        repo.complete_job(body.job_id, result, state="done")
+        _bump_task(task["id"])
+        return {"ok": True, **result}
 
     # worker 会按类别逐次推理，并在每条检测上带 class_name。
     # 这里按类别映射落库；单类别任务行为与以前一致。
@@ -135,6 +166,7 @@ def submit_result(body: ResultIn) -> dict:
             project_id, name=c.name, name_en=c.name_en
         )
         class_rows[c.name] = int(row["id"])
+    repo.normalize_class_colors(project_id)
     primary = spec.primary_class()
     primary_id = class_rows[primary.name] if primary else next(iter(class_rows.values()))
 
@@ -278,6 +310,12 @@ def _bump_task(task_id: str) -> None:
         db.emit_event("task_finished", p, task_id=task_id)
     else:
         db.emit_event("task_progress", p, task_id=task_id)
+    try:
+        from ..services import comparison as comparison_service
+
+        comparison_service.sync_task_state(task_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("同步对比任务状态失败 task=%s", task_id)
 
 
 @router.get("/workers")

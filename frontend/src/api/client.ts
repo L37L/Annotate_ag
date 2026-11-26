@@ -4,10 +4,16 @@ import type {
   AgentSession,
   AnnotationsResponse,
   ClassLabel,
+  Comparison,
+  ComparisonImageDetail,
+  ComparisonResolveAllResult,
+  ComparisonResolveResult,
   ExportPreview,
   ExportResult,
   ExportSpecPayload,
   ImageRow,
+  ImportBatch,
+  ImportPreview,
   Project,
   QualityReport,
   RefineResponse,
@@ -75,14 +81,20 @@ export const api = {
   // ---------------- 元信息 ----------------
   runtimeConfig: () => request<RuntimeConfig>('/api/config'),
 
-  browse: (path?: string) =>
-    request<{
+  browse: (path?: string, includeFiles = false) => {
+    const qs = new URLSearchParams()
+    if (path) qs.set('path', path)
+    if (includeFiles) qs.set('include_files', '1')
+    const suffix = qs.toString()
+    return request<{
       path: string
       parent: string | null
       dirs: { name: string; path: string; has_subdirs: boolean }[]
+      files: { name: string; path: string }[]
       image_count_here: number
       roots: string[]
-    }>(`/api/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`),
+    }>(`/api/browse${suffix ? `?${suffix}` : ''}`)
+  },
 
   // ---------------- 项目 ----------------
   listProjects: () => request<{ projects: Project[] }>('/api/projects'),
@@ -157,6 +169,9 @@ export const api = {
         area?: number
         score?: number
         source?: string
+        import_id?: string | null
+        external_id?: string | null
+        external_class?: string | null
       }[]
       expected_version?: number | null
       expected_fingerprint?: string | null
@@ -249,15 +264,101 @@ export const api = {
     request<{ exports: { name: string; path: string; size_bytes: number; modified: number }[] }>('/api/exports'),
 
   // ---------------- 复核 ----------------
-  listReview: (projectId: string, state = 'pending', limit = 200) =>
+  listReview: (projectId: string, state = 'pending', limit = 200, comparisonId?: string) =>
     request<{ items: ReviewItem[]; counts: Record<string, number> }>(
-      `/api/projects/${projectId}/review?state=${state}&limit=${limit}`,
+      `/api/projects/${projectId}/review?state=${state}&limit=${limit}` +
+        (comparisonId ? `&comparison_id=${encodeURIComponent(comparisonId)}` : ''),
     ),
   resolveReview: (reviewId: number, state: 'accepted' | 'fixed' | 'ignored') =>
-    post<{ ok: boolean; state: string; image_id: number; counts: Record<string, number> }>(
+    post<{
+      ok: boolean
+      state: string
+      image_id: number
+      counts: Record<string, number>
+      comparison?: boolean
+      comparison_view?: Comparison | null
+    }>(
       `/api/review/${reviewId}/resolve`,
       { state },
     ),
+
+  // ---------------- 导入已有标签 ----------------
+  previewImport: (
+    projectId: string,
+    body: { path: string; format: string; classes_path?: string },
+  ) => post<ImportPreview>(`/api/projects/${projectId}/imports/preview`, body),
+  runImport: (
+    projectId: string,
+    body: {
+      path: string
+      format: string
+      class_map: Record<string, unknown>
+      replace_existing?: boolean
+      name?: string
+      classes_path?: string
+    },
+  ) => post<{ import: ImportBatch; stats: Record<string, unknown> }>(
+    `/api/projects/${projectId}/imports`, body,
+  ),
+  listImports: (projectId: string) =>
+    request<{ imports: ImportBatch[] }>(`/api/projects/${projectId}/imports`),
+  deleteImport: (projectId: string, importId: string) =>
+    del<{ ok: boolean; removed: number; images: number }>(
+      `/api/projects/${projectId}/imports/${importId}`,
+    ),
+
+  // ---------------- 对比任务 ----------------
+  createComparison: (
+    projectId: string,
+    body: {
+      import_id?: string | null
+      name?: string
+      scope: 'baseline' | 'all'
+      class_ids: number[]
+      spec: Record<string, unknown>
+      match_iou?: number
+      unchanged_iou?: number
+    },
+  ) => post<{ comparison: Comparison }>(`/api/projects/${projectId}/comparisons`, body),
+  listComparisons: (projectId: string) =>
+    request<{ comparisons: Comparison[] }>(`/api/projects/${projectId}/comparisons`),
+  getComparison: (comparisonId: string) =>
+    request<{ comparison: Comparison }>(`/api/comparisons/${comparisonId}`),
+  listComparisonImages: (comparisonId: string, onlyPending = false) =>
+    request<{ items: Record<string, number>[] }>(
+      `/api/comparisons/${comparisonId}/images?only_pending=${onlyPending ? 'true' : 'false'}`,
+    ),
+  getComparisonImage: (comparisonId: string, imageId: number) =>
+    request<ComparisonImageDetail>(
+      `/api/comparisons/${comparisonId}/images/${imageId}`,
+    ),
+  resolveComparisonItem: (
+    comparisonId: string,
+    itemId: number,
+    action: 'adopt_new' | 'keep_original' | 'keep_both' | 'delete_baseline' | 'ignore',
+  ) => post<ComparisonResolveResult>(
+    `/api/comparisons/${comparisonId}/items/${itemId}/resolve`, { action },
+  ),
+  resolveComparisonImage: (
+    comparisonId: string,
+    imageId: number,
+    action: 'adopt_new' | 'keep_original' | 'ignore',
+  ) => post<ComparisonResolveAllResult>(
+    `/api/comparisons/${comparisonId}/images/${imageId}/resolve-all`, { action },
+  ),
+  finalizeComparison: (
+    comparisonId: string,
+    pendingAction: 'keep_original' | 'adopt_new' = 'keep_original',
+  ) => post<{ comparison: Comparison }>(
+    `/api/comparisons/${comparisonId}/finalize`,
+    { pending_action: pendingAction },
+  ),
+  cancelComparison: (comparisonId: string) =>
+    post<{ comparison: Comparison }>(`/api/comparisons/${comparisonId}/cancel`, {}),
+  retryComparison: (comparisonId: string) =>
+    post<{ comparison: Comparison }>(`/api/comparisons/${comparisonId}/retry`, {}),
+  deleteComparison: (comparisonId: string) =>
+    del<{ ok: boolean }>(`/api/comparisons/${comparisonId}`),
 
   // ---------------- Agent ----------------
   agentHealth: () => request<{ available: boolean; model?: string; error?: string }>('/api/agent/health'),

@@ -42,8 +42,14 @@ def resolve_image_ids(project_id: str, spec: TaskSpec) -> list[int]:
         from . import storage
 
         before = repo.count_images(project_id)
+        project = repo.get_project(project_id)
+        # 只处理项目根下的子目录时，rel_path 仍相对项目根生成，
+        # 否则同一文件会以「子目录内文件名」再插一行，项目里出现重复图。
+        root_dir = str(project.get("root_dir") or "") if project else ""
         try:
-            refs = storage.index_folder(spec.images.source)
+            refs = storage.index_folder(
+                spec.images.source, rel_root=root_dir or None,
+            )
         except storage.PathNotAllowed as exc:
             raise TaskError(str(exc)) from exc
         except storage.PathNotFound as exc:
@@ -79,6 +85,7 @@ def create_annotation_task(
     name: str = "",
     image_ids: Sequence[int] | None = None,
     ensure_classes: bool = True,
+    comparison_id: str | None = None,
 ) -> dict[str, Any]:
     """建任务并为每张图拆一个作业。
 
@@ -136,6 +143,7 @@ def create_annotation_task(
         spec=spec.model_dump(mode="json"),
         name=name or default_name,
         image_ids=ids,
+        comparison_id=comparison_id,
     )
     db.emit_event("task_created", {"task_id": task["id"], "total": len(ids)},
                   task_id=task["id"])
@@ -170,6 +178,12 @@ def maybe_finish(task_id: str) -> None:
         done=p["done"], failed=p["failed"], finished_at=db.now(),
     )
     db.emit_event("task_finished", p, task_id=task_id)
+    try:
+        from . import comparison as comparison_service
+
+        comparison_service.sync_task_state(task_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("同步对比状态失败 task=%s", task_id)
 
 
 def cancel_task(task_id: str) -> dict[str, Any]:
@@ -188,13 +202,28 @@ def cancel_task(task_id: str) -> dict[str, Any]:
 
     repo.update_task(task_id, state="cancelled", finished_at=db.now(), error="用户取消")
     db.emit_event("task_cancelled", {"cancelled": cancelled}, task_id=task_id)
+    try:
+        from . import comparison as comparison_service
+
+        comparison_service.sync_task_state(task_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("同步对比状态失败 task=%s", task_id)
     return {"cancelled": cancelled}
 
 
 def retry_failed(task_id: str) -> dict[str, Any]:
     """重跑失败的作业。"""
-    if repo.get_task(task_id) is None:
+    task = repo.get_task(task_id)
+    if task is None:
         raise TaskError(f"任务不存在：{task_id}")
+    if task.get("comparison_id"):
+        decided = int(db.query_scalar(
+            "SELECT COUNT(*) FROM comparison_item WHERE comparison_id = ? "
+            "AND state NOT IN ('pending', 'unchanged')",
+            (task["comparison_id"],), default=0,
+        ))
+        if decided:
+            raise TaskError("对比已有决策结果，不能重试；请新建一次对比")
     n = repo.reset_failed_jobs(task_id)
     repo.update_task(task_id, state="running", finished_at=None, error="")
     return {"requeued": n}
@@ -226,7 +255,7 @@ def summarize(task_id: str) -> dict[str, Any]:
     image_limit = (spec.get("images") or {}).get("limit")
     is_batch = project_total > 0 and 0 < p["total"] < project_total
 
-    return {
+    out = {
         "task_id": task_id,
         "task_name": task.get("name", ""),
         "task_kind": "batch" if is_batch else "full",
@@ -248,3 +277,18 @@ def summarize(task_id: str) -> dict[str, Any]:
             if task.get("started_at") else None
         ),
     }
+    if task.get("comparison_id"):
+        from . import comparison_store
+
+        comp = comparison_store.get_comparison(str(task["comparison_id"]))
+        if comp:
+            out["task_kind"] = "comparison"
+            out["comparison"] = {
+                "id": comp["id"],
+                "state": comp["state"],
+                "stats": comparison_store.stats(comp["id"]),
+                "pending": comparison_store.count_items(
+                    comp["id"], state="pending"
+                ),
+            }
+    return out

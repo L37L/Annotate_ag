@@ -13,6 +13,7 @@ const SOURCE_LABEL: Record<string, { text: string; title: string }> = {
   manual: { text: '手工', title: '人工绘制' },
   edited: { text: '已改', title: '模型标过、人工修改过' },
   verified: { text: '已确认', title: '人工确认无误' },
+  imported: { text: '导入', title: '来自数据集已有标签' },
 }
 
 export default function AnnotationList({ classes }: AnnotationListProps) {
@@ -111,8 +112,8 @@ export default function AnnotationList({ classes }: AnnotationListProps) {
                   </span>
                 </span>
                 <span className="ann-meta">
-                  <span className="score" title="模型置信度">
-                    {(a.score * 100).toFixed(0)}%
+                  <span className="score" title={a.source === 'imported' && !a.score ? '源数据集无置信度' : '模型置信度'}>
+                    {a.source === 'imported' && !a.score ? '—' : `${(a.score * 100).toFixed(0)}%`}
                   </span>
                   <span className={`src src-${a.source}`} title={src.title}>
                     {src.text}

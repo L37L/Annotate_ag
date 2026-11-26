@@ -559,6 +559,10 @@ export default function AgentPanel({
             setTaskCollapsed(true)
             nav(`/p/${projectId}/export`)
           }}
+          onOpenReview={(comparisonId?: string) => {
+            setTaskCollapsed(true)
+            nav(`/p/${projectId}/review${comparisonId ? `?comparison=${comparisonId}` : ''}`)
+          }}
           onSatisfied={(isBatch: boolean) => {
             setTaskCollapsed(true)
             void send(
@@ -750,6 +754,7 @@ function TaskResultCard({
   onOpenImage,
   onOpenBatch,
   onOpenExport,
+  onOpenReview,
   onSatisfied,
   onRetryKeep,
   onRetryDiscard,
@@ -765,6 +770,7 @@ function TaskResultCard({
   onOpenImage: (imageId: number) => void
   onOpenBatch: () => void
   onOpenExport: () => void
+  onOpenReview: (comparisonId?: string) => void
   onSatisfied: (isBatch: boolean) => void
   onRetryKeep: () => void
   onRetryDiscard: () => void
@@ -782,6 +788,10 @@ function TaskResultCard({
   const pct = progress.total ? Math.round((finished / progress.total) * 100) : 0
   const terminal = ['done', 'partial', 'failed', 'cancelled'].includes(task.state)
   const results = summary?.results
+  const comparison = summary?.comparison
+  const isComparison = Boolean(
+    comparison || task.comparison_id || task.name.startsWith('对比：'),
+  )
 
   // 任务类型：完成时以 summary 为准（后端按「实际张数 < 项目总图数」判断）；
   // 运行中优先看后端生成的任务名（新建任务会写「全量/小批量」），
@@ -806,7 +816,8 @@ function TaskResultCard({
     <div className="task-result-card">
       <div className="pending-head">
         <span>
-          {isBatch ? '小批量任务' : '标注任务'}：{TASK_STATE_TEXT[task.state]}
+          {isComparison ? '对比任务' : isBatch ? '小批量任务' : '标注任务'}：
+          {TASK_STATE_TEXT[task.state]}
           <span className="muted small">
             {' '}
             · {finished}/{progress.total}（{pct}%）
@@ -844,42 +855,74 @@ function TaskResultCard({
 
       {terminal && results && (
         <>
-          <div className="task-result-stats">
-            <span>
-              检出 <strong>{results.detections}</strong>
-            </span>
-            <span>
-              有检出 <strong>{results.images_with_detections}</strong> 张
-            </span>
-            <span>
-              零检出 <strong>{results.images_empty}</strong> 张
-            </span>
-            <span>
-              待复核 <strong>{results.review_pending}</strong>
-            </span>
-            {progress.failed > 0 && (
-              <span className="err-inline">失败 {progress.failed}</span>
-            )}
-          </div>
+          {isComparison && comparison ? (
+            <>
+              <div className="task-result-stats">
+                <span>新增 <strong>{comparison.stats.by_type.added ?? 0}</strong></span>
+                <span>缺失 <strong>{comparison.stats.by_type.missing ?? 0}</strong></span>
+                <span>修改 <strong>{comparison.stats.by_type.modified ?? 0}</strong></span>
+                <span>
+                  类别变化 <strong>{comparison.stats.by_type.class_changed ?? 0}</strong>
+                </span>
+                <span>待处理 <strong>{comparison.pending}</strong></span>
+                {progress.failed > 0 && (
+                  <span className="err-inline">失败 {progress.failed}</span>
+                )}
+              </div>
+              <div className="muted small">
+                推理结果只写候选，没有覆盖原标注。请到「复核队列」逐实例选择
+                采用新 / 保留原 / 两者都留。
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="task-result-stats">
+                <span>
+                  检出 <strong>{results.detections}</strong>
+                </span>
+                <span>
+                  有检出 <strong>{results.images_with_detections}</strong> 张
+                </span>
+                <span>
+                  零检出 <strong>{results.images_empty}</strong> 张
+                </span>
+                <span>
+                  待复核 <strong>{results.review_pending}</strong>
+                </span>
+                {progress.failed > 0 && (
+                  <span className="err-inline">失败 {progress.failed}</span>
+                )}
+              </div>
 
-          {results.sample.length > 0 && (
-            <div className="result-thumbs">
-              {results.sample.map((s) => (
-                <button
-                  type="button"
-                  key={s.image_id}
-                  title={`${s.rel_path} · ${s.written} 个检出`}
-                  onClick={() => onOpenImage(s.image_id)}
-                >
-                  <img src={api.thumbnailUrl(s.image_id)} alt={s.rel_path} loading="lazy" />
-                  <span>{s.written}</span>
-                </button>
-              ))}
-            </div>
+              {results.sample.length > 0 && (
+                <div className="result-thumbs">
+                  {results.sample.map((s) => (
+                    <button
+                      type="button"
+                      key={s.image_id}
+                      title={`${s.rel_path} · ${s.written} 个检出`}
+                      onClick={() => onOpenImage(s.image_id)}
+                    >
+                      <img src={api.thumbnailUrl(s.image_id)} alt={s.rel_path} loading="lazy" />
+                      <span>{s.written}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
           )}
 
           <div className="result-actions">
-            {isBatch ? (
+            {isComparison ? (
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy}
+                onClick={() => onOpenReview(comparison?.id)}
+              >
+                去复核队列处理差异
+              </button>
+            ) : isBatch ? (
               <button
                 type="button"
                 className="btn-primary"
@@ -893,20 +936,24 @@ function TaskResultCard({
                 去导出数据集
               </button>
             )}
-            <button
-              type="button"
-              className="btn-ghost"
-              disabled={busy}
-              onClick={() => setRetryAsk(true)}
-            >
-              换个方案重试
-            </button>
-            <button type="button" className="btn-ghost" disabled={busy} onClick={onFeedback}>
-              手动改完了，请对比
-            </button>
-            <button type="button" className="btn-ghost" disabled={busy} onClick={onOpenBatch}>
-              {isBatch ? '在左侧查看本批图片' : '在左侧查看本任务图片'}
-            </button>
+            {!isComparison && (
+              <>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={busy}
+                  onClick={() => setRetryAsk(true)}
+                >
+                  换个方案重试
+                </button>
+                <button type="button" className="btn-ghost" disabled={busy} onClick={onFeedback}>
+                  手动改完了，请对比
+                </button>
+                <button type="button" className="btn-ghost" disabled={busy} onClick={onOpenBatch}>
+                  {isBatch ? '在左侧查看本批图片' : '在左侧查看本任务图片'}
+                </button>
+              </>
+            )}
           </div>
           {/* 复核队列是最后检查手段，不在小批量结果卡片里引导；
               用户需要时从顶栏进入。 */}
@@ -1213,43 +1260,58 @@ function PlanCard({
 
   const stats: ProbeStats | null = pending.probe_stats ?? null
 
-  const buildSpec = () => ({
-    ...spec,
-    classes: [{
-      name: className,
-      name_en: prompt,
-      synonyms_en: synonyms
-        .split(/[,，;；]/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-    }],
-    method: {
+  const comparison = pending.comparison
+
+  const buildSpec = () => {
+    const method = {
       ...(spec.method ?? {}),
       prompt,
       confidence,
       precision,
       tiling: { enabled: tiling },
-    },
-    images: {
-      source: spec.images?.source,
-      ...(limit === '' ? {} : { limit: Number(limit) }),
-    },
-  })
+    }
+    if (comparison) {
+      // 对比任务的类别由后端按 comparison.class_ids 钉死，前端只改推理参数
+      return { ...spec, method }
+    }
+    return {
+      ...spec,
+      classes: [{
+        name: className,
+        name_en: prompt,
+        synonyms_en: synonyms
+          .split(/[,，;；]/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+      }],
+      method,
+      images: {
+        source: spec.images?.source,
+        ...(limit === '' ? {} : { limit: Number(limit) }),
+      },
+    }
+  }
 
   return (
     <div className="pending-card plan-card">
       <div className="pending-head">
-        <span>计划已生成，确认后开始全量标注</span>
+        <span>
+          {comparison
+            ? '对比计划已生成，确认后重新推理并在复核队列逐实例对比'
+            : '计划已生成，确认后开始全量标注'}
+        </span>
         <CollapseButton collapsed={collapsed} onToggle={onToggle} />
       </div>
 
       {!collapsed && (
         <>
       <div className="plan-fields">
-        <label>
-          类别名
-          <input value={className} onChange={(e) => setClassName(e.target.value)} />
-        </label>
+        {!comparison && (
+          <label>
+            类别名
+            <input value={className} onChange={(e) => setClassName(e.target.value)} />
+          </label>
+        )}
         <label>
           英文提示词
           <input value={prompt} onChange={(e) => setPrompt(e.target.value)} />
@@ -1265,16 +1327,18 @@ function PlanCard({
             onChange={(e) => setConfidence(Number(e.target.value))}
           />
         </label>
-        <label>
-          处理张数上限 <span className="muted">（留空=全部）</span>
-          <input
-            type="number"
-            min={1}
-            value={limit}
-            placeholder={`全部 ${pending.preview?.image_count ?? ''}`}
-            onChange={(e) => setLimit(e.target.value === '' ? '' : Number(e.target.value))}
-          />
-        </label>
+        {!comparison && (
+          <label>
+            处理张数上限 <span className="muted">（留空=全部）</span>
+            <input
+              type="number"
+              min={1}
+              value={limit}
+              placeholder={`全部 ${pending.preview?.image_count ?? ''}`}
+              onChange={(e) => setLimit(e.target.value === '' ? '' : Number(e.target.value))}
+            />
+          </label>
+        )}
         <label className="check">
           <input type="checkbox" checked={tiling} onChange={(e) => setTiling(e.target.checked)} />
           分块放大（小目标建议开）
@@ -1287,28 +1351,57 @@ function PlanCard({
           />
           精确边缘（逐个检出裁剪放大，明显更慢）
         </label>
-        <label style={{ gridColumn: 'span 2' }}>
-          同义词（逗号分隔；主提示词零检出的图会兜底重跑）
-          <input
-            value={synonyms}
-            placeholder="boat, vessel"
-            onChange={(e) => setSynonyms(e.target.value)}
-          />
-        </label>
+        {!comparison && (
+          <label style={{ gridColumn: 'span 2' }}>
+            同义词（逗号分隔；主提示词零检出的图会兜底重跑）
+            <input
+              value={synonyms}
+              placeholder="boat, vessel"
+              onChange={(e) => setSynonyms(e.target.value)}
+            />
+          </label>
+        )}
       </div>
 
       <div className="plan-meta">
-        <div>
-          目录：<code>{spec.images?.source ?? '—'}</code>
-        </div>
-        <div>
-          将处理 <strong>{pending.preview?.image_count ?? '?'}</strong> 张
-          {pending.preview?.estimated_minutes != null && (
-            <>
-              ，预计约 <strong>{pending.preview.estimated_minutes}</strong> 分钟
-            </>
-          )}
-        </div>
+        {comparison ? (
+          <>
+            <div>
+              导入批次：<strong>{pending.preview?.import_name ?? comparison.import_id}</strong>
+            </div>
+            <div>
+              对比类别：<strong>{(pending.preview?.classes ?? []).join('、') || '—'}</strong>
+              ，范围 {comparison.scope === 'baseline' ? '导入批次图片' : '全项目'}
+            </div>
+            <div>
+              匹配阈值 {comparison.match_iou.toFixed(2)} · 未变化阈值{' '}
+              {comparison.unchanged_iou.toFixed(2)}
+            </div>
+            <div>
+              将重新推理 <strong>{pending.preview?.image_count ?? '?'}</strong> 张
+              {pending.preview?.estimated_minutes != null && (
+                <>，预计约 <strong>{pending.preview.estimated_minutes}</strong> 分钟</>
+              )}
+            </div>
+            <div className="muted small">
+              结果只写候选、不覆盖原标注；跑完后到「复核队列」逐实例选择采用新/保留原/两者都留。
+            </div>
+          </>
+        ) : (
+          <>
+            <div>
+              目录：<code>{spec.images?.source ?? '—'}</code>
+            </div>
+            <div>
+              将处理 <strong>{pending.preview?.image_count ?? '?'}</strong> 张
+              {pending.preview?.estimated_minutes != null && (
+                <>
+                  ，预计约 <strong>{pending.preview.estimated_minutes}</strong> 分钟
+                </>
+              )}
+            </div>
+          </>
+        )}
       </div>
 
       {stats && (
@@ -1342,6 +1435,10 @@ function PlanCard({
           title="探测拼图（请确认框住的是目标物体）"
           onOpen={onOpenSheet}
         />
+      ) : comparison ? (
+        <div className="muted small">
+          对比任务直接复用已导入标签作为 baseline；探测拼图不是必需。
+        </div>
       ) : (
         <div className="warn small">
           这次没有生成探测拼图——建议先让 Agent 探测一次，人眼确认提示词是否有效再跑全量。
@@ -1355,7 +1452,7 @@ function PlanCard({
           disabled={busy}
           onClick={() => onConfirm({ approved: true, spec: buildSpec() })}
         >
-          确认并开始标注
+          {comparison ? '确认并开始对比' : '确认并开始标注'}
         </button>
         <button type="button" className="btn-ghost" disabled={busy} onClick={() => onConfirm({ approved: false })}>
           取消

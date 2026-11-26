@@ -1,6 +1,6 @@
 # Annotate_ag 功能与测试文档
 
-> 版本：0.1（2026-11-24）
+> 版本：0.2.2（2026-11-26）
 > 本文同时回答两个问题：**现在有什么功能**、**怎么验证它没坏**。
 
 ---
@@ -18,7 +18,9 @@
 | 视觉能力 | embedding 打分、VLM 描述/命名/查验 | Agent 工具 | ✅（需 Vision 服务） |
 | 长期记忆 | Mem0 跨会话召回/写入 | Agent 自动 | ✅（可降级） |
 | 复核 | 低置信、零检出、极小、异常长宽比 | 复核页 | ✅ |
-| 质量 | 重复/嵌套分析、清理预览 | 顶部「检查重复」 | ✅ |
+| 质量 | 重复/嵌套分析、导出前自动检查提醒 | 导出页 / Agent | ✅ |
+| 导入标签 | COCO、YOLO detect/segment，类别映射、负样本统计、批次替换 | 工作台「导入标签」 | ✅ |
+| 对比复核 | Agent 发起对比任务、逐实例采用/保留/两者都留/删原 | Agent 对话 → 复核队列 | ✅ |
 | 导出 | YOLO detect/segment、COCO、VOC、LabelMe | 导出页 | ✅ |
 | 多类别 | 任务 spec 支持多个类别 | API | ⚠️ 引擎支持，UI 默认单类 |
 | WebSocket | 任务进度、Agent 事件 | 前端自动 | ✅ |
@@ -33,9 +35,13 @@
 ### 2.1 项目与图片
 
 - 项目 = 图片根目录 + 类别 + 标注；
-- 索引只读元信息，不复制图片；
-- 缩略图后台预热，网格滚动按需生成；
-- 删除项目只清数据库/缩略图/mask，不删原图；
+- 索引只读元信息，不复制图片；索引线程数自动取 `min(64, max(8, CPU×2))`，
+  NTFS/FUSE 上 4500 张约 15~20s（8 线程时代约 70~170s）；
+- 选目录时的图片数只做 readdir + 后缀计数，不读图片头，几千张的目录也能秒回；
+- 建项目时点进哪个文件夹就选中哪个文件夹；选白名单根目录会二次确认；
+- 单次索引上限 `indexing.max_images`（默认 20 万张），超出直接 413，防止误扫整个大盘；
+- 缩略图后台预热只做前 2000 张，索引进行时自动暂停，每 50 张合并一次 DB 更新；
+- 删除项目只清数据库/缩略图/mask，不删原图；缩略图并发删除；
 - 图片必须在 API 机器的 `paths.allowed_roots` 内。
 
 ### 2.2 手动标注
@@ -56,13 +62,14 @@
 
 ### 2.4 Agent
 
-20 个工具，分四类：
+22 个工具，分五类：
 
 | 类别 | 工具 |
 |---|---|
 | 目录/探测 | folder_stats、list_images_sample、read_annotation_file、probe_prompt |
 | 视觉 | name_crop、inspect_image、score_crop、verify_annotation |
 | 查询/复查 | list_annotations、list_zero_detection_images、list_tasks、get_task_status、analyze_annotations、dedupe_annotations、list_review_queue |
+| 对比 | list_imports、create_comparison |
 | 动作 | flag_for_review、delete_annotations、create_task、export_dataset、ask_human |
 
 流程：探测 → 计划卡片 → 人工确认 → 建任务 → 进度 → 复查。
@@ -72,9 +79,40 @@
 - 复核原因：低置信、零检出、极小、异常长宽比、Agent 视觉标记；
 - 处理结果：accepted / fixed / ignored；
 - 重复检查以 mask 为准，人工标注优先保留；
+- 顶栏不再提供「检查重复」入口：导出前自动做一次只读重复/嵌套检查，
+  发现问题弹窗提醒；Agent 仍可用 `analyze_annotations` 做只读分析；
 - 清理动作必须人工确认。
 
-### 2.6 导出
+### 2.6 导入已有标签（v0.2）
+
+- 支持 COCO JSON（polygon / 压缩/未压缩 RLE / bbox-only）与 YOLO detect/segment；
+- 预览返回匹配图片（含负样本）、类别计数、建议映射、split、跳过原因；
+- YOLO 类别文件可自动发现（`classes.txt` / `class.txt` / `names.txt` / `obj.names` /
+  `data.yaml`），也可在导入框中单独选择；都没有时用 `class_<id>` 占位，
+  不阻断导入，在映射表改成项目类别即可；
+- 类别必须显式映射到现有类别 / 新建 / 跳过；
+- 导入先 staging 隐藏，成功后单事务激活；失败批次不可见；
+- 重导入只替换未编辑的 `source='imported'`，edited 行保留并按 external_id 去重；
+- 导入标签 `source='imported'`、image.status=`imported`，可编辑、可导出。
+
+### 2.7 对比复核（v0.2，Agent 入口）
+
+- 用户在 Agent 里说「检查这批标注里是否还有漏掉的船」/「和原标签对比」；
+- Agent 先 `list_imports` 确认 active 导入批次与类别，再 `create_comparison`
+  生成确认卡片；用户确认后才创建对比任务；
+- 普通任务行为不变；对比任务候选写独立表，不覆盖导入标签；
+- 匹配类型：unchanged / modified / class_changed / added / missing；
+- **没有独立的「新建对比 / 对比复核」页面**：差异条目统一进入现有复核队列；
+  每图一条，展开后左侧原标注/候选叠加，右侧逐实例操作；
+- 动作：采用新（软删原+插入新）、保留原、两者都留、删原标注、忽略；
+- 处理完自动收尾 review_item；对比可取消/重试/重算/收尾/删除；
+- **完成对比**：还有未处理差异时弹窗三选一——「全部保留原标注（默认）」
+  「全部采用新推理」「取消」；收尾后删除候选行与候选 mask、保留差异记录和
+  统计，页面直接回到工作台，顶部提示本次采用了多少条、保留了多少条；
+- 「退出筛选」已移除；对比入口由 Agent 结果卡片直接带 `?comparison=<id>`
+  进入，处理完最后一条后横幅仍保留，保证「完成对比」随时可达。
+
+### 2.8 导出
 
 | 格式 | 说明 |
 |---|---|
@@ -97,10 +135,18 @@
 | `test_rle.py` | COCO RLE 编解码、Fortran 顺序 |
 | `test_split.py` | 小数据集划分、稀有类分层 |
 | `test_exporters.py` | YOLO/COCO/VOC/LabelMe 产物 |
-| `test_sandbox.py` | 路径沙箱、索引 |
+| `test_sandbox.py` | 路径沙箱、索引、目录图片计数、超上限拒绝 |
 | `test_quality.py` | 重复/嵌套、mask 优先 |
 | `test_vision.py` | 视觉客户端、工具降级、annotation_id |
 | `test_memory.py` | Mem0 封装、降级、会话 |
+| `test_import_lifecycle.py` | 预览、staging 不可见、激活失败清理、重导入保留 edited、批次删除、未关闭对比拦截 |
+| `test_import_parsers.py` | COCO 单段/多段 polygon、bbox-only、未压缩/压缩 RLE、iscrowd；YOLO detect/segment、非法行、split、负样本提示、class.txt 自动识别、类别文件缺失占位/显式指定 |
+| `test_comparison_match.py` | 五类差异、同类别优先、mask 优先、阈值上下、空 baseline/候选 |
+| `test_comparison_actions.py` | 五种决策、重复/非法动作、stale baseline、批量 resolve-all（多候选一次写入）、finalize（保留原/全部采用新、候选清理、missing 保留）、recompute、cancel/retry/delete、迟到回传 |
+| `test_bench_metrics.py` | 回归指标：PRF/IoU、贪心实例匹配、语义连通域、YOLO GT、零检出、复核命中/召回、修正率 |
+| `test_bench_plan.py` | 回归流程：抽样确定性、Agent 计划校验与回答规则、任务复用按图片集匹配、基线状态比较、历史行、复核按 task 过滤 |
+| `test_agent_comparison.py` | Agent `list_imports` / `create_comparison` 计划、确认后真正建对比任务、类别颜色修复 |
+| `test_migration.py` | v1 库升级到 v2（列/索引/新表/数据保留/幂等）、拒绝更高版本库 |
 
 ### 3.2 冒烟与端到端
 
@@ -113,28 +159,32 @@
 | `scripts/smoke_vision.py` | embedding/VLM 端点 | GPU + Vision |
 | `scripts/smoke_memory.py` | Mem0 add/search/delete | 本地 embedding |
 | `scripts/smoke_frontend.py` | Vite + /api 代理 + 接口齐备 | Vite dev |
+| `scripts/smoke_import_compare.py` | 导入→对比→modified/missing/added→采用/保留/忽略→复核收尾→导出→批次删除 | 无 GPU（隔离临时 DB） |
 | `scripts/e2e_test.py` | 建项目→索引→任务→标注→导出 | API + worker |
-| `scripts/eval_cityscapes_val.py` | Cityscapes 人工标注评测 | API |
-| `scripts/eval_gqyyz_water.py` | gqyyz「水」评测 | API |
+| `scripts/eval_cityscapes_val.py` | Cityscapes 人工标注评测（历史） | API |
+| `scripts/eval_gqyyz_water.py` | gqyyz「水」评测（历史） | API |
+| `scripts/bench_regression.py` | 固定回归集 v1：build / 纯 SAM3 baseline / Agent 候选 | API + worker + Agent |
 
 ### 3.3 测试矩阵
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出/沙箱/质量/视觉/记忆 | 62 通过 / 10 失败（见 3.4） |
-| 编排 | `python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 35/35（2026-11-24） |
-| 工具 | `python scripts/smoke_tools.py` | 20 工具、探测、复核、删除 | 40/40（2026-11-24） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出/沙箱/质量/视觉/记忆/导入/对比/迁移/回归评测 | 131 通过 / 10 失败（见 3.4） |
+| 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-11-25） |
+| 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 35/35（2026-11-24，需离线模型缓存） |
+| 工具 | `python scripts/smoke_tools.py` | 22 工具、探测、复核、删除、对比工具定义 | 42/42（2026-11-24） |
 | 模型 | `python scripts/smoke_llm.py` | DeepSeek 能力 | 需 key |
 | 视觉 | `python scripts/smoke_vision.py` | 打分/命名/查验/描述 | 需 Vision |
 | 记忆 | `python scripts/smoke_memory.py` | Mem0 全链路 | 历史 9/9 |
-| 前端 | `python scripts/smoke_frontend.py` | Vite 代理与接口 | 历史 19/19（需 dev server） |
+| 前端 | `python scripts/smoke_frontend.py` | Vite 代理与接口 | 21/21（2026-11-24，需 dev server） |
 | 端到端 | `python scripts/e2e_test.py` | 全链路 | 历史 25/25 |
-| 评测 | `python scripts/eval_gqyyz_water.py --project-id ...` | 与官方 mask 对比 | 历史 IoU 0.9669 |
+| 评测 | `python scripts/eval_gqyyz_water.py --project-id ...` | 与官方 mask 对比（历史） | 历史 IoU 0.9669 |
+| 回归评测 | `python scripts/bench_regression.py baseline/run` | 450 张 / 8 类；纯 SAM3 基线 + Agent 候选 | 见 `docs/spec/benchmarks.md` |
 
 ### 3.4 当前已知失败（2026-11-24，共享环境）
 
-`pytest` 共 72 项：62 通过、10 失败。失败集中在测试用例与当前实现/夹具的偏差，
-不是部署问题：
+`pytest` 共 141 项：131 通过、10 失败。v0.2 的 39 项 + 回归评测的 22 项新增测试全部通过；
+10 项失败与 v0.2 改动无关，集中在测试用例与当前实现/夹具的偏差，不是部署问题：
 
 | 用例 | 现象 | 初步判断 |
 |---|---|---|
@@ -144,6 +194,144 @@
 | `test_split.py::test_stratification_keeps_rare_class_in_all_splits` | 稀有类分层断言失败 | 划分策略需复核 |
 
 **发布前应把这 10 项清零或明确标注为“预期失败”。**
+
+注意：`scripts/smoke_agent.py` 会初始化 Mem0 的本地 embedding。若缓存未就绪，
+在线拉取 `hf-mirror.com` 会长时间超时；用 `HF_HUB_OFFLINE=1` 复跑（2026-11-24
+结果 35/35）可避免该环境问题，与 v0.2 导入/对比改动无关。
+
+### 3.5 v0.2 新增功能测试用例（2026-11-24）
+
+| 编号 | 用例 | 预期 | 结果 |
+|---|---|---|---|
+| IMP-01 | COCO 单段 polygon、bbox-only 导入 | 成为正式标注；polygon 保留，bbox-only 的 polygon 为空；预览不写库 | ✅ |
+| IMP-02 | COCO 多段 polygon、未压缩 RLE、pycocotools 压缩 RLE | 存 mask 并正确解码；面积与源 mask 一致 | ✅ |
+| IMP-03 | iscrowd、未映射类别、YOLO 非法行列 | 按规则跳过，`skipped` / `skipped_class` 统计正确 | ✅ |
+| IMP-04 | YOLO detect 5 列、segment ≥7 列、train/val 划分、无 images 目录 | 几何解析正确；split 写入；提示负样本图无法推断 | ✅ |
+| IMP-05 | staging 不可见与激活失败 | 激活前整批不可见；注入失败后批次 failed，无残留标注与暂存目录 | ✅ |
+| IMP-06 | 重导入保留人工编辑 | edited 行保留；同图同 `external_id` 不重复导入 | ✅ |
+| IMP-07 | 不替换导入、删除批次、未关闭对比 | `replace_existing=false` 冲突；删除只删未编辑 imported 并重算状态；有未关闭对比时替换/删除被拒 | ✅ |
+| IMP-08 | YOLO 类别文件自动识别/单独指定/缺失 | `class.txt` 等自动识别且不算标签文件；显式文件支持每行名称和 `0: ship`；都没有时 `class_<id>` 占位不阻断 | ✅ |
+| IMP-09 | 导入新建类别的颜色 | 按名称生成稳定颜色；旧批次重复的默认青色自动修复为可区分颜色 | ✅ |
+| CMP-06 | Agent 发起对比 | `list_imports` 返回 active 批次/类别；`create_comparison` 生成确认卡片，确认后创建带 `comparison_id` 的任务 | ✅ |
+| UI-01 | 顶栏精简与导出检查 | 移除隐藏画布/检查重复/新建对比/对比复核入口；导出前自动检查重复并弹窗提醒 | ✅（构建 + 手工验收） |
+| CMP-01 | 五类差异与阈值 | unchanged / modified / class_changed / added / missing 分类正确；IoU 0.6 匹配、0.4 不匹配 | ✅ |
+| CMP-02 | 同类别优先、跨类别次轮 | 同类别先配对，剩余候选再跨类；类别变化单独标记 | ✅ |
+| CMP-03 | mask 优先于 bbox | 框完全重合但 polygon 不相交时判为 added + missing | ✅ |
+| CMP-04 | 空 baseline / 空候选 | 分别退化为全部 added / 全部 missing | ✅ |
+| CMP-05 | worker 结果落库 | 候选写独立表；主 annotation 不变；review_item 带 `kind=comparison` | ✅ |
+| ACT-01 | 采用新 / 保留原 / 两者都留 | adopt 软删原并插入 edited；keep 保留原；keep_both 两条共存 | ✅ |
+| ACT-02 | added 忽略/采用、missing 保留/删除 | 四种组合均按预期修改标注 | ✅ |
+| ACT-03 | 非法动作、重复决策、复核收尾 | 非法动作报错；重复决策 409；review 自动 accepted/fixed | ✅ |
+| ACT-04 | baseline 已被删除 | keep_original 报 stale；adopt_new 仍可完成 | ✅ |
+| ACT-05 | 本图批量决策 | added 映射为 ignored，modified 映射为 keep_original，pending 归零 | ✅ |
+| ACT-06 | finalize | 未处理项按保留原收尾；comparison closed；review 收尾 | ✅ |
+| ACT-07 | 重复/迟到回传 | 已有决策返回 duplicate 不覆盖；comparison 结束后回传 409 | ✅ |
+| ACT-08 | recompute、cancel、retry、delete | 重算保留候选并重建 items；运行中禁止删除；无决策可重试，有决策拒绝重试 | ✅ |
+| ACT-09 | 决策后导出 | 采用 + 保留导出 2 条；删除导入批次后仅保留采用结果 1 条 | ✅ |
+| ACT-10 | 批量采用多个候选 | 一次 `resolve_all` 插入 3 条标注、写 3 个 mask，状态全部 adopted，review 收尾 fixed | ✅ |
+| ACT-11 | 批量中单条 stale | stale 项返回 failed 并回到 pending，其余项正常完成，不整批回滚 | ✅ |
+| ACT-12 | finalize 全部采用新 | modified/added 转 adopted、missing 保留原；候选行清理、差异记录保留、候选引用置空 | ✅ |
+| MIG-01 | v1 库升级 v2 | 新列/索引/5 张新表就位，旧数据保留，连续两次迁移幂等 | ✅ |
+| MIG-02 | 数据库版本高于程序 | 启动被拒绝，避免旧代码写坏新库 | ✅ |
+| API-01 | `smoke_import_compare.py` 全链路 | 导入→对比→三类差异→三种决策→复核收尾→候选清理→导出→删除批次，29/29 | ✅ |
+| FE-01 | 前端构建与联调 | `typecheck`、`build` 通过；`smoke_frontend.py` 21/21（含 imports/comparisons 接口） | ✅ |
+
+**结论**：v0.2 核心链路（导入 → 对比 → 逐实例决策 → 复核收尾 → 导出 → 删除批次）
+已被自动化覆盖并通过；v0.2 的 39 项 + 回归评测的 22 项单测全部通过，导入对比冒烟 29/29，前端检查通过，
+全量测试未出现新增失败。尚未自动化的是浏览器内对比画布的缩放、点选与视觉叠加，
+发布前需按 `smoke_frontend.py` + 手工走一遍导入/对比/决策流程。
+
+### 3.5.1 复核对比体验修复（2026-11-25）
+
+针对 `docs/ops/problem.md` p2_2 的三项问题：
+
+| 编号 | 用例 | 预期 | 结果 |
+|---|---|---|---|
+| FIX-01 | 完成对比时还有未处理差异 | 弹窗三选一：全部保留原（默认）/ 全部采用新 / 取消；保留原时 added→ignored、modified/missing→kept_original；采用新时 modified/added→adopted、missing→kept_original | ✅ |
+| FIX-02 | 收尾后的候选清理 | `comparison_candidate` 行与候选 mask 目录被删除；`comparison_item` 保留、`candidate_id` 置空；`stats` 仍可回看最终采用/保留数量 | ✅ |
+| FIX-03 | 批量决策性能 | 100 条 added 一次「本图全部采用新」41.3ms，逐条 resolve 3132.4ms（同一份新代码，旧实现还多 2 次统计和 2 次 HTTP 往返） | ✅ 75.8× |
+| FIX-04 | 复核图与标注同步 | 换图先清空 detail；对比画布等图片 `decode()` 完成后才渲染标注层；加载中显示缩略图垫底 + 「图片加载中」遮罩；预取前后各一张复核图 | ✅（typecheck/build；浏览器手工验收建议保留） |
+| FIX-05 | 完成对比后的去向 | 删除「退出筛选」；Agent 结果卡直接进 `?comparison=<id>`；完成后自动回工作台，顶部提示采用/保留/忽略/删除条数；已关闭对比显示「对比已完成」且不可重复收尾 | ✅ |
+
+基准方式（隔离临时库，不在仓库内）：同一份新代码，同一张图 100 条 added 差异，
+一次 `resolve_all` 41.3ms，逐条 `resolve_item` 3132.4ms。批量路径的收益来自：
+一次读候选 mask、一次写项目 mask、一个事务插入/软删/更新、一次复核收尾、一次统计
+（旧实现每条还多 2 次统计和 2 次 HTTP 往返，实际差距更大）。
+
+### 3.6 索引与目录浏览性能（2026-11-24）
+
+在 4500 张图片、NTFS/FUSE 数据盘上实测：
+
+| 场景 | 优化前 | 优化后 |
+|---|---|---|
+| 浏览直接含 3150 张图的目录 | 117.4s | 0.04s |
+| 浏览 17 个子目录的根目录 | 2.4s | 0.04s |
+| 索引 4500 张（默认 8 线程，冷/热缓存） | 173s / 70s | — |
+| 索引 4500 张（自动 64 线程，冷/热缓存） | — | 41s / 16s |
+| 新建项目端到端（索引 + 写库） | 约 70~180s | 16.8s（热缓存） |
+| 索引进行中的目录浏览 | 数十秒到上百秒 | 0.1~4.5s（I/O 竞争峰值），结束后 0.04s |
+| `/health`（多 API 进程抢写锁时） | 4.1s | 0.05s（单进程） |
+| `/api/projects`（5 个项目） | 8.8s | 0.12s |
+| 误选白名单根目录建项目 | 实际递归扫描整个大盘，界面看似卡死 | 点文件夹即选中；根目录二次确认；后端 20 万张上限 |
+
+原因与修复：
+
+1. 目录浏览复用了 `index_folder`，为了显示图片数把每张图的头都读一遍；改为
+   `scandir` 只数目录项，并确认不存在 `Path.is_dir()` 的逐项 stat。
+2. 索引默认 8 线程，NTFS/FUSE 单次 open/stat 延迟高；改为自动并发（封顶 64）。
+3. 缩略图预热逐张 `UPDATE` 且与索引抢盘；改为批量提交、索引期间暂停、并发删除缩略图。
+4. 手工 `kill` 后遗留多个 uvicorn 进程同时持有 SQLite 写锁，导致全站接口变慢；
+   已清理。运维重启请用 `./scripts/user_services.sh restart`（脚本会超时强杀）。
+5. `Config` 的 `data_root/db_path/subdir/allowed_roots` 改为首次解析并缓存，
+   避免每个 DB 连接/缩略图路径都做一次 FUSE `resolve()+mkdir()`。
+6. 建项目弹窗原先只有“选这个目录”按钮才更新已选路径；用户点进子目录后，
+   界面显示子目录的图片数，实际仍在索引白名单根目录。现在点文件夹即选中，
+   选中根目录会警告并二次确认，后端超过 `indexing.max_images` 直接 413。
+
+**结论**：慢的主要原因是“浏览时读全量图片头 + 8 线程 + 多 API 进程抢锁”，不是死锁；
+优化后目录浏览基本即时，4500 张项目索引约 16~20s，索引期间接口仍可响应。
+
+### 3.7 固定回归评测（2026-11-25）
+
+固定 450 张、4 个数据集、8 个代表类的回归集；清单 `benchmarks/regression_v1.json`
+（seed=42），配置 `benchmarks/regression_v1.yaml`。指标定义、基线数值和每次运行的
+变更/状态都记录在 [benchmarks.md](benchmarks.md)。
+
+```bash
+# 构建固定清单 + 运行时软链接（只做一次）
+/home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py build
+
+# 第一次：纯 SAM3 固定基线（只允许跑一次，写 benchmarks/baseline.json）
+/home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py baseline \
+    --change "初始纯 SAM3 固定基线" --record
+
+# 之后每次改动：Agent 多轮对话 → 计划确认 → 8 个单类任务
+/home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py run \
+    --change "worker NMS 包含度 0.85→0.9" --record
+
+# 中断后续跑：复用同名项目，只补没跑完的类别（任务复用按「类别 + 图片集」匹配）
+/home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py run \
+    --reuse-project --skip-existing --change "…" --record
+```
+
+- 指标：实例召回/精确率@0.5、像素 micro IoU、零检出率、复核命中率、复核召回率、人工修正率；
+  按类别、数据集、总体三级汇总。
+- 初始纯 SAM3 基线（2026-11-25）：实例召回 **0.617**、精确率 0.381、像素 IoU 0.957、
+  零检出率 0.016、复核命中率 0.316、复核召回率 **0.083**、修正率 0.915；
+  分类别表、复核短板结论和运行历史在 [benchmarks.md](benchmarks.md)。
+- 首次 Agent 候选（2026-11-26）：召回 0.617→**0.651**、精确率 0.381→0.296、
+  像素 IoU 0.958、零检出率 0.004、复核命中率 0.632、复核召回率 0.211、
+  修正率 0.915→0.932；状态 **mixed**。Agent 给 Cityscapes 4 类和 buoy 开了 tiling：
+  Cityscapes 召回 +0.040 但精确率 0.333→0.264，buoy 精确率 0.523→0.181、修正率 0.669→0.897。
+  逐类分析见 [benchmarks.md](benchmarks.md#首次-agent-候选分析2026-11-26)。
+- 纯 SAM3 基线约 50–70 分钟；Agent 候选约 1–2 小时（Agent 可能启用 tiling）；
+  跑时不要同时跑其他标注任务。
+- 每次运行重建「回归集 v1」项目（结果在 `data/benchmarks/<run_id>/`），
+  Agent 运行保存完整 transcript 到 `agent/` 子目录。
+- 结果与 `benchmarks/baseline.json` 比较，状态 `improved/mixed/ok/regression/partial/fail`：
+  召回/复核召回升 ≥0.02、像素 IoU 升 ≥0.01、修正率降 ≥0.02 记 improved；
+  召回/复核召回降 ≥0.02、像素 IoU 降 ≥0.01、精确率降 ≥0.05、修正率升 ≥0.02 记 regression；
+  两类同时触发记 mixed。
 
 ---
 
@@ -160,13 +348,23 @@
 | 前端画布/交互 | `npm run typecheck` + `npm run build` + 手动冒烟 |
 | 部署/网络 | `/health`、`/api/config`、WebSocket、一张自动标注 |
 | 数据模型 | `pytest tests/test_quality.py tests/test_rle.py` + e2e |
+| 索引/目录浏览 | `pytest tests/test_sandbox.py` + 在一个 1000+ 图目录上测 `/api/browse` 与建项目耗时 |
+| 导入解析/批次 | `pytest tests/test_import_lifecycle.py tests/test_import_parsers.py tests/test_migration.py` |
+| 对比匹配/决策 | `pytest tests/test_comparison_match.py tests/test_comparison_actions.py` + `smoke_import_compare.py` |
+| 对比收尾/候选清理 | `pytest tests/test_comparison_actions.py -k finalize` + 手工「完成对比」三选一 |
+| 前端导入/对比 UI | `npm run typecheck` + `npm run build` + 手工走导入→对比→决策→完成对比 |
+| worker / 模型 / 提示词 / Agent 改动 | `python scripts/bench_regression.py run --change "…" --record`（先确认基线已存在） |
+| 评测指标口径 | `pytest tests/test_bench_metrics.py` |
 
 ---
 
 ## 5. 发布标准
 
 - P0 功能（项目/标注/任务/复核/导出）端到端通过；
-- `smoke_agent.py`、`smoke_tools.py` 全绿；
+- `smoke_agent.py`、`smoke_tools.py`、`smoke_import_compare.py` 全绿；
+- v0.2 导入/对比：COCO/YOLO 导入、五类差异、五种逐实例动作、导出验证通过；
+- 回归评测：基线已记录在 `benchmarks/baseline.json`；改动后 `run` 的状态不是
+  `regression`（若是，需在历史表说明原因并决定是否接受）；
 - 单元测试无**新增**失败；已有失败需有明确记录；
 - 前端 `npm run build` 通过；
 - 部署环境 `/health`、登录、WebSocket、一张自动标注验证通过。
@@ -175,7 +373,7 @@
 
 ## 6. 文档维护约定
 
-这三份文档（`docs/spec/`）随代码一起维护：
+这三份文档（`docs/spec/`）+ 回归基线 `benchmarks.md` 随代码一起维护：
 
 | 变更 | 更新 |
 |---|---|
@@ -183,6 +381,7 @@
 | 新增测试/脚本 | 本文「测试矩阵/回归清单」 |
 | 组件、数据流、数据模型变化 | `architecture.md` |
 | 需求优先级/验收标准变化 | `requirements.md` |
+| 每次回归运行 | `benchmarks.md` 历史表（`bench_regression.py ... --record` 自动追加） |
 | 每次发布 | 更新三份文档顶部的版本/日期与测试结果 |
 
 `docs/ops/` 下的部署手册、部署基础知识、3D 调研属于**本地运维资料**，

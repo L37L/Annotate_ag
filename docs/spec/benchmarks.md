@@ -1,0 +1,252 @@
+# 固定回归评测（regression v1）
+
+> 版本：1.1（2026-11-26）
+> 目的：给 worker / 模型 / 提示词 / Agent 的每次改动提供**同一套可重复的指标**；
+> 第一次跑纯 SAM3 固定基线，之后每次改动走完整 Agent 多轮对话 + 计划确认。
+
+---
+
+## 1. 指标说明
+
+所有指标由 `scripts/bench_metrics.py` 计算，逐图明细在
+`data/benchmarks/<run_id>/per_image.json`，可复算。
+
+| 指标 | 公式 / 口径 | 越高/越低 | 说明什么 |
+|---|---|---|---|
+| 实例召回@0.5 | 与 GT 同类别、IoU≥0.5 一对一匹配的 GT 实例数 / GT 实例总数；语义 GT 用 mask IoU，YZ检测用框 IoU | 越高越好 | 漏标/漏检。低说明小目标、远距离、弱纹理目标容易丢 |
+| 实例精确率@0.5 | 匹配上的预测数 / 预测实例总数 | 越高越好 | 误检。倒影、天空、湿岸容易被当成目标 |
+| 像素 micro IoU | 语义数据集累计 TP/(TP+FP+FN)，忽略 Cityscapes 的 255 | 越高越好 | 分割边界与覆盖质量；只看 Cityscapes / gqyyz / yz_seg |
+| 零检出率 | 「GT 有该类但预测该类为空」的图片数 / 「GT 有该类」的图片数（按类累计） | 越低越好 | 整图/整类完全漏掉的比例 |
+| 复核命中率 | 复核标记的图片中真正有误差的图片数 / 被标记图片数 | 越高越好 | 复核队列的精度；低说明人在白看 |
+| 复核召回率 | 被复核标记且真有误差的图片数 / 全部有误差图片数 | 越高越好 | 复核队列是否抓得住真正的错误（最后一道防线） |
+| 人工修正率 | `(需补标 + 需删除 + 需微调) / (GT 实例数 + 需删除)`；匹配 IoU≥0.5，0.5≤IoU<0.9 记微调，≥0.9 记完全正确 | 越低越好 | 最终标注集中需要人动手的比例，即人工成本上限的估算 |
+| 运行状态 | `improved / mixed / ok / regression / partial / fail` | — | 与 `benchmarks/baseline.json` 比较：总召回或复核召回降≥0.02、像素 IoU 降≥0.01、精确率降≥0.05、人工修正率升≥0.02 记 regression；召回/复核召回升≥0.02、像素 IoU 升≥0.01、修正率降≥0.02 记 improved；两类同时触发记 mixed；阈值在 `benchmarks/regression_v1.yaml` 的 `tolerances` |
+
+**误差图片**：该图任一类出现「需补标/需删除/需微调」即算 error image；复核项是图片级，
+所以命中/召回按「任务-图片」统计（同一图在 4 个 Cityscapes 类别任务里各算一次）。
+
+**人工修正率是最粗的上限估算**：它假设人只做「补、删、微调」三类动作，且把语义 GT 的
+连通域近似成实例。它不衡量画错类别的额外成本，也不考虑多类共用一个目标的合并。
+
+---
+
+## 2. 固定回归集
+
+- 总数 **450 张**，从现有数据集的 val/test 划分按 `seed=42` 抽样一次后固定：
+  文件清单提交在 `benchmarks/regression_v1.json`，配置在 `benchmarks/regression_v1.yaml`。
+- 运行时把源图软链接到 `data/regression_v1/images/<dataset>/`，回归项目
+  `「回归集 v1」` 指向该目录；每次运行重建项目，避免跨 run 的标注/复核项污染。
+- 评测 **8 个代表类**（完整 16 类 Agent 轮次约 2–2.5 小时，8 类约 1–2 小时；
+  Agent 若启用 tiling 会更慢）：
+
+| 数据集 | 抽样 | 评测类别 | GT |
+|---|---:|---|---|
+| Cityscapes val | 150 | car, person, bicycle, traffic sign | 官方语义 mask，trainId 13/11/18/7 |
+| gqyyz test2 | 100 | water | 官方语义 mask，water=1 |
+| yz_seg val | 100 | water | 官方语义 mask，water=1 |
+| YZ检测 | 100 | boat, buoy | YOLO 框，class id 1/10 |
+
+未评测的类（Cityscapes 其余 6 类、YZ pontoon/pillar）保留在数据集中，后续可扩展。
+
+---
+
+## 3. 纯 SAM3 固定基线（只在第一次跑）
+
+- 不经过 Agent：直接 `POST /api/projects/{id}/tasks`，8 个**单类**任务（和 Agent 模式同粒度）。
+- 固定参数：`confidence=0.35`、`tiling=false`、`precision=standard`、
+  `nms_iou=0.6`、`nms_containment=0.85`、`smooth_level=medium`；每类 `name=name_en=prompt`。
+- 结果写入 `benchmarks/baseline.json`；`baseline` 命令默认拒绝重跑（`--force` 才允许）。
+
+### 基线结果（2026-11-25，run `20261125-174034_baseline`）
+
+| 类别 | GT | 预测 | 召回@0.5 | 精确率@0.5 | 像素 IoU | 零检出率 | 修正率 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| cityscapes/car | 719 | 1424 | 0.5647 | 0.2851 | 0.9301 | 0.0138 | 0.9424 |
+| cityscapes/person | 675 | 1361 | 0.6030 | 0.2990 | 0.6586 | 0.0077 | 0.9877 |
+| cityscapes/bicycle | 433 | 485 | 0.4365 | 0.3897 | 0.7214 | 0.0104 | 1.0000 |
+| cityscapes/traffic sign | 869 | 1450 | 0.6548 | 0.3924 | 0.6653 | 0.0563 | 0.9160 |
+| gqyyz/water | 163 | 103 | 0.6135 | 0.9709 | 0.9754 | 0.0000 | 0.4699 |
+| yz_seg/water | 156 | 101 | 0.6218 | 0.9604 | 0.9678 | 0.0100 | 0.4750 |
+| yz_detect/boat | 179 | 233 | 1.0000 | 0.7682 | — | 0.0000 | 0.6953 |
+| yz_detect/buoy | 69 | 128 | 0.9710 | 0.5234 | — | 0.0000 | 0.6692 |
+| **总体** | 3263 | 5285 | 0.6172 | 0.3811 | 0.9570 | 0.0155 | 0.9154 |
+
+**基线结论**（后续改动都对着这组数字看）：
+
+- **Cityscapes 是主要短板**：实例召回 0.44~0.65、精确率 0.29~0.39，修正率
+  0.92~1.00；关闭 tiling 后远处小车/交通标志产生大量小误检，bicycle 召回最低。
+  像素 IoU 0.66~0.93，比实例指标好看，说明 mask 大体覆盖、问题在实例级的多检/漏检。
+- **水的实例召回 0.61 是指标口径问题，不是模型退化**：水面被船、岸线切成多个
+  GT 连通域，而 SAM3 通常给一整块水面；一对一匹配只算命中一个，其余记 add。
+  像素 IoU 0.97 才是水的正确主指标；文档的实例指标对 stuff 类区域偏严。
+- **YZ检测**：boat 召回 1.00 / 精确率 0.77；buoy 召回 0.97 / 精确率 0.52，
+  小目标误检明显；两类修正率约 0.67~0.70。
+- **复核队列是当前最弱的一环**：676 张有误差图里只标了 177 张，
+  命中率 0.316、召回率 **0.083**。现有 basic 信号（低置信/极小/异常长宽/零检出）
+  抓不住大量实例级错误——这是后续最值得改的地方，也是本基准要持续跟踪的头号指标。
+- 总体修正率 0.915，说明纯 SAM3 + 当前复核队列离「标完人少改」还有很大空间；
+  后续 Agent 候选要重点看召回、复核召回和修正率三项。
+
+---
+
+## 4. Agent 驱动的候选运行
+
+每次改动后（`run` 命令）：
+
+1. 对 8 个（数据集, 类别）组合各开一轮 Agent 会话；
+2. 发送固定消息：只处理该数据集子目录、目标类别和英文提示词，先 `probe_prompt` 再给计划；
+3. 脚本按规则回答 Agent 的提问，并**自动确认计划卡片**（等价于人在卡片上点头）；
+4. 计划校验只强制「文件夹 + 类别 + 全部图片」，**保留 Agent 决定的 confidence / tiling /
+   precision / prompt**；修正前后写入 transcript；
+5. 任务完成后立即算该类指标，8 类汇总后与纯 SAM3 基线比较；
+6. 完整对话、工具调用、最终 spec 存在 `data/benchmarks/<run_id>/agent/<dataset>_<class>.json`。
+
+**中断续跑**：`run --reuse-project --skip-existing` 复用同名项目里已完成的任务，只把没跑完的
+类别重新走一遍 Agent。复用匹配必须同时比较「类别名」和**图片 id 集合**：gqyyz/water 与
+yz_seg/water 都是 100 张、同一个类别名，只比名称和图片数会把前者的任务当成后者
+（2026-11-26 首次 Agent 运行曾因此把 yz_seg/water 评成 0 张；已修复，见
+`test_bench_plan.py::test_existing_agent_task_matches_image_set`）。
+
+> 候选运行与纯 SAM3 基线的差异包含 **Agent 规划 + 模型/worker/提示词** 的综合影响，
+> 不是纯模型对比。Agent 的模型/参数和计划都记录在 run 元数据里。
+
+> 运维注意：Agent 首轮会初始化 Mem0 的本地 embedding。API 进程需要
+> `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1`（已写入 `.env`），否则会卡在
+> `hf-mirror.com` 的 HEAD 请求超时（本地缓存已存在，离线加载即可）。
+
+---
+
+## 5. 运行历史
+
+列含义：前 4 列是日期/运行 id/类型/变更；中间 8 列是 8 个类别的实例召回@0.5；
+之后是总召回、像素 micro IoU、零检出率、复核命中率、复核召回率、人工修正率；
+最后是 Agent 计划摘要和状态。类型 `baseline` = 纯 SAM3，`agent` = Agent 驱动。
+
+| 日期 | run_id | 类型 | 变更内容 | car | person | bicycle | traffic sign | gqyyz water | yz_seg water | boat | buoy | 总召回 | 像素 IoU | 零检出率 | 复核命中率 | 复核召回率 | 修正率 | Agent 计划摘要 | 状态 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-11-25 | `20261125-174034_baseline` | baseline | 初始纯 SAM3 固定基线（conf 0.35，无 tiling，standard，8 类） | 0.565 | 0.603 | 0.436 | 0.655 | 0.614 | 0.622 | 1.000 | 0.971 | 0.617 | 0.957 | 0.015 | 0.316 | 0.083 | 0.915 | 纯 SAM3 固定参数 | **baseline** |
+| 2026-11-26 | `20261126-114552_agent` | agent | 首次 Agent 候选：完整 8 类（Agent 自选 tiling/阈值；worker 2080 Ti fp16；修复任务复用误匹配后重跑 yz_seg/water） | 0.559 | 0.641 | 0.480 | 0.733 | 0.614 | 0.622 | 1.000 | 0.986 | 0.651 | 0.958 | 0.004 | 0.632 | 0.211 | 0.932 | cityscapes/car:conf=0.35,tile=on,standard; cityscapes/person:conf=0.35,tile=on,standard; cityscapes/bicycle:conf=0.35,tile=on,standard; cityscapes/traffic sign:conf=0.35,tile=on,standard; gqyyz/water:conf=0.35,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.35,tile=off,standard; yz_detect/buoy:conf=0.35,tile=on,standard | **mixed** |
+<!-- BENCH_HISTORY_END -->
+
+> 2026-11-26 的首次 Agent 运行（`20261126-112504_agent`）因 `--skip-existing` 复用匹配只比
+> 「类别名 + 图片数」，把 gqyyz/water 的任务误当成 yz_seg/water，导致该类评成 0 张。
+> 修复后重跑并只保留 `20261126-114552_agent`；旧结果目录改名为
+> `data/benchmarks/20261126-112504_agent_invalid_task_reuse/`，不计入历史。
+
+### 首次 Agent 候选分析（2026-11-26）
+
+运行 `20261126-114552_agent`：8 轮 Agent 会话（固定对话 + 规则作答 + 自动确认计划），
+worker 为 **2080 Ti / fp16**（基线是 A6000 / bf16），完整 transcript 在
+`data/benchmarks/20261126-114552_agent/agent/`。
+
+**Agent 的计划选择**（脚本只强制文件夹/类别/全部图片）：
+
+| 类别 | confidence | tiling | precision | 与基线参数相比 |
+|---|---:|---|---|---|
+| cityscapes/car, person, bicycle, traffic sign | 0.35 | **on**（2×2，overlap 0.2） | standard | 只差 tiling |
+| gqyyz/water, yz_seg/water, yz_detect/boat | 0.35 | off | standard | 相同 |
+| yz_detect/buoy | 0.35 | **on**（2×2） | standard | 只差 tiling |
+
+**总体对比**（baseline → agent）：
+
+| 指标 | 基线 | Agent | Δ |
+|---|---:|---:|---:|
+| 实例召回@0.5 | 0.6172 | 0.6509 | **+0.0337** |
+| 实例精确率@0.5 | 0.3811 | 0.2964 | **−0.0847** |
+| 像素 micro IoU | 0.9570 | 0.9576 | +0.0006 |
+| 零检出率 | 0.0155 | 0.0036 | −0.0119 |
+| 复核命中率 | 0.3164 | 0.6322 | +0.3158 |
+| 复核召回率 | 0.0828 | 0.2110 | +0.1282 |
+| 人工修正率 | 0.9154 | 0.9320 | **+0.0166（更差）** |
+| 预测实例数 | 5285 | 7167 | +1882（+35.6%） |
+
+**分类别看**：
+
+| 类别 | 召回 | 精确率 | 修正率 | 判断 |
+|---|---|---|---|---|
+| cityscapes/car | 0.565 → 0.559 | 0.285 → 0.218 | 0.942 → 0.958 | 召回没涨，误检明显变多 |
+| cityscapes/person | 0.603 → 0.642 | 0.299 → 0.217 | 0.988 → 0.991 | 召回 +0.039，代价是精确率 |
+| cityscapes/bicycle | 0.437 → 0.480 | 0.390 → 0.313 | 1.000 → 0.996 | 召回 +0.044 |
+| cityscapes/traffic sign | 0.655 → 0.733 | 0.392 → 0.345 | 0.916 → 0.919 | 小目标收益最大（+0.078） |
+| gqyyz/water | 0.614 | 0.971 | 0.470 | 与基线一致 |
+| yz_seg/water | 0.622 | 0.960 | 0.475 | 与基线一致 |
+| yz_detect/boat | 1.000 | 0.768 → 0.765 | 0.695 → 0.697 | 基本不变 |
+| yz_detect/buoy | 0.971 → 0.986 | 0.523 → **0.181** | 0.669 → **0.897** | tiling 是负收益 |
+
+**结论**：
+
+1. **管线可复现**：gqyyz/yz_seg 的 Agent 计划与基线参数完全相同，实例指标逐位一致，
+   像素 IoU 也同为 0.9754 / 0.9678（TP 差约 500 像素，属推理非确定性）。
+   说明「Agent 不干预时，评测结果能回到基线」。
+2. **tiling 在 Cityscapes 确实换来了召回，但代价是精度和人工量**：数据集召回
+   0.5827 → 0.6231（+0.040），traffic sign/bicycle/person 都有提升，car 反而略降；
+   预测数 +35%，精确率 0.333 → 0.264，像素 IoU 0.8423 → 0.8466（几乎不变），
+   修正率 0.9543 → 0.9616——人依然要改 96% 的 Cityscapes 实例。
+3. **buoy 开 tiling 是明显坏选择**：预测 128 → 376，精确率 0.523 → 0.181，
+   修正率 0.669 → 0.897，而召回只从 0.971 升到 0.986。稀疏小目标被切块后重复检出，
+   NMS 没有合住。Agent 的「按类别/目标尺度决定 tiling」还有很大改进空间。
+4. **复核指标的提升来自输入变化，不是复核算法变化**：Cityscapes 复核标记 83 → 138、
+   命中 15 → 87、命中率 0.181 → 0.630，是因为 tiling 产生的更多低置信/小目标标注
+   恰好是真实错误；gqyyz/yz_seg 仍只标 1 张，复核完整度依旧是短板。
+5. **人工修正率没有变好**：需补标（add）从 1249 降到 1139，但需删除（delete）从
+   3271 涨到 5043、需微调（adjust）1461 → 1559，净修正率 0.915 → 0.932。
+   「多检换召回」按人工成本算不划算，这正是本次把精确率和修正率纳入状态规则的原因。
+6. **状态是 mixed，不是 improved**：原规则只看召回/IoU/复核召回，这次会判 improved；
+   加入 `precision_drop=0.05`、`correction_rise=0.02` 后，精确率 −0.085 触发 regression，
+   与召回/复核召回的 improved 同时成立，因此记 **mixed**。
+7. **设备差异需要记住**：基线 A6000 bf16、本次 2080 Ti fp16。两个水类的完全复现说明
+   设备差异对这类提示词影响很小，但 Cityscapes 的变化同时混入了 Agent 规划、tiling 和
+   设备三个因素；要单独判断 tiling 的收益，最好在同一设备上做一次「同参数、只切 tiling」
+   的对照。
+
+**下一步候选建议**（按收益排序）：Agent 规划里按 probe 的框尺寸/密度决定 tiling
+（buoy 这类稀疏小目标默认关闭）；复核信号补「实例级可疑」特征；需要纯参数对照时，
+先用 `baseline` 固定参数 + 手工任务验证 tiling on/off，再让 Agent 参与。
+
+---
+
+## 6. 复跑方式
+
+```bash
+# 首次：抽样 + 固定清单 + 软链接（只做一次；--rebuild 会重新抽样）
+/home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py build
+
+# 第一次：纯 SAM3 基线（只允许跑一次；结果写 benchmarks/baseline.json）
+/home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py baseline \
+    --change "初始纯 SAM3 固定基线" --record
+
+# 之后每次改动：Agent 多轮对话 + 计划确认 + 8 类任务
+/home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py run \
+    --change "worker NMS 包含度 0.85→0.9" --record
+
+# 中断后续跑：复用同名项目，只补没跑完的类别
+/home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py run \
+    --reuse-project --skip-existing --change "…" --record
+
+# 快速验证链路（每组 1 张、每组第一个类；不写历史）
+/home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py run \
+    --smoke 1 --change "smoke"
+```
+
+运行前确保 API / worker / Agent 在线，且没有其他标注任务在跑；基线约 50–70 分钟，
+Agent 候选约 1–1.5 小时。结果在 `data/benchmarks/<run_id>/`，项目「回归集 v1」保留供浏览，
+下次运行会重建。
+
+---
+
+## 7. 局限与说明
+
+- **Cityscapes 是语义 GT**：实例由类别 mask 的连通域近似（min area 120），
+  与人画的实例不完全一致；像素 IoU 与实例指标要分开看。
+- **gqyyz GT 有已知不一致**：官方水面 mask 偶有漏标（历史报告里 11195.jpg 等），
+  低 precision 不一定是模型错。
+- **YZ检测类别不均衡**：buoy 样本少，单类指标噪声大；boat/buoy 只评两类，pontoon/pillar 不评。
+- **复核命中/召回是图片级**：系统复核项按图产生，不区分具体哪条标注；多类任务各算一次。
+- **人工修正率是估算**：见 §1 的假设；它作为「人工成本上限」的参考，不是精确工作量。
+- **Agent 非确定性**：DeepSeek 每次计划可能不同（阈值/tiling/提示词），这是被测系统的一部分；
+  transcript 和最终 spec 必须一起看。
+- **GPU/dtype 会随共享显卡变化**：每个 run 的 worker 信息（设备、dtype）记录在
+  `data/benchmarks/<run_id>/run.json`。基线在 A6000 bf16 上跑；若候选因 A6000 被占
+  切到 2080 Ti fp16，跨设备比较要把这个差异算进去，最好的做法是同一设备重跑一次。
+- **旧 Cityscapes 人工评测（2026-10-27，6 图/125 实例 micro IoU 0.8678）** 是
+  人工辅助标注流程的历史结果，不是本回归基线；旧评测项目已在回归集建立时清理。

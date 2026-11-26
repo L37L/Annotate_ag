@@ -61,8 +61,10 @@ def create_app() -> FastAPI:
         agent,
         annotations,
         assist,
+        comparisons,
         exports,
         images,
+        imports,
         internal,
         projects,
         quality,
@@ -79,6 +81,8 @@ def create_app() -> FastAPI:
     app.include_router(tasks.router, prefix="/api", tags=["tasks"])
     app.include_router(exports.router, prefix="/api", tags=["exports"])
     app.include_router(review.router, prefix="/api", tags=["review"])
+    app.include_router(imports.router, prefix="/api", tags=["imports"])
+    app.include_router(comparisons.router, prefix="/api", tags=["comparisons"])
     app.include_router(agent.router, prefix="/api", tags=["agent"])
     # worker 的回传接口不挂 /api 前缀，便于在日志里区分内外部流量
     app.include_router(internal.router, prefix="/internal", tags=["internal"])

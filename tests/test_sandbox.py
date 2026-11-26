@@ -102,6 +102,46 @@ def test_index_folder_finds_images(sandbox):
     assert refs[0].file_key  # 特征缓存键不应为空
 
 
+def test_index_folder_rel_root_keeps_project_prefix(tmp_path):
+    """只索引项目子目录时，rel_path 仍相对项目根，避免重复图片行。"""
+    from PIL import Image
+
+    root = tmp_path / "proj"
+    sub = root / "cityscapes"
+    sub.mkdir(parents=True)
+    Image.new("RGB", (20, 20), (10, 20, 30)).save(sub / "a.png")
+    refs = storage.index_folder(sub, cfg=_FakeCfg(root), rel_root=root)
+    assert len(refs) == 1
+    assert refs[0].rel_path == "cityscapes/a.png"
+
+
+def test_index_folder_rejects_over_max_images(tmp_path):
+    """误选整个大盘时，在读文件头之前就按数量上限拒绝。"""
+    root = tmp_path / "big"
+    root.mkdir()
+    for i in range(4):
+        (root / f"{i}.jpg").write_bytes(b"not-a-real-image")
+    with pytest.raises(storage.IndexLimitError, match="超过索引上限"):
+        storage.index_folder(root, cfg=_FakeCfg(root), max_images=3)
+
+
+def test_count_images_in_dir_is_flat_and_cheap(tmp_path):
+    """目录浏览只数直接子项，不递归、不读文件头。"""
+    root = tmp_path / "data"
+    sub = root / "sub"
+    sub.mkdir(parents=True)
+    (root / "a.jpg").write_bytes(b"not-a-real-image")
+    (root / "b.PNG").write_bytes(b"not-a-real-image")
+    (root / "notes.txt").write_text("x", encoding="utf-8")
+    (sub / "nested.jpg").write_bytes(b"not-a-real-image")
+    cfg = _FakeCfg(root)
+    assert storage.count_images_in_dir(root, cfg=cfg) == 2
+    assert storage.count_images_in_dir(sub, cfg=cfg) == 1
+    assert storage.has_subdirs(root) is True
+    assert storage.has_subdirs(sub) is False
+    assert storage.count_images_in_dir(tmp_path / "missing", cfg=cfg) == 0
+
+
 class _FakeCfg:
     """最小配置替身，避免测试依赖真实 configs/default.yaml 里的路径。"""
 

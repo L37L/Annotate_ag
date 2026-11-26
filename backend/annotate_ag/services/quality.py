@@ -27,8 +27,8 @@ from . import repository as repo
 
 logger = logging.getLogger(__name__)
 
-#: 人工标注优先保留；同来源再看分数与面积
-_SOURCE_RANK = {"manual": 4, "edited": 3, "verified": 4, "auto": 1}
+#: 人工标注优先保留；导入标签高于 auto、低于人工修改。
+_SOURCE_RANK = {"manual": 4, "edited": 3, "verified": 4, "imported": 2, "auto": 1}
 
 
 def _bbox(a: dict[str, Any]) -> tuple[float, float, float, float]:

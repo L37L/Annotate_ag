@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -20,7 +22,41 @@ router = APIRouter()
 # 缩略图预热：索引完成后在后台慢慢生成，避免用户第一次滚网格时
 # 每张图都同步解码原图（大盘上首屏会明显卡顿）。
 _THUMB_WARMING: set[str] = set()
+_THUMB_CANCEL: set[str] = set()
 _THUMB_LOCK = threading.Lock()
+
+# 前台正在索引时，缩略图预热主动让路。NTFS/FUSE 上缩略图需要完整解码原图，
+# 和索引的 readdir/stat/读头抢同一块盘；不暂停的话，几千张图的预热会把
+# 目录浏览和重新索引拖慢数倍。
+_FOREGROUND_IO = 0
+_IO_LOCK = threading.Lock()
+
+
+def _foreground_enter() -> None:
+    global _FOREGROUND_IO
+    with _IO_LOCK:
+        _FOREGROUND_IO += 1
+
+
+def _foreground_leave() -> None:
+    global _FOREGROUND_IO
+    with _IO_LOCK:
+        _FOREGROUND_IO = max(0, _FOREGROUND_IO - 1)
+
+
+def _foreground_busy() -> bool:
+    with _IO_LOCK:
+        return _FOREGROUND_IO > 0
+
+
+def _warm_cancelled(project_id: str) -> bool:
+    with _THUMB_LOCK:
+        return project_id in _THUMB_CANCEL
+
+
+def _cancel_warmup(project_id: str) -> None:
+    with _THUMB_LOCK:
+        _THUMB_CANCEL.add(project_id)
 
 
 def _warm_thumbnails(project_id: str) -> None:
@@ -29,14 +65,25 @@ def _warm_thumbnails(project_id: str) -> None:
         if project_id in _THUMB_WARMING:
             return
         _THUMB_WARMING.add(project_id)
+        _THUMB_CANCEL.discard(project_id)
 
     limit = int(get_config().get("storage.thumbnail_warmup_limit", 2000))
 
     def run() -> None:
         made = failed = scanned = 0
         cursor = 0
+        pending_updates: list[tuple[int, str]] = []
+
+        def flush() -> None:
+            nonlocal pending_updates
+            if pending_updates:
+                repo.set_image_thumbnails(pending_updates)
+                pending_updates = []
+
         try:
-            while scanned < limit:
+            # 让建项目/首次打开网格的请求先走，避免一上来就抢 I/O
+            time.sleep(2.0)
+            while scanned < limit and not _warm_cancelled(project_id):
                 rows = repo.list_images(
                     project_id, cursor=cursor, limit=min(200, limit - scanned)
                 )
@@ -44,6 +91,10 @@ def _warm_thumbnails(project_id: str) -> None:
                     break
                 cursor = int(rows[-1]["id"])
                 for r in rows:
+                    if _warm_cancelled(project_id):
+                        break
+                    while _foreground_busy() and not _warm_cancelled(project_id):
+                        time.sleep(0.2)
                     scanned += 1
                     thumb = r.get("thumb_path")
                     if thumb and Path(thumb).exists():
@@ -54,19 +105,25 @@ def _warm_thumbnails(project_id: str) -> None:
                         continue
                     try:
                         p = storage.ensure_thumbnail(r["id"], src)
-                        repo.set_image_thumbnail(r["id"], str(p))
+                        pending_updates.append((int(r["id"]), str(p)))
                         made += 1
                     except Exception as exc:  # noqa: BLE001
                         failed += 1
                         logger.debug("缩略图预热失败 image_id=%s: %s", r["id"], exc)
+                    if len(pending_updates) >= 50:
+                        flush()
                     # 让出一点 CPU/磁盘，别和前台请求抢
-                    if made % 20 == 0:
-                        time.sleep(0.01)
-            logger.info("项目 %s 缩略图预热完成：生成 %d，失败 %d，扫描 %d",
-                        project_id, made, failed, scanned)
+                    if made % 10 == 0:
+                        time.sleep(0.02)
+            flush()
+            logger.info("项目 %s 缩略图预热结束：生成 %d，失败 %d，扫描 %d（取消=%s）",
+                        project_id, made, failed, scanned,
+                        _warm_cancelled(project_id))
         finally:
+            flush()
             with _THUMB_LOCK:
                 _THUMB_WARMING.discard(project_id)
+                _THUMB_CANCEL.discard(project_id)
 
     threading.Thread(target=run, name=f"thumb-warm-{project_id}", daemon=True).start()
 
@@ -78,7 +135,7 @@ def _warm_thumbnails(project_id: str) -> None:
 class ClassIn(BaseModel):
     name: str
     name_en: str = ""
-    color: str = "#22d3ee"
+    color: str = ""
     synonyms: list[str] = Field(default_factory=list)
 
 
@@ -100,7 +157,7 @@ class ProjectPatch(BaseModel):
 # --------------------------------------------------------------------------- #
 
 @router.get("/browse")
-def browse(path: str | None = None) -> dict:
+def browse(path: str | None = None, include_files: bool = False) -> dict:
     """列出白名单目录下的子目录，供前端选图片文件夹。
 
     默认从第一个白名单根目录开始。路径会被沙箱校验——即使前端传了越界路径，
@@ -123,42 +180,51 @@ def browse(path: str | None = None) -> dict:
         if not base.exists():
             raise HTTPException(status_code=404, detail=f"根目录不存在：{base}")
 
-    dirs = []
+    # 只用 scandir + DirEntry.is_dir()：Linux 上直接使用 readdir 的 d_type，
+    # 不会对目录里的每张图片额外 stat。此前用 Path.is_dir()/index_folder，
+    # 一个 3000 张图的目录点一次要跑上百秒。
+    children = []
+    files = []
+    file_exts = {".json", ".txt", ".yaml", ".yml", ".names"}
     try:
-        for child in sorted(base.iterdir()):
-            if not child.is_dir() or child.name.startswith("."):
-                continue
-            dirs.append({
-                "name": child.name,
-                "path": str(child),
-                "has_subdirs": any(
-                    c.is_dir() and not c.name.startswith(".") for c in _safe_iter(child)
-                ),
-            })
+        with os.scandir(base) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    children.append(entry)
+                elif include_files and os.path.splitext(entry.name)[1].lower() in file_exts:
+                    files.append({"name": entry.name, "path": str(entry.path)})
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=f"无权限读取：{exc}") from exc
 
-    # 顺带给出当前目录下有多少张图片，便于判断选对了没有
-    image_count = 0
-    try:
-        image_count = len(storage.index_folder(base, recursive=False, cfg=cfg))
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("统计图片数失败 %s: %s", base, exc)
+    children.sort(key=lambda e: e.name)
+    files.sort(key=lambda f: f["name"])
+    dirs = [
+        {
+            "name": child.name,
+            "path": str(child.path),
+            "has_subdirs": storage.has_subdirs(child.path),
+        }
+        for child in children
+    ]
+
+    # 顺带给出当前目录下有多少张图片，便于判断选对了没有。
+    # 只数目录项，不读文件头；这是浏览流畅与否的关键。
+    image_count = storage.count_images_in_dir(base, cfg=cfg)
 
     return {
         "path": str(base),
         "parent": str(base.parent) if storage.is_under(base.parent, roots) and base != base.parent else None,
         "dirs": dirs,
+        "files": files,
         "image_count_here": image_count,
         "roots": [str(r) for r in roots],
     }
-
-
-def _safe_iter(path: Path):
-    try:
-        yield from path.iterdir()
-    except (PermissionError, OSError):
-        return
 
 
 # --------------------------------------------------------------------------- #
@@ -188,8 +254,9 @@ def create_project(body: ProjectIn) -> dict:
     for i, c in enumerate(body.classes):
         repo.add_class(
             project["id"], name=c.name, name_en=c.name_en,
-            color=c.color, synonyms=c.synonyms, order_index=i,
+            color=c.color or None, synonyms=c.synonyms, order_index=i,
         )
+    repo.normalize_class_colors(project["id"])
 
     # 建项目时若给了目录，顺手索引一次
     indexed: int | None = None
@@ -197,6 +264,10 @@ def create_project(body: ProjectIn) -> dict:
     if body.root_dir:
         try:
             indexed = _index_project(project["id"], body.root_dir)
+        except storage.IndexLimitError as exc:
+            # 误选整个大盘时不要在项目列表里留下一个空项目
+            repo.delete_project(project["id"])
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             logger.warning("建项目后索引失败：%s", exc)
             index_error = str(exc)
@@ -254,6 +325,9 @@ def delete_project(project_id: str) -> dict:
     if repo.get_project(project_id) is None:
         raise HTTPException(status_code=404, detail="项目不存在")
 
+    # 先停掉该项目的缩略图预热，避免它继续写库/读盘拖慢删除
+    _cancel_warmup(project_id)
+
     rows = db.query_all(
         "SELECT id, thumb_path FROM image WHERE project_id = ?", (project_id,)
     )
@@ -274,15 +348,21 @@ def delete_project(project_id: str) -> dict:
     except Exception as exc:  # noqa: BLE001 - 文件清理失败不该让删除接口失败
         logger.warning("清理项目目录失败 %s: %s", project_path, exc)
 
-    removed_thumbs = 0
-    for p in thumb_paths:
+    def _unlink(p: str) -> int:
         try:
-            path = Path(p)
-            if path.exists():
-                path.unlink()
-                removed_thumbs += 1
+            Path(p).unlink()
+            return 1
+        except FileNotFoundError:
+            return 0
         except Exception:  # noqa: BLE001
-            continue
+            return 0
+
+    # FUSE 上单次 unlink 约几十毫秒；4500 张串行要两分多钟。
+    # 并发删不会改变语义，却能把等待时间压到几秒。
+    removed_thumbs = 0
+    if thumb_paths:
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            removed_thumbs = sum(pool.map(_unlink, thumb_paths))
 
     return {"ok": True, "removed_thumbnails": removed_thumbs}
 
@@ -305,7 +385,8 @@ def add_class(project_id: str, body: ClassIn) -> dict:
         from .. import db
 
         db.update("class_label", {"color": body.color}, "id = ?", (c["id"],))
-        c = repo.get_class(c["id"])
+    repo.normalize_class_colors(project_id)
+    c = repo.get_class(c["id"])
     return {"class": c}
 
 
@@ -344,6 +425,8 @@ def index_project(project_id: str, body: IndexIn | None = None) -> dict:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except storage.PathNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except storage.IndexLimitError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
 
     return {
         "indexed": n,
@@ -354,10 +437,22 @@ def index_project(project_id: str, body: IndexIn | None = None) -> dict:
 
 def _index_project(project_id: str, root: str, *, recursive: bool = True,
                    limit: int | None = None) -> int:
-    refs = storage.index_folder(root, recursive=recursive, limit=limit)
-    n = repo.upsert_images(project_id, refs)
-    repo.touch_project(project_id)
-    logger.info("项目 %s 索引 %d 张（目录 %s）", project_id, n, root)
+    _foreground_enter()
+    try:
+        t0 = time.perf_counter()
+        max_images = int(get_config().get("indexing.max_images", 200000) or 0) or None
+        refs = storage.index_folder(
+            root, recursive=recursive, limit=limit, max_images=max_images,
+        )
+        t1 = time.perf_counter()
+        n = repo.upsert_images(project_id, refs)
+        repo.touch_project(project_id)
+        logger.info(
+            "项目 %s 索引 %d 张：扫描 %.2fs，写库 %.2fs（目录 %s）",
+            project_id, n, t1 - t0, time.perf_counter() - t1, root,
+        )
+    finally:
+        _foreground_leave()
     if n:
         _warm_thumbnails(project_id)
     return n

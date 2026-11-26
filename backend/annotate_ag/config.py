@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -119,6 +120,14 @@ class Config:
     def __init__(self, raw: dict[str, Any], project_root: Path):
         self._raw = raw
         self.project_root = project_root
+        # 路径属性会在每个请求/每条 DB 查询里被反复读取。数据盘是 NTFS/FUSE，
+        # 一次 resolve()/mkdir() 就要几十毫秒；这里只解析、创建一次并缓存。
+        self._lock = threading.RLock()
+        self._paths: dict[str, Path] = {}
+        self._subdirs: dict[tuple[str, ...], Path] = {}
+        self._data_root: Path | None = None
+        self._allowed_roots: list[Path] | None = None
+        self._db_path: Path | None = None
 
     def get(self, dotted: str, default: Any = None) -> Any:
         cur: Any = self._raw
@@ -140,9 +149,16 @@ class Config:
         return val
 
     def path(self, dotted: str) -> Path:
-        """取一个路径型配置，展开 ~ 并转绝对路径。"""
+        """取一个路径型配置，展开 ~ 并转绝对路径（按 key 缓存）。"""
+        with self._lock:
+            cached = self._paths.get(dotted)
+            if cached is not None:
+                return cached
         raw = self.require(dotted)
-        return Path(str(raw)).expanduser().resolve()
+        value = Path(str(raw)).expanduser().resolve()
+        with self._lock:
+            self._paths[dotted] = value
+        return value
 
     def as_dict(self) -> dict[str, Any]:
         return self._raw
@@ -151,27 +167,46 @@ class Config:
 
     @property
     def data_root(self) -> Path:
-        p = self.path("paths.data_root")
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+        with self._lock:
+            if self._data_root is None:
+                p = self.path("paths.data_root")
+                p.mkdir(parents=True, exist_ok=True)
+                self._data_root = p
+            return self._data_root
 
     @property
     def allowed_roots(self) -> list[Path]:
+        with self._lock:
+            if self._allowed_roots is not None:
+                return self._allowed_roots
         roots = [Path(str(r)).expanduser().resolve()
                  for r in self.get("paths.allowed_roots", [])]
         if not roots:
             raise ConfigError("paths.allowed_roots 不能为空——路径沙箱必须有白名单")
+        with self._lock:
+            self._allowed_roots = roots
         return roots
 
     @property
     def db_path(self) -> Path:
-        return self.data_root / "annotate.db"
+        with self._lock:
+            if self._db_path is None:
+                self._db_path = self.data_root / "annotate.db"
+            return self._db_path
 
     def subdir(self, *parts: str) -> Path:
-        """data_root 下的子目录，自动创建。"""
-        p = self.data_root.joinpath(*parts)
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+        """data_root 下的子目录，首次创建后缓存（不会每次 mkdir）。"""
+        key = tuple(str(p) for p in parts)
+        with self._lock:
+            cached = self._subdirs.get(key)
+            if cached is not None:
+                return cached
+        p = self.data_root.joinpath(*key)
+        with self._lock:
+            if key not in self._subdirs:
+                p.mkdir(parents=True, exist_ok=True)
+                self._subdirs[key] = p
+            return self._subdirs[key]
 
 
 def find_project_root(start: Path | None = None) -> Path:

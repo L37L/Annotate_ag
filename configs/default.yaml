@@ -33,11 +33,10 @@ paths:
 storage:
   thumbnail_size: 256          # 网格缩略图边长（px）
   thumbnail_format: WEBP
-  # 索引完成后后台预热多少张缩略图（避免第一次滚网格时逐张同步解码）
   # 索引后后台预生成缩略图的上限（按图片顺序扫描，已存在的会跳过）。
-  # 4500 张的项目滚到后半段时，未预热的图会临时同步生成，造成滚动卡顿；
-  # 调到 10000 覆盖常见的几千张项目。几十万张的大盘可按需调回。
-  thumbnail_warmup_limit: 10000
+  # 本机数据盘是 NTFS/FUSE，完整解码缩略图会明显抢 I/O；预热只做首屏，
+  # 其余缩略图在网格滚动时按需生成。索引进行中预热会自动暂停。
+  thumbnail_warmup_limit: 2000
   contact_sheet:
     tile: 320                  # 拼图每格边长（px）
     max_images: 16             # 单张拼图最多拼几张
@@ -48,9 +47,15 @@ indexing:
   image_extensions: [.jpg, .jpeg, .png, .bmp, .tif, .tiff, .webp]
   # 索引时忽略的目录名
   ignore_dirs: [.git, __pycache__, .cache, node_modules]
-  # 读文件头是 I/O 密集操作，用线程池并行；8 线程实测约 4~5×。
-  # 大盘上如果目录特别大，可调到 16；机械盘上过高反而会因随机 I/O 变慢。
-  workers: 8
+  # 单次建项目/重新索引的图片上限，防止误选整个大盘。
+  # 目录内图片数超过此值时，会在读文件头之前直接拒绝（HTTP 413）。
+  max_images: 200000
+  # 读文件头是 I/O 密集操作，用线程池并行。0 = 自动：
+  # min(64, max(8, CPU 核数 × 2))。
+  # 本机数据盘是 NTFS/FUSE，单次 open/stat 延迟很高：8 线程约 50 张/秒，
+  # 64 线程约 300 张/秒（4500 张从 ~70s 降到 ~15s）。纯本地 ext4 盘上
+  # 线程多也只是等 I/O；机械盘可手动调回 16 避免随机读写抖动。
+  workers: 0
   # Agent 工具（folder_stats / probe_prompt）的目录索引缓存（秒）。
   # 一轮对话会反复扫同一目录，缓存能省掉后续的重复扫描。
   cache_seconds: 60
@@ -101,6 +106,11 @@ tasks:
   progress_every_n_images: 10
   progress_every_seconds: 2.0
   job_lease_seconds: 900       # worker 认领任务后的租约；超时未心跳则回收
+
+imports:
+  # 单次同步导入的上限（防误导入整个大盘）。超出请拆分数据集。
+  max_annotations: 100000
+  max_file_mb: 512
 
 verify:
   low_confidence: 0.5          # SAM3 分数低于此值 -> borderline

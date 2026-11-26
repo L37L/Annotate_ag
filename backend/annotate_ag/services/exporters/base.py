@@ -176,7 +176,7 @@ def export_dataset(
     for img in images:
         anns = list(img.annotations)
         if options.only_verified:
-            anns = [a for a in anns if a.source in ("manual", "edited", "verified")]
+            anns = [a for a in anns if a.source in ("manual", "edited", "verified", "imported")]
             if not anns:
                 dropped_unverified += 1
                 continue

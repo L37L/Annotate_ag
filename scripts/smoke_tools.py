@@ -61,10 +61,11 @@ def main() -> int:
     print("[0] 工具定义")
     schemas = tool_schemas()
     names = [s["function"]["name"] for s in schemas]
-    check("工具定义可生成", len(schemas) == 20, f"{len(schemas)} 个：{', '.join(names)}")
+    check("工具定义可生成", len(schemas) == 22, f"{len(schemas)} 个：{', '.join(names)}")
     for required in ("list_annotations", "list_zero_detection_images",
                      "verify_annotation", "list_review_queue",
-                     "flag_for_review", "delete_annotations"):
+                     "flag_for_review", "delete_annotations",
+                     "list_imports", "create_comparison"):
         check(f"包含工具 {required}", required in names)
     # 顺序必须稳定，否则 DeepSeek 的提示词前缀每次都变、上下文缓存全失效
     check("工具顺序稳定", names == [s["function"]["name"] for s in tool_schemas()])

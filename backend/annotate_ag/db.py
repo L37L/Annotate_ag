@@ -5,7 +5,7 @@
   1. 依赖更少（少一个会随版本变化的库），部署更简单；
   2. 任务队列的认领查询（`UPDATE ... WHERE state='queued' ... RETURNING`）用显式 SQL
      表达最清楚，ORM 反而要绕；
-  3. 表结构固定且不复杂（11 张表），不需要 ORM 的关系映射能力。
+  3. 表结构固定且不复杂（16 张表），不需要 ORM 的关系映射能力。
 
 并发策略：每次操作开一个短连接（SQLite 本地连接开销是微秒级），
 开启 WAL 后读写可并发，彻底回避 sqlite3 对象的线程安全问题。
@@ -23,7 +23,7 @@ from typing import Any
 
 from .config import get_config
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # --------------------------------------------------------------------------- #
 # 表结构
@@ -92,9 +92,12 @@ CREATE TABLE IF NOT EXISTS annotation (
     area          REAL NOT NULL DEFAULT 0,
     score         REAL NOT NULL DEFAULT 0,      -- SAM3 置信度
     clip_score    REAL NOT NULL DEFAULT 0,      -- CLIP 裁剪-类别相似度
-    source        TEXT NOT NULL DEFAULT 'auto', -- auto|manual|edited
+    source        TEXT NOT NULL DEFAULT 'auto', -- auto|manual|edited|verified|imported
     model         TEXT DEFAULT '',              -- 产出该标注的模型
     prompt        TEXT DEFAULT '',              -- 产出该标注的提示词（便于追溯/重跑）
+    import_id     TEXT,                         -- 来源导入批次（v2）
+    external_id   TEXT,                         -- 源数据集内的标注 id
+    external_class TEXT,                        -- 源类别名
     version       INTEGER NOT NULL DEFAULT 1,   -- 乐观锁
     deleted_at    REAL,                         -- 软删除，支持撤销
     created_at    REAL NOT NULL,
@@ -115,6 +118,7 @@ CREATE TABLE IF NOT EXISTS task (
     failed        INTEGER NOT NULL DEFAULT 0,
     stats_json    TEXT NOT NULL DEFAULT '{}',
     error         TEXT DEFAULT '',
+    comparison_id TEXT,                         -- v2：对比任务才有值
     created_at    REAL NOT NULL,
     started_at    REAL,
     finished_at   REAL
@@ -154,6 +158,110 @@ CREATE TABLE IF NOT EXISTS review_item (
     UNIQUE (image_id, task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_review_pending ON review_item(state, score DESC);
+
+-- ------------------------------------------------------------------ --
+-- v2：数据集标签导入与对比复核
+-- ------------------------------------------------------------------ --
+
+-- 导入批次：一次 COCO/YOLO 导入
+CREATE TABLE IF NOT EXISTS label_import (
+    id            TEXT PRIMARY KEY,
+    project_id    TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    name          TEXT DEFAULT '',
+    format        TEXT NOT NULL DEFAULT '',     -- coco|yolo-detect|yolo-segment
+    source_path   TEXT NOT NULL DEFAULT '',
+    class_map_json TEXT NOT NULL DEFAULT '{}',
+    stats_json    TEXT NOT NULL DEFAULT '{}',
+    state         TEXT NOT NULL DEFAULT 'importing', -- importing|activating|active|replaced|deleted|failed
+    error         TEXT DEFAULT '',
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_import_project ON label_import(project_id, created_at DESC);
+-- 一个项目最多一个 active、一个正在导入/激活；替换时先导新批次再激活
+CREATE UNIQUE INDEX IF NOT EXISTS idx_import_one_active
+    ON label_import(project_id) WHERE state = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_import_one_pending
+    ON label_import(project_id) WHERE state IN ('importing', 'activating');
+
+-- 批次覆盖的图片（含零标注/负样本），对比范围从这里取
+CREATE TABLE IF NOT EXISTS label_import_image (
+    import_id     TEXT NOT NULL REFERENCES label_import(id) ON DELETE CASCADE,
+    image_id      INTEGER NOT NULL REFERENCES image(id) ON DELETE CASCADE,
+    has_annotations INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (import_id, image_id)
+);
+CREATE INDEX IF NOT EXISTS idx_import_image_image ON label_import_image(image_id);
+
+-- 一次“对比任务”：导入标签 vs 新一轮推理
+CREATE TABLE IF NOT EXISTS comparison (
+    id            TEXT PRIMARY KEY,
+    project_id    TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    import_id     TEXT REFERENCES label_import(id) ON DELETE SET NULL,
+    task_id       TEXT REFERENCES task(id) ON DELETE SET NULL,
+    name          TEXT DEFAULT '',
+    baseline_kind TEXT NOT NULL DEFAULT 'import',
+    scope         TEXT NOT NULL DEFAULT 'baseline', -- baseline|all
+    class_ids_json TEXT NOT NULL DEFAULT '[]',
+    match_iou     REAL NOT NULL DEFAULT 0.5,
+    unchanged_iou REAL NOT NULL DEFAULT 0.8,
+    state         TEXT NOT NULL DEFAULT 'created', -- created|running|ready|reviewing|closed|cancelled|failed
+    stats_json    TEXT NOT NULL DEFAULT '{}',
+    error         TEXT DEFAULT '',
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL,
+    finished_at   REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_comparison_task ON comparison(task_id);
+CREATE INDEX IF NOT EXISTS idx_comparison_project ON comparison(project_id, created_at DESC);
+
+-- 新推理的原始输出；永不直接进 annotation
+CREATE TABLE IF NOT EXISTS comparison_candidate (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    comparison_id TEXT NOT NULL REFERENCES comparison(id) ON DELETE CASCADE,
+    image_id      INTEGER NOT NULL REFERENCES image(id) ON DELETE CASCADE,
+    class_id      INTEGER NOT NULL,
+    bbox_x1       REAL NOT NULL,
+    bbox_y1       REAL NOT NULL,
+    bbox_x2       REAL NOT NULL,
+    bbox_y2       REAL NOT NULL,
+    polygon_json  TEXT NOT NULL DEFAULT '[]',
+    mask_index    INTEGER NOT NULL DEFAULT -1,
+    area          REAL NOT NULL DEFAULT 0,
+    score         REAL NOT NULL DEFAULT 0,
+    clip_score    REAL NOT NULL DEFAULT 0,
+    prompt        TEXT DEFAULT '',
+    created_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_candidate_comparison_image
+    ON comparison_candidate(comparison_id, image_id);
+
+-- 逐实例差异
+CREATE TABLE IF NOT EXISTS comparison_item (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    comparison_id TEXT NOT NULL REFERENCES comparison(id) ON DELETE CASCADE,
+    image_id      INTEGER NOT NULL REFERENCES image(id) ON DELETE CASCADE,
+    diff_type     TEXT NOT NULL,                 -- unchanged|modified|class_changed|added|missing
+    iou           REAL NOT NULL DEFAULT 0,
+    iou_kind      TEXT NOT NULL DEFAULT '',      -- mask|polygon|bbox
+    baseline_annotation_id INTEGER,
+    baseline_class_id      INTEGER,
+    baseline_bbox_json     TEXT NOT NULL DEFAULT '[]',
+    baseline_polygon_json  TEXT NOT NULL DEFAULT '[]',
+    baseline_updated_at    REAL,
+    candidate_id  INTEGER REFERENCES comparison_candidate(id) ON DELETE CASCADE,
+    state         TEXT NOT NULL DEFAULT 'pending',
+    resolved_annotation_id INTEGER,
+    resolved_at   REAL,
+    created_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_comp_item_image
+    ON comparison_item(comparison_id, image_id, state);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_comp_item_candidate
+    ON comparison_item(comparison_id, candidate_id) WHERE candidate_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_comp_item_baseline
+    ON comparison_item(comparison_id, baseline_annotation_id)
+    WHERE baseline_annotation_id IS NOT NULL;
 
 -- Agent 会话：awaiting_confirm 是「人工确认卡片」挂起的那个状态
 CREATE TABLE IF NOT EXISTS agent_session (
@@ -251,10 +359,62 @@ def transaction() -> Iterator[sqlite3.Connection]:
             raise
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """把 v1 旧库升到 v2。
+
+    注意：annotation 的新列索引必须**在 ALTER TABLE 之后**创建，
+    否则旧库执行 SCHEMA 时会因列不存在而直接启动失败。
+    """
+    annotation_cols = _table_columns(conn, "annotation")
+    for name, decl in (
+        ("import_id", "TEXT"),
+        ("external_id", "TEXT"),
+        ("external_class", "TEXT"),
+    ):
+        if name not in annotation_cols:
+            try:
+                conn.execute(f"ALTER TABLE annotation ADD COLUMN {name} {decl}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc):
+                    raise
+
+    task_cols = _table_columns(conn, "task")
+    if "comparison_id" not in task_cols:
+        try:
+            conn.execute("ALTER TABLE task ADD COLUMN comparison_id TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc):
+                raise
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_annotation_import "
+        "ON annotation(import_id) WHERE import_id IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_comparison "
+        "ON task(comparison_id) WHERE comparison_id IS NOT NULL"
+    )
+
+
 def init_db() -> None:
-    """建表（幂等）。"""
+    """建表 + 迁移（幂等）。
+
+    `executescript` 会隐式提交，因此不能把它和后续 ALTER 当成一个可回滚事务；
+    `user_version` 只在全部迁移成功后才写，失败时下次启动会重试。
+    """
     with transaction() as conn:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"数据库版本 {version} 高于当前程序支持的 {SCHEMA_VERSION}，"
+                "请使用更新版本的 Annotate_ag，避免旧代码写坏新库。"
+            )
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 

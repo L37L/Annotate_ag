@@ -7,12 +7,15 @@ Agent 把它解析成真实路径。任何写操作或遍历都必须先过 `res
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Iterable
 
 from ..config import Config, get_config
 from ..utils import imageio
@@ -26,6 +29,10 @@ class PathNotAllowed(PermissionError):
 
 class PathNotFound(FileNotFoundError):
     """路径不存在或类型不符。"""
+
+
+class IndexLimitError(RuntimeError):
+    """目录内图片数超过索引上限（防止误选整个大盘）。"""
 
 
 # --------------------------------------------------------------------------- #
@@ -73,6 +80,16 @@ def resolve_dir(path: str | Path, **kwargs) -> Path:
     return p
 
 
+def resolve_file(path: str | Path, **kwargs) -> Path:
+    """解析并要求是一个存在的文件（用于 COCO JSON 导入）。"""
+    p = resolve_under_roots(path, **kwargs)
+    if not p.exists():
+        raise PathNotFound(f"文件不存在：{p}")
+    if not p.is_file():
+        raise PathNotFound(f"不是文件：{p}")
+    return p
+
+
 def is_under(path: Path, roots: Iterable[Path]) -> bool:
     p = Path(path).resolve()
     return any(p == Path(r).resolve() or Path(r).resolve() in p.parents for r in roots)
@@ -117,12 +134,61 @@ def _describe_image(full: Path) -> tuple[int, int, int, float] | None:
         return None
 
 
+def count_images_in_dir(path: str | Path, *, cfg: Config | None = None) -> int:
+    """快速统计目录**直接包含**的图片数（不读文件头、不递归）。
+
+    目录浏览器只需要一个数量级正确的数字。之前这里复用了 `index_folder`，
+    在 NTFS/FUSE 上会对每张图做 stat + 读头，几千张就要几分钟，导致点一次
+    目录卡几十秒。这里只做 readdir + 后缀过滤，通常几十毫秒。
+    """
+    cfg = cfg or get_config()
+    exts = {e.lower() for e in cfg.get("indexing.image_extensions", [])}
+    n = 0
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                if os.path.splitext(entry.name)[1].lower() not in exts:
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                n += 1
+    except (PermissionError, OSError):
+        return 0
+    return n
+
+
+def has_subdirs(path: str | Path) -> bool:
+    """目录下是否还有非隐藏子目录。
+
+    用 `os.scandir` 的 DirEntry.is_dir()：Linux 上通常直接使用 readdir 的
+    d_type，不会为每个文件额外 stat；`Path.is_dir()` 则一定会 stat。
+    """
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        return True
+                except OSError:
+                    continue
+    except (PermissionError, OSError):
+        return False
+    return False
+
+
 def index_folder(
     root_dir: str | Path,
     *,
     recursive: bool = True,
     cfg: Config | None = None,
     limit: int | None = None,
+    max_images: int | None = None,
+    rel_root: str | Path | None = None,
 ) -> list[ImageRef]:
     """遍历文件夹，收集所有图片的元信息。
 
@@ -130,9 +196,22 @@ def index_folder(
     - 不解码完整像素，只读头部
     - 读不出来的文件会被跳过并记录，不会中断整个索引
     - 元信息读取是 I/O 密集的，用线程池并行（默认 8 线程，实测约 4~5×）
+
+    `rel_root`：生成 rel_path 的基准目录。任务只处理项目根下的子目录时传入
+    项目根目录，避免同一个文件以「子目录内文件名」再次入库造成重复图片。
     """
     cfg = cfg or get_config()
+    started = time.perf_counter()
     root = resolve_dir(root_dir, cfg=cfg)
+    rel_base = root
+    if rel_root:
+        candidate = Path(rel_root).resolve()
+        try:
+            root.relative_to(candidate)
+        except ValueError:
+            pass
+        else:
+            rel_base = candidate
     exts = {e.lower() for e in cfg.get("indexing.image_extensions", [])}
     ignore = set(cfg.get("indexing.ignore_dirs", []))
 
@@ -148,18 +227,33 @@ def index_folder(
             if Path(name).suffix.lower() not in exts:
                 continue
             files.append(Path(dirpath) / name)
+            if max_images is not None and len(files) > max_images:
+                raise IndexLimitError(
+                    f"目录内图片超过索引上限 {max_images} 张（{root}）。"
+                    "请选择更具体的子目录，或调大 configs/default.yaml 的 "
+                    "indexing.max_images。"
+                )
             if limit is not None and len(files) >= limit:
                 logger.info("索引达到上限 %d，提前结束", limit)
                 break
         if limit is not None and len(files) >= limit:
             break
+    walk_done = time.perf_counter()
 
-    workers = max(1, int(cfg.get("indexing.workers", 8)))
+    # 0/负数 = 自动。NTFS/FUSE 等网络或用户态文件系统单次 open/stat 延迟很高，
+    # 8 线程只能跑 ~50 张/秒；64 线程可到 ~300 张/秒。纯 CPU 机器上线程多一点
+    # 也只是等待 I/O，不会占满 CPU，因此按 CPU 核数自动放大并封顶 64。
+    raw_workers = int(cfg.get("indexing.workers", 0) or 0)
+    workers = raw_workers if raw_workers > 0 else min(
+        64, max(8, (os.cpu_count() or 8) * 2)
+    )
+    workers = max(1, min(workers, max(1, len(files))))
     if workers > 1 and len(files) >= 32:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             described = list(pool.map(_describe_image, files))
     else:
         described = [_describe_image(f) for f in files]
+    describe_done = time.perf_counter()
 
     refs: list[ImageRef] = []
     skipped = 0
@@ -170,13 +264,19 @@ def index_folder(
         w, h, size_bytes, mtime = info
         refs.append(ImageRef(
             abs_path=full,
-            rel_path=str(full.relative_to(root)),
+            rel_path=str(full.relative_to(rel_base)),
             width=w, height=h,
             size_bytes=size_bytes,
             mtime=mtime,
         ))
 
-    logger.info("索引完成：%s -> %d 张图片（跳过 %d）", root, len(refs), skipped)
+    logger.info(
+        "索引完成：%s -> %d 张图片（跳过 %d）；目录遍历 %.2fs，读头 %.2fs，"
+        "workers=%d，合计 %.2fs",
+        root, len(refs), skipped,
+        walk_done - started, describe_done - walk_done, workers,
+        time.perf_counter() - started,
+    )
     return refs
 
 
@@ -282,6 +382,39 @@ def masks_dir(project_id: str, cfg: Config | None = None) -> Path:
 def mask_file(project_id: str, image_id: int, cfg: Config | None = None) -> Path:
     """一张图的所有 mask 存在同一个文件里（按图读一次拿到全部，缓存友好）。"""
     return masks_dir(project_id, cfg) / f"{image_id}.json"
+
+
+def import_staging_dir(project_id: str, import_id: str,
+                       cfg: Config | None = None) -> Path:
+    """导入期间的暂存目录（RLE 只在有 mask 来源时才写这里）。"""
+    p = project_dir(project_id, cfg) / "imports" / import_id
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def import_mask_file(project_id: str, import_id: str, image_id: int,
+                     cfg: Config | None = None) -> Path:
+    return import_staging_dir(project_id, import_id, cfg) / f"{image_id}.json"
+
+
+def comparison_dir(project_id: str, comparison_id: str,
+                   cfg: Config | None = None) -> Path:
+    return project_dir(project_id, cfg) / "comparisons" / comparison_id
+
+
+def comparison_mask_file(project_id: str, comparison_id: str, image_id: int,
+                         cfg: Config | None = None) -> Path:
+    p = comparison_dir(project_id, comparison_id, cfg) / "masks"
+    p.mkdir(parents=True, exist_ok=True)
+    return p / f"{image_id}.json"
+
+
+def write_json_atomic(path: Path, payload) -> None:
+    """原子写 JSON：临时文件 + os.replace，避免半截文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def export_dir(name: str, cfg: Config | None = None) -> Path:

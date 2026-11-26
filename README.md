@@ -25,6 +25,35 @@ YOLO / COCO / VOC / LabelMe 数据集。
 Agent 还支持：重复/嵌套标注分析与清理（人工标注优先保留）、主提示词零检出时用同义词
 兜底、以及逐检出裁剪放大的「精确边缘」模式（更慢，但 mask 更贴合）。
 
+### 数据集已有标签导入与对比复核（v0.2）
+
+工作台顶栏「导入标签」支持 COCO JSON 与 YOLO detect/segment：
+
+- 预览会返回匹配图片（含负样本）、类别计数、建议类别映射、split 和跳过原因；
+- 标签作为正式标注导入（`source='imported'`），可编辑、可导出；
+- 导入先写 staging，成功后一次性激活；失败/进行中的批次不会出现在工作台或导出里；
+- 重导入只替换未编辑的旧标签，人工改过的标注会保留。
+
+对比不再有独立的顶栏入口：在 Agent 里说「检查这批标注里是否还有漏掉的船」，
+Agent 会先确认导入批次，再生成对比计划；确认后重新推理，结果只写成候选，
+不覆盖导入标签。跑完后统一进入现有复核队列：每图一条对比项，左侧叠加
+原标注/新推理，右侧逐实例选择 **采用新 / 保留原 / 两者都留**；
+新增候选可忽略、缺失原标注可删除。处理完自动收尾；导出只包含最终 active 标注。
+
+点「完成对比」时如果还有未处理差异，会弹窗三选一：**全部保留原标注（默认）/
+全部采用新推理 / 取消**。收尾后删除候选行与候选 mask、保留差异记录和统计，
+页面直接回到工作台并提示本次采用/保留了多少条；工作台看到的就是最终标注。
+「本图全部采用新」在后端一次事务、一次 mask 写入完成，100 条差异约 41ms
+（逐条旧实现约 3.1s）。
+
+顶栏已移除「隐藏画布 / 检查重复 / 新建对比」；重复检查改为导出前自动执行，
+发现问题弹窗提醒。
+
+```bash
+# 无 GPU 的端到端验收（隔离临时 DB，不碰生产队列）
+python scripts/smoke_import_compare.py
+```
+
 ### Agent 长期记忆（Mem0）
 
 对话原文仍存 SQLite（`agent_session` / `agent_message`），保证界面重放与断点续聊；
@@ -168,18 +197,52 @@ export DEEPSEEK_API_KEY=sk-...
 | `./scripts/run_tests.sh` | 单测：RLE / 划分 / 导出 / 路径沙箱 | 否 | 需 pytest |
 | `./scripts/smoke_sam3.sh` | SAM3 真实推理，产出叠加图供肉眼确认 | **是** | 通过 |
 | `./scripts/smoke_sam3.sh <图> <词> --via-worker` | 走 worker HTTP 的推理 + RLE 往返 | **是** | 通过 |
-| `./scripts/smoke_tools.py` | Agent 工具层（20 工具、标注检索、复核、删除确认） | 探测需要 | **40/40** |
+| `./scripts/smoke_tools.py` | Agent 工具层（22 工具、标注检索、复核、删除确认） | 探测需要 | **42/42** |
 | `./scripts/smoke_agent.py` | Agent 编排循环（假 provider，不联网） | 否 | **35/35** |
 | `./scripts/smoke_vision.py` | 视觉服务：embedding 打分 / 命名 / 查验 / 描述 | **是（A6000）** | 新增 |
 | `./scripts/smoke_memory.py` | Mem0：add/search/get_all/delete/reset（含 infer=True） | 否（本地 embedding） | **9/9** |
 | `./scripts/smoke_llm.py` | DeepSeek 连通性、function calling、JSON 模式 | 否 | 待 key |
-| `./scripts/smoke_frontend.py` | Vite 服务 + /api 代理 + 接口齐备 | 否 | **19/19** |
+| `./scripts/smoke_frontend.py` | Vite 服务 + /api 代理 + 接口齐备 | 否 | **21/21** |
+| `scripts/smoke_import_compare.py` | 导入→对比→决策→收尾→候选清理→导出 | 否（隔离临时库） | **29/29** |
+| `scripts/bench_regression.py` | 固定回归集 450 张 / 8 类：纯 SAM3 基线或 Agent 候选 | **是** | 见 [benchmarks.md](docs/spec/benchmarks.md) |
 | `./scripts/e2e_test.py` | 端到端：索引→标注→复核→导出 | **是** | **25/25** |
 
 端到端那一条是最有说服力的：它指向一个真实文件夹（LLVIP 3463 张），跑完整的
 MVP 链路，并校验导出产物的坐标、类别号、划分结果是否合法。
 
-### Cityscapes val 人工标注评测（2026-10-27）
+### 固定回归评测（regression v1）
+
+450 张、4 个数据集、8 个代表类的固定回归集（seed=42），用于比较每次
+worker / 模型 / 提示词 / Agent 改动的收益。指标定义、基线数值和运行历史见
+[docs/spec/benchmarks.md](docs/spec/benchmarks.md)。脚本用 worker 环境（drop）跑：
+
+```bash
+# 构建固定清单 + 软链接（只做一次）
+python scripts/bench_regression.py build
+
+# 第一次：纯 SAM3 固定基线（只允许跑一次）
+python scripts/bench_regression.py baseline --change "初始基线" --record
+
+# 之后每次改动：Agent 多轮对话 + 计划确认 + 8 个单类任务
+python scripts/bench_regression.py run --change "改了什么" --record
+```
+
+输出：实例召回/精确率@0.5、像素 micro IoU、零检出率、复核命中率/召回率、
+人工修正率；按类别 / 数据集 / 总体汇总，并与 `benchmarks/baseline.json` 比较状态。
+
+初始纯 SAM3 基线（2026-11-25）：实例召回 **0.617**、精确率 0.381、像素 IoU 0.957、
+零检出率 0.016、复核命中率 0.316、复核召回率 **0.083**、人工修正率 0.915。
+首次 Agent 候选（2026-11-26）：召回 **0.651**、精确率 0.296、像素 IoU 0.958、
+复核命中率 0.632、复核召回率 0.211、修正率 0.932，状态 **mixed**——Agent 给
+Cityscapes 和 buoy 开了 tiling，召回 +0.034 但预测数 +36%、精确率 −0.085，
+buoy 的修正率从 0.669 涨到 0.897。
+完整分类别表、tiling 的收益/代价分析、复核短板和每次运行历史见
+[docs/spec/benchmarks.md](docs/spec/benchmarks.md)。
+
+### Cityscapes val 人工标注评测（2026-10-27，历史）
+
+> 历史评测；旧评测项目已在固定回归集建立时清理，当前回归入口见
+> [docs/spec/benchmarks.md](docs/spec/benchmarks.md)。
 
 用 `cityscapes_cleaned/images/val` 的 6 张代表图、125 个 thing 连通域，模拟人工
 操作员走系统 API 完成点/框 SAM 辅助标注，再和官方语义 mask 逐像素对比：

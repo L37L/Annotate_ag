@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.1（2026-11）
+> 版本：0.2.2（2026-11-26）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -86,6 +86,8 @@
 | `api/review.py` | 复核队列与处理结果 |
 | `api/quality.py` | 重复/嵌套分析与清理预览 |
 | `api/exports.py` | 导出预览与执行 |
+| `api/imports.py` | COCO/YOLO 标签预览、导入、批次列表/删除 |
+| `api/comparisons.py` | 对比任务创建、进度、逐实例决策、收尾 |
 | `api/agent.py` | Agent 会话、消息、确认、记忆管理、健康检查 |
 | `api/ws.py` | 任务进度、Agent 事件 WebSocket |
 
@@ -100,6 +102,10 @@
 | `services/exporters/` | YOLO/COCO/VOC/LabelMe 导出与划分 |
 | `services/memory.py` | Mem0 封装、NullMemory 降级、记忆格式化 |
 | `services/vision.py` | 视觉服务 HTTP 客户端，失败返回 `available=false` |
+| `services/label_import.py` | COCO/YOLO 解析、图片/类别匹配、staging 与激活 |
+| `services/import_store.py` | 导入批次/批次图片/staging 标注的 SQL |
+| `services/comparison.py` | 对比创建、IoU 匹配、逐实例决策、状态机 |
+| `services/comparison_store.py` | comparison/candidate/item 的 SQL |
 
 ### 3.4 GPU Worker
 
@@ -160,18 +166,79 @@ SAM 交互：
 - API 重启不影响正在跑的任务；
 - 加卡只是多起一个 worker。
 
-### 4.3 Agent 对话
+### 4.3 导入已有标签 + 对比复核（v0.2）
+
+```text
+导入预览 POST /api/projects/{id}/imports/preview
+  → 解析 COCO/YOLO、匹配项目图片（含负样本）、返回类别映射建议
+
+导入 POST /api/projects/{id}/imports
+  → staging：annotation.deleted_at 隐藏 + RLE 写 imports/<id>/masks
+  → 合并 mask → 单事务激活 → source='imported'，旧批次 replaced
+
+对比（Agent 发起）
+  → 用户说「检查这批标注有没有漏标」→ Agent 调 list_imports
+  → Agent 调 create_comparison 生成确认卡片 → 用户确认
+  → POST /api/projects/{id}/comparisons（内部接口，不再有独立顶栏入口）
+  → comparison + task（task.comparison_id）
+  → worker 结果 submit_result 分叉：候选写 comparison_candidate，
+    mask 写 comparisons/<id>/masks，不碰正式 annotation
+  → 匹配：同类别优先、跨类别次轮，输出 comparison_item
+  → 每图一条 review_item（signals.kind='comparison'）
+
+复核队列（普通项与对比项统一）
+  → adopt_new / keep_original / keep_both / delete_baseline / ignore
+  → 单条与「本图全部采用新」都走同一个批量内核：
+      一次读候选 mask + 一次读项目 mask → 一个事务插入/软删/更新
+      → 一次写 mask → 一次复核收尾 → 一次统计
+  → 前端用接口返回值更新局部状态，不再重拉整页详情和 500 条队列
+  → 全部处理完自动收尾 review_item；导出只含最终 active 标注
+
+完成对比 POST /api/comparisons/{id}/finalize { pending_action }
+  → 还有未处理差异时前端弹窗：全部保留原（默认）/ 全部采用新 / 取消
+  → 逐图批量收尾（missing 在 adopt_new 下保留原标注）
+  → 删除 comparison_candidate 行 + comparisons/<id>/ 候选 mask
+  → comparison_item 保留、candidate_id 置空，stats 记录最终采用/保留数
+  → state=closed；前端回工作台并提示本次结果
+```
+
+### 4.4 Agent 对话
 
 ```text
 用户消息 → POST /api/agent/sessions/{id}/messages
   → loop 召回 Mem0 记忆 + 拼系统提示词
   → DeepSeek 选择工具
   → 顺序执行工具（folder_stats / probe_prompt / inspect_image / ...）
-  → 若 create_task / delete_annotations / ask_human：
+  → 若 create_task / create_comparison / delete_annotations / ask_human：
        写 pending，会话挂起 awaiting_confirm
   → 用户确认 POST /confirm
   → 真正建任务 / 删除 / 继续
   → 回复用户；后台写入 Mem0
+```
+
+### 4.5 固定回归评测（v1）
+
+```text
+build（一次性）
+  → 按 seed=42 从 4 个数据集 val/test 抽样 450 张
+  → benchmarks/regression_v1.json（固定清单）
+  → data/regression_v1/images/<dataset>/ 软链接树
+
+run（每次改动）
+  → 删除并重建「回归集 v1」项目（root=回归图片树，8 个代表类）
+  → 8 个（数据集, 类别）各开一轮 Agent 会话：
+       固定消息（文件夹/类别/提示词）→ Agent 调 folder_stats / probe_prompt
+       → 计划卡片 → 脚本校验（强制文件夹/类别/全部图片，保留 Agent 的
+         confidence/tiling/precision/prompt）→ POST /confirm
+  → worker 执行单类任务 → 复核项按 task_id 过滤
+  → bench_metrics：实例匹配 / 像素 IoU / 零检出 / 复核命中/召回 / 修正率
+  → data/benchmarks/<run_id>/（metrics/per_image/report/agent transcript）
+  → 与 benchmarks/baseline.json 比较 → 状态（improved/mixed/ok/regression）
+  → 追加 docs/spec/benchmarks.md；中断后用 --reuse-project --skip-existing 续跑
+
+baseline（仅第一次）
+  → 同样的 8 个单类任务，但直接 POST /api/projects/{id}/tasks，不经过 Agent
+  → 写 benchmarks/baseline.json
 ```
 
 ---
@@ -190,6 +257,21 @@ SAM 交互：
 | Mem0 + NullMemory 降级 | 跨会话记忆；不可用不影响主流程 | 额外 CPU/模型依赖 |
 | 计划卡片必须人工确认 | 建任务代价高，提示词错会浪费 GPU 小时 | 多一步点击 |
 | 复核优先于追求全自动 | 模型不可能全对，挑出可疑样本更有价值 | 需要人工处理队列 |
+| 导入先 staging 再激活 | 失败/进行中的批次不能污染工作台/导出 | 多一次 mask 合并 |
+| 候选独立表 + 独立 mask | 不覆盖导入标签，可逐实例决策 | 多两张表与一组文件 |
+| 多边形导入不生成 mask | 体积小、导入快；匹配时按需 rasterize | 匹配有少量 CPU 开销 |
+| `task.comparison_id` 分叉 | 避免 TaskSpec 注入与 worker 抢跑窗口 | 任务表多一列 |
+| 对比复用复核队列 | 不新增对比页面；Agent 发起对比任务，差异条目直接进现有复核队列 | ReviewPage 需分支渲染 |
+| 对比决策批量化 | 10~100 条差异逐条 resolve 会重复读 mask、重复统计、重复收尾；改为单事务批量后 100 条从 3.1s 降到 41ms | 单条失败需要显式回退 pending，事务内要逐条判 rowcount |
+| 完成对比删候选留记录 | 候选行 + mask 是临时推理产物；收尾时删除可释放磁盘，`comparison_item` 保留最终状态与统计供回看 | 已关闭对比不能再展开候选几何 |
+| 完成对比三选一 | 未处理差异不能静默丢；默认保留原标注最安全，也允许用户一次全部采用新推理 | 多一个弹窗 |
+| 顶栏只保留高频入口 | 隐藏画布、检查重复、新建对比都不再是独立按钮；检查在导出时自动做 | 功能仍保留在 Agent/导出流程里 |
+| 固定回归集 + 双模式 | 同一 450 张清单上：第一次纯 SAM3 基线，之后每次走 Agent 计划确认；指标可跨改动比较 | Agent 非确定性；候选与基线差异是综合影响 |
+| 子目录任务的 rel_path 相对项目根 | `index_folder(rel_root=项目根)`，避免 Agent 预览/子目录任务把同一文件再插一行 | 多一个参数，但修复了重复图片行 |
+| 目录浏览与索引分离 | 浏览只 readdir + 后缀计数，不读图片头；索引才读尺寸/EXIF | 浏览显示的是“目录内图片数”，不是完整元信息 |
+| 索引并发自适应 | `indexing.workers=0` 时按 CPU 自动放大并封顶 64；NTFS/FUSE 单文件延迟高，必须靠并发掩盖 | 本地机械盘可手动调回 16 |
+| 缩略图预热让路 + 批量写库 | 索引期间暂停预热；每 50 张合并一次 DB 更新 | 预热完成时间略长，但前台索引/浏览不被拖慢 |
+| 选中目录 = 当前目录 + 索引上限 | 避免“看着子目录、实际扫根目录”；后端 20 万张封顶 | 超大目录需先拆分子目录或调大 `indexing.max_images` |
 
 ---
 
@@ -200,14 +282,19 @@ SAM 交互：
 | `project` | id, name, root_dir, settings_json | 一个图片根目录 |
 | `class_label` | id, project_id, name, name_en, color | 类别 |
 | `image` | id, project_id, rel_path, abs_path, width/height, sha1, thumb_path, split, status | 图片索引 |
-| `annotation` | id, image_id, class_id, bbox, polygon_json, mask_index, score, clip_score, source, version, deleted_at | 一条标注 |
-| `task` | id, project_id, spec_json, state, total/done/failed, stats_json | 一次批量任务 |
+| `annotation` | id, image_id, class_id, bbox, polygon_json, mask_index, score, clip_score, source, import_id, external_id, external_class, version, deleted_at | 一条标注 |
+| `task` | id, project_id, spec_json, state, total/done/failed, stats_json, comparison_id | 一次批量任务 |
 | `job` | id, task_id, image_id, state, worker_id, lease_until, result_json | 单图作业 |
 | `review_item` | id, image_id, task_id, reason, score, signals_json, state | 复核项 |
 | `agent_session` | id, project_id, task_id, state, pending_json, spec_json | 对话会话 |
 | `agent_message` | session_id, role, content, tool_calls_json, usage | 对话消息 |
 | `feature_cache` | cache_key, features | SAM3 特征缓存 |
 | `event` | 任务/Agent 事件 | WebSocket 推送 |
+| `label_import` | id, project_id, format, source_path, class_map_json, stats_json, state | 一次导入批次 |
+| `label_import_image` | import_id, image_id, has_annotations | 批次覆盖图片（含负样本） |
+| `comparison` | id, project_id, import_id, task_id, scope, class_ids_json, match_iou, unchanged_iou, state, stats_json | 一次对比任务 |
+| `comparison_candidate` | id, comparison_id, image_id, class_id, bbox, polygon_json, mask_index, score | 新推理候选 |
+| `comparison_item` | id, comparison_id, image_id, diff_type, iou, baseline_*, candidate_id, state | 逐实例差异 |
 
 mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`。
 删除项目只删数据库/缩略图/mask，不删原始图片。
@@ -225,6 +312,8 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`。
 | `/api/review` | 复核队列 |
 | `/api/projects/{id}/annotations/analyze|dedupe` | 质量分析 |
 | `/api/projects/{id}/export`、`/api/exports` | 导出 |
+| `/api/projects/{id}/imports` | 标签预览/导入/批次列表/删除 |
+| `/api/projects/{id}/comparisons`、`/api/comparisons/*` | 对比创建、详情、逐实例决策、收尾 |
 | `/api/agent` | Agent 会话、确认、记忆、健康 |
 | `/internal/*` | worker 专用（claim/heartbeat/progress/result） |
 | `/ws/*` | WebSocket |
@@ -255,12 +344,13 @@ Annotate_ag/
 ├── backend/annotate_ag/
 │   ├── api/            REST/WS 路由
 │   ├── agent/          llm / tools / loop / prompts
-│   ├── services/       任务、存储、仓储、质量、导出、记忆、视觉
+│   ├── services/       任务、存储、仓储、质量、导出、记忆、视觉、导入、对比
 │   └── utils/          RLE、多边形、图像 IO
 ├── worker/             SAM3 worker、视觉服务、设备/运行时
 ├── frontend/src/       React 页面、组件、画布、store
 ├── configs/            default.yaml / llm.yaml / models.yaml
-├── scripts/            启动、冒烟、评测、部署辅助
+├── scripts/            启动、冒烟、评测（含 bench_regression）、部署辅助
+├── benchmarks/         固定回归集配置/清单/基线（regression_v1.*）
 ├── tests/              单元测试
 └── docs/
     ├── spec/           本目录（纳入 Git）
@@ -277,6 +367,8 @@ Annotate_ag/
 - 新增导出格式：实现 `services/exporters/base.py`；
 - 新增 Agent 工具：在 `tools.py` 添加 schema + 实现 + 注册；
 - 新增视觉能力：在 `vision_server.py` 加端点 + `services/vision.py` 客户端；
+- 新增导入格式：在 `services/label_import.py` 增加 parser 分支；
+- 新增对比匹配策略：在 `services/comparison.match_image` 增加分类/阈值；
 - 3D：新增帧/点云/3D 框表，worker 加检测/跟踪，前端加点云查看器。
 
 **当前限制**
@@ -285,4 +377,8 @@ Annotate_ag/
 - 没有应用层鉴权，公网必须由反向代理保护；
 - 多类别 UI/计划卡片仍以单类为主；
 - stuff/语义分割、3D 尚未实现；
-- Agent 同步返回，不逐 token 流式。
+- Agent 同步返回，不逐 token 流式；
+- 导入 v0.2 同步执行，默认 10 万条 / 512MB 上限；
+- 对比画布只画 polygon/bbox，不展示 mask 叠加；
+- 导入仍在前端对话框完成；对比由 Agent 发起（`list_imports` → `create_comparison`），
+  没有独立对比入口；完成对比会删除候选几何，已关闭对比不能再展开候选。

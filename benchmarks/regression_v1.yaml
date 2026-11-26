@@ -1,0 +1,99 @@
+# 固定回归评测集 v1
+#
+# 固定 450 张、4 个数据集、8 个评测类别；seed=42 抽样一次后清单固定。
+# 第一次跑纯 SAM3 基线（baseline），之后每次改动都走 Agent 多轮对话 + 计划确认（run）。
+#
+# 路径只允许在 configs/default.yaml 的 allowed_roots 下；本机数据盘在 /media/ddc/新加卷/hys。
+
+version: 1
+seed: 42
+project_name: 回归集 v1
+runtime_root: data/regression_v1
+manifest: benchmarks/regression_v1.json
+baseline_file: benchmarks/baseline.json
+doc: docs/spec/benchmarks.md
+
+matching:
+  match_iou: 0.5          # 实例匹配阈值（同类别、一对一）
+  perfect_iou: 0.9        # >= 此值视为无需人工微调
+
+tolerances:
+  recall_drop: 0.02       # 总实例召回下降超过此值 -> regression
+  iou_drop: 0.01          # 像素 micro IoU 下降超过此值 -> regression
+  review_recall_drop: 0.02
+  precision_drop: 0.05    # 总精确率下降超过此值 -> regression（防止靠多检换召回）
+  correction_rise: 0.02   # 人工修正率上升超过此值 -> regression（人工成本变高）
+  # 同时触发 regression 和 improved 时状态为 mixed
+
+# 纯 SAM3 固定基线参数（baseline 子命令使用）
+baseline:
+  confidence: 0.35
+  tiling: false
+  precision: standard
+  nms_iou: 0.6
+  nms_containment: 0.85
+  smooth_level: medium
+
+# Agent 驱动（run 子命令）。计划里的 confidence/tiling/precision/prompt 由 Agent 决定并保留；
+# 脚本只强制：文件夹=数据集子目录、类别=目标类、覆盖该文件夹全部图片。
+agent:
+  max_turns: 6
+  message: |
+    这是固定回归评测，请不要处理项目里的其它目录。
+    只处理文件夹：{folder}
+    标注类别：{class_name}
+    英文提示词：{prompt}
+    要求：先用 probe_prompt 抽样确认提示词，再给我一张标注计划卡片；
+    计划必须覆盖该文件夹下的全部图片（不要只做小批量）。
+  follow_up: |
+    请继续，按上面的要求处理文件夹 {folder}、类别 {class_name}、提示词 {prompt}，
+    给出标注计划卡片。
+  default_answer: 按你的建议继续。
+
+datasets:
+  cityscapes:
+    display: Cityscapes val
+    root: /media/ddc/新加卷/hys/ljf/mmsegmentation-main/mmsegmentation-main/data/cityscapes_cleaned
+    images_dir: images/val
+    gt_dir: annotations/val
+    gt_type: semantic
+    sample: 150
+    min_instance_area: 120
+    classes:
+      car:            {gt_value: 13, prompt: car}
+      person:         {gt_value: 11, prompt: person}
+      bicycle:        {gt_value: 18, prompt: bicycle}
+      "traffic sign": {gt_value: 7,  prompt: traffic sign}
+
+  gqyyz:
+    display: gqyyz test2 水
+    root: /media/ddc/新加卷/hys/ljf/mmsegmentation-main/mmsegmentation-main/data/gqyyz
+    images_dir: image/test2
+    gt_dir: annotation/test2
+    gt_type: semantic
+    sample: 100
+    min_instance_area: 400
+    classes:
+      water: {gt_value: 1, prompt: water}
+
+  yz_seg:
+    display: yz_seg val 水
+    root: /media/ddc/新加卷/hys/ljf/mmsegmentation-main/mmsegmentation-main/data/yz_seg_4500
+    images_dir: images/val
+    gt_dir: annotation/val
+    gt_type: semantic
+    sample: 100
+    min_instance_area: 400
+    classes:
+      water: {gt_value: 1, prompt: water}
+
+  yz_detect:
+    display: YZ检测（船/浮标）
+    root: /media/ddc/新加卷/hys/ljf/Annotate_ag/dataset/test_data
+    images_dir: images
+    labels_dir: label_image
+    gt_type: yolo
+    sample: 100
+    classes:
+      boat: {gt_id: 1,  prompt: boat}
+      buoy: {gt_id: 10, prompt: buoy}

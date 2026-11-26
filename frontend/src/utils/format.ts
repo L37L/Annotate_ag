@@ -44,6 +44,7 @@ export const STATUS_META: Record<string, { label: string; color: string }> = {
   verified: { label: '已确认', color: '#4ade80' },
   needs_review: { label: '待复核', color: '#fbbf24' },
   empty: { label: '无检出', color: '#52525b' },
+  imported: { label: '导入', color: '#22d3ee' },
 }
 
 export function statusMeta(status: string): { label: string; color: string } {

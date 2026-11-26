@@ -33,6 +33,7 @@ export default function ExportPage() {
   const [outName, setOutName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [qualityNote, setQualityNote] = useState('')
   const [existing, setExisting] = useState<{ name: string; size_bytes: number; modified: number }[]>([])
 
   useEffect(() => {
@@ -76,7 +77,26 @@ export default function ExportPage() {
   const runExport = async () => {
     setBusy(true)
     setError('')
+    setQualityNote('')
     try {
+      // 导出前自动做一次重复/嵌套检查；检查失败不阻断导出。
+      try {
+        const q = await api.analyzeAnnotations(projectId, { limit_images: 500 })
+        if (q.duplicate_groups > 0) {
+          const ok = window.confirm(
+            `导出前抽样检查发现 ${q.duplicate_groups} 组重复/嵌套标注，` +
+              `约 ${q.removable} 条可清理。\n\n` +
+              '建议先回复核队列确认。仍然继续导出吗？',
+          )
+          if (!ok) return
+          setQualityNote(
+            `导出前检查：${q.duplicate_groups} 组重复/嵌套，约 ${q.removable} 条可清理。` +
+              `（${q.recommendation}）`,
+          )
+        }
+      } catch {
+        /* 质量检查是可选提醒，失败不阻断导出 */
+      }
       const r = await api.runExport(projectId, { export: spec, output_name: outName })
       setResult(r)
       const e = await api.listExports()
@@ -104,6 +124,7 @@ export default function ExportPage() {
       </header>
 
       {error && <div className="err">{error}</div>}
+      {qualityNote && <div className="warn-box">{qualityNote}</div>}
 
       <div className="export-layout">
         <section className="export-options">

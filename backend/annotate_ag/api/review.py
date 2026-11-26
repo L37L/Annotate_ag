@@ -29,11 +29,27 @@ class ResolveIn(BaseModel):
 
 
 @router.get("/projects/{project_id}/review")
-def list_review(project_id: str, state: str = "pending", limit: int = 200) -> dict:
-    """按分数从高到低列出复核项（最可疑的排最前）。"""
+def list_review(project_id: str, state: str = "pending", limit: int = 200,
+                comparison_id: str | None = None,
+                task_id: str | None = None) -> dict:
+    """按分数从高到低列出复核项（最可疑的排最前）。
+
+    `comparison_id` 只列出某次对比的差异项；`task_id` 只列出某个任务的复核项
+    （固定回归评测按任务取复核命中率时用）。
+    """
     if repo.get_project(project_id) is None:
         raise HTTPException(status_code=404, detail="项目不存在")
-    items = repo.list_review_items(project_id, state=state, limit=int(limit))
+    filter_task_id = task_id or None
+    if comparison_id:
+        from ..services import comparison_store
+
+        comp = comparison_store.get_comparison(comparison_id)
+        if comp is None or comp["project_id"] != project_id:
+            raise HTTPException(status_code=404, detail="对比不存在")
+        filter_task_id = comp.get("task_id")
+    items = repo.list_review_items(
+        project_id, state=state, limit=int(limit), task_id=filter_task_id
+    )
     return {"items": items, "counts": repo.review_counts(project_id)}
 
 
@@ -58,10 +74,42 @@ def resolve_review(review_id: int, body: ResolveIn) -> dict:
     item = repo.get_review_item(review_id)
     if item is None:
         raise HTTPException(status_code=404, detail="复核项不存在")
+    signals = item.get("signals_json") or {}
+    is_comparison = signals.get("kind") == "comparison"
+    image_id = int(item["image_id"])
+
+    if is_comparison:
+        if body.state == "fixed":
+            raise HTTPException(
+                status_code=400,
+                detail="对比项请在对比列表里逐实例选择“采用新/保留原”",
+            )
+        from ..services import comparison
+
+        action = "keep_original" if body.state == "accepted" else "ignore"
+        comp_view = None
+        try:
+            result = comparison.resolve_all(
+                str(signals.get("comparison_id")), image_id, action
+            )
+            comp_view = result.get("comparison")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("收尾对比项失败 review=%s: %s", review_id, exc)
+        # 放在 resolve_all 之后：_refresh_review 在 pending 清空时会自动
+        # 写 accepted/fixed，这里以用户明确选择（尤其 ignored）为最终状态。
+        if not repo.resolve_review_item(review_id, body.state):
+            raise HTTPException(status_code=404, detail="复核项不存在")
+        # 不覆盖 image.status/review_score：导入标签的状态由导入批次维护
+        image = repo.get_image(image_id)
+        counts = repo.review_counts(image["project_id"]) if image else {}
+        return {
+            "ok": True, "state": body.state, "image_id": image_id,
+            "counts": counts, "comparison": True, "comparison_view": comp_view,
+        }
+
     if not repo.resolve_review_item(review_id, body.state):
         raise HTTPException(status_code=404, detail="复核项不存在")
 
-    image_id = int(item["image_id"])
     if body.state == "accepted":
         repo.set_image_status(image_id, "verified")
     elif body.state == "fixed":
