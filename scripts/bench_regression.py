@@ -1199,6 +1199,8 @@ def _render_report(
         "- 指标口径见 `docs/spec/benchmarks.md`；逐图明细见同目录 `per_image.json`。",
         "- 语义 GT 的实例来自类别 mask 连通域；YZ检测用 YOLO 框。",
         "- 复核命中/召回按「任务-图片」统计；候选模式与纯 SAM3 基线的差异包含 Agent 规划的影响。",
+        "- 严重错误图、复核召回@预算、thing/stuff 分组和边际精度是新增报告；"
+        "状态判定仍使用 `benchmarks/regression_v1.yaml` 的 v1 tolerances。",
         "",
     ]
     return "\n".join(lines)
@@ -1240,11 +1242,55 @@ def record_doc(
     print(f"已追加运行记录到 {doc}")
 
 
+def _baseline_with_defaults(
+    cfg: dict[str, Any], baseline: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """补齐旧 baseline.json 缺少的字段（worker / groups）。
+
+    - worker：旧文件只写了总体/分类别指标，worker 信息在对应 run.json 里；
+      补上后 device_mismatch 才能对旧基线生效。
+    - groups：旧文件没有 thing/stuff 分组；按当前配置的 kind 合成，
+      让新报告能和旧基线比较分组指标（不改变 v1 门禁）。
+    """
+    if not baseline:
+        return baseline
+    out = deepcopy(baseline)
+    if not out.get("worker"):
+        run_id = str(out.get("run_id") or "")
+        run_json = ROOT / "data/benchmarks" / run_id / "run.json"
+        if run_id and run_json.exists():
+            try:
+                out["worker"] = json.loads(
+                    run_json.read_text(encoding="utf-8")
+                ).get("worker")
+            except (OSError, ValueError):
+                pass
+    if not out.get("groups") and out.get("classes"):
+        by_kind: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for key, summary in out["classes"].items():
+            dataset, class_name = key.split("/", 1)
+            cfg_class = (
+                ((cfg.get("datasets") or {}).get(dataset, {}).get("classes") or {})
+                .get(class_name) or {}
+            )
+            item = dict(summary)
+            item["name"] = key
+            item["kind"] = str(cfg_class.get("kind") or "thing")
+            by_kind[item["kind"]].append(item)
+        out["groups"] = {
+            kind: {**bm.merge_summaries(items, name=kind), "kind": kind}
+            for kind, items in by_kind.items()
+        }
+    return out
+
+
 def _load_baseline(cfg: dict[str, Any]) -> dict[str, Any] | None:
     path = ROOT / cfg["baseline_file"]
     if not path.exists():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    return _baseline_with_defaults(
+        cfg, json.loads(path.read_text(encoding="utf-8")),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1348,6 +1394,7 @@ def run_baseline(
         "config_sha1": meta["config_sha1"],
         "manifest_sha1": meta["manifest_sha1"],
         "review_policy_version": REVIEW_POLICY_VERSION,
+        "worker": meta.get("worker"),
         "classes": agg["classes"], "datasets": agg["datasets"],
         "groups": agg.get("groups") or {},
         "overall": agg["overall"],
@@ -1623,6 +1670,13 @@ def reevaluate_run(cfg: dict[str, Any], run_id: str, api_base: str) -> int:
     api = Api(api_base)
     api.get(f"/api/projects/{pid}")  # 项目不存在会抛错
     classes = project_classes(api, pid)
+    # 运行时清单只有 rel_path；评测需要 image_id。和 --reuse-project 一样
+    # 从项目里的图片反查，否则 evaluate_class 会 KeyError。
+    by_rel = _project_images(api, pid)
+    for entry in runtime["entries"]:
+        image_id = by_rel.get(entry["rel_path"])
+        if image_id is not None:
+            entry["image_id"] = int(image_id)
     groups = _entry_groups(runtime)
     results: dict[str, dict[str, Any]] = {}
     for key, old in metrics.get("classes", {}).items():

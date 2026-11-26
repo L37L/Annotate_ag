@@ -143,6 +143,7 @@ yz_seg/water 都是 100 张、同一个类别名，只比名称和图片数会�
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 2026-11-25 | `20261125-174034_baseline` | baseline | 初始纯 SAM3 固定基线（conf 0.35，无 tiling，standard，8 类） | 0.565 | 0.603 | 0.436 | 0.655 | 0.614 | 0.622 | 1.000 | 0.971 | 0.617 | 0.957 | 0.015 | 0.316 | 0.083 | 0.915 | 纯 SAM3 固定参数 | **baseline** |
 | 2026-11-26 | `20261126-114552_agent` | agent | 首次 Agent 候选：完整 8 类（Agent 自选 tiling/阈值；worker 2080 Ti fp16；修复任务复用误匹配后重跑 yz_seg/water） | 0.559 | 0.641 | 0.480 | 0.733 | 0.614 | 0.622 | 1.000 | 0.986 | 0.651 | 0.958 | 0.004 | 0.632 | 0.211 | 0.932 | cityscapes/car:conf=0.35,tile=on,standard; cityscapes/person:conf=0.35,tile=on,standard; cityscapes/bicycle:conf=0.35,tile=on,standard; cityscapes/traffic sign:conf=0.35,tile=on,standard; gqyyz/water:conf=0.35,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.35,tile=off,standard; yz_detect/buoy:conf=0.35,tile=on,standard | **mixed** |
+| 2026-11-26 | `20261126-184206_agent` | agent | main: probe 阈值扫描/分块对照 + 复核信号校准 + 评测报告增强 | 0.566 | 0.603 | 0.409 | 0.590 | 0.614 | 0.622 | 1.000 | 0.971 | 0.597 | 0.957 | 0.010 | 0.987 | 0.444 | 0.911 | cityscapes/car:conf=0.35,tile=off,standard; cityscapes/person:conf=0.35,tile=off,standard; cityscapes/bicycle:conf=0.45,tile=off,standard; cityscapes/traffic sign:conf=0.45,tile=off,standard; gqyyz/water:conf=0.35,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.45,tile=off,standard; yz_detect/buoy:conf=0.35,tile=off,standard | **regression** |
 <!-- BENCH_HISTORY_END -->
 
 > 2026-11-26 的首次 Agent 运行（`20261126-112504_agent`）因 `--skip-existing` 复用匹配只比
@@ -219,6 +220,49 @@ worker 为 **2080 Ti / fp16**（基线是 A6000 / bf16），完整 transcript �
 **下一步候选建议**（按收益排序）：Agent 规划里按 probe 的框尺寸/密度决定 tiling
 （buoy 这类稀疏小目标默认关闭）；复核信号补「实例级可疑」特征；需要纯参数对照时，
 先用 `baseline` 固定参数 + 手工任务验证 tiling on/off，再让 Agent 参与。
+
+### main 策略验证（2026-11-26，`20261126-184206_agent`）
+
+这次跑的是 main 上的通用策略（probe 阈值扫描/分块对照 + 复核信号校准），
+不是按类别调参。Agent 在 8/8 类都调用了 `compare_tiling` 和
+`recommend_params`；确定性策略全部选择 **tiling=off**，bicycle/traffic sign/boat
+的阈值为 0.45，其余 0.35。`create_task` 的 `verification.review` 都带上了
+probe 校准值（例如 buoy 的 expected_absence_rate=0.5、bicycle=0.357）。
+
+| 指标 | baseline | 本次 main | Δ |
+|---|---:|---:|---:|
+| 实例召回 | 0.6172 | 0.5967 | **−0.0205** |
+| 实例精确率 | 0.3811 | 0.4047 | **+0.0236** |
+| 像素 IoU | 0.9570 | 0.9571 | +0.0001 |
+| 零检出率 | 0.0155 | 0.0096 | −0.0059 |
+| 复核命中率 | 0.3164 | **0.9867** | +0.6703 |
+| 复核召回率 | 0.0828 | **0.4439** | +0.3611 |
+| 人工修正率 | 0.9154 | 0.9112 | −0.0042 |
+| 预测 / 匹配 | 5285 / 2014 | 4811 / 1947 | −474 / −67 |
+
+**状态是 regression，但原因是召回刚好越过 0.02 门限**（−0.0205），
+精确率和修正率都是改善；`review_recall` 因为旧 baseline 没有
+`review_policy_version`，按设计不参与判定。复核队列命中率 0.9867、
+recall@20% 预算 0.2003，说明「零检出门控 + 相对 tiny + 灰区分数」把
+之前的零检出误报压下去了。
+
+分类别看，主要召回损失在 traffic sign（0.590 vs baseline 0.655）和
+bicycle（0.409 vs 0.437）；car/person 与 baseline 基本一致。precision
+收益最大的是 boat（0.895 vs 0.768）和 bicycle（0.482 vs 0.390）；
+buoy 关掉 tiling 后 precision 0.523（上次开 tiling 是 0.181）、修正率 0.677
+（上次 0.897）。也就是说，上次的「多检换召回」被纠正成了「少检换精度」。
+
+策略为什么全关 tiling：`tiling_advice` 要求零检出改善 ≥0.10 且检出膨胀
+≤2.0x、分数/clip margin 不明显下降。traffic sign/person 的 probe 零检出改善
+是 0.084（差 0.016），buoy 的检出膨胀是 4.43x；按当前全局默认值都被拒绝。
+**这是策略的保守取舍，不是 bug。** 是否放宽 `min_zero_gain` 必须用与
+`benchmarks/regression_v1.json` 不重叠的 calibration split 决定，不能拿这次
+回归结果反调。
+
+设备差异：baseline 是 A6000 bf16，本次是 2080 Ti fp16，`device_mismatch=true`；
+旧 baseline 的 worker 信息从对应 `run.json` 补齐后检测出来的。`marginal_precision`
+为 null 是因为本次预测数比 baseline 少（没有“新增检出”可算）；
+`thing_recall −0.0228`、`stuff_iou 0.0` 是新增分组报告。
 
 ---
 

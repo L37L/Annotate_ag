@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -163,6 +164,32 @@ def test_compare_marginal_precision_and_policy_version():
     assert out["deltas"]["review_recall"] is not None
     # (2100-2014)/(7000-5285) = 86/1715
     assert out["deltas"]["marginal_precision"] == round(86 / 1715, 4)
+
+
+def test_baseline_defaults_fill_worker_and_groups(tmp_path, monkeypatch):
+    monkeypatch.setattr(br, "ROOT", tmp_path)
+    run_dir = tmp_path / "data/benchmarks/r1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({
+        "worker": {"info": {"gpu": "A6000", "dtype": "bfloat16"}},
+    }), encoding="utf-8")
+    cfg = {"datasets": {"ds": {"classes": {
+        "a": {"kind": "thing"}, "w": {"kind": "stuff"},
+    }}}}
+    baseline = {
+        "run_id": "r1",
+        "classes": {
+            "ds/a": {"gt": 2, "pred": 2, "matched": 2, "perfect": 2,
+                     "adjust": 0, "add": 0, "delete": 0},
+            "ds/w": {"gt": 3, "pred": 3, "matched": 3, "perfect": 3,
+                     "adjust": 0, "add": 0, "delete": 0},
+        },
+    }
+    out = br._baseline_with_defaults(cfg, baseline)
+    assert out["worker"]["info"]["gpu"] == "A6000"
+    assert out["groups"]["thing"]["gt"] == 2
+    assert out["groups"]["stuff"]["gt"] == 3
+    assert out["groups"]["thing"]["kind"] == "thing"
 
 
 def test_render_report_includes_new_sections():
