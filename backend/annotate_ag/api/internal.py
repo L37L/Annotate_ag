@@ -268,6 +268,13 @@ def _bump_task(task_id: str) -> None:
             finished_at=db.now(),
         )
         db.emit_event("task_finished", p, task_id=task_id)
+        # 任务完成后的有预算 VLM 抽查（daemon 线程，不阻塞结果回写）
+        try:
+            from ..services import vlm_review
+
+            vlm_review.maybe_schedule_vlm_review(task_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("调度自动 VLM 复核失败 task=%s", task_id)
     else:
         db.emit_event("task_progress", p, task_id=task_id)
     try:

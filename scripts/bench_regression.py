@@ -1337,9 +1337,27 @@ def _rescore_clip(api: "Api", task_id: str) -> dict[str, Any]:
         return {"available": False, "error": str(exc)}
 
 
+def _vlm_review(api: "Api", task_id: str) -> dict[str, Any]:
+    """可选：任务完成后同步跑有预算的 VLM 抽查（只写复核证据）。"""
+    try:
+        result = api.post(
+            f"/api/tasks/{task_id}/vlm_review", {}, timeout=1800.0,
+        )
+        print(
+            f"  VLM 抽查：checked={result.get('checked')} "
+            f"zero={result.get('zero_checked')} upserts={result.get('review_upserts')}",
+            flush=True,
+        )
+        return result
+    except Exception as exc:  # noqa: BLE001
+        print(f"  VLM 抽查失败（忽略）：{exc}", flush=True)
+        return {"available": False, "error": str(exc)}
+
+
 def run_baseline(
     cfg: dict[str, Any], *, api_base: str, worker: str, change: str,
     record: bool, force: bool, rescore_clip: bool = False,
+    vlm_review: bool = False,
 ) -> int:
     baseline_path = ROOT / cfg["baseline_file"]
     if baseline_path.exists() and not force:
@@ -1365,6 +1383,7 @@ def run_baseline(
             task = wait_task(api, str(task["id"]))
             if rescore_clip:
                 _rescore_clip(api, str(task["id"]))
+            vlm_result = _vlm_review(api, str(task["id"])) if vlm_review else None
             ev = evaluate_class(
                 api, pid, str(task["id"]), entries, class_name=class_name,
                 class_by_id=classes,
@@ -1374,6 +1393,8 @@ def run_baseline(
             )
             ev["task_state"] = task["state"]
             ev["spec"] = spec
+            if vlm_result is not None:
+                ev["vlm_review"] = vlm_result
             results[_class_key(dataset, class_name)] = ev
             print(
                 f"  {dataset}/{class_name}: {task['state']}，"
@@ -1457,7 +1478,8 @@ def run_agent(
     cfg: dict[str, Any], *, api_base: str, worker: str, change: str,
     record: bool, smoke: int | None,
     reuse_project: bool = False, skip_existing: bool = False,
-    rescore_clip: bool = False, require_same_device: bool = False,
+    rescore_clip: bool = False, vlm_review: bool = False,
+    require_same_device: bool = False,
 ) -> int:
     if reuse_project:
         api = Api(api_base)
@@ -1512,6 +1534,9 @@ def run_agent(
                     )
                     if rescore_clip:
                         _rescore_clip(api, str(existing["id"]))
+                    vlm_result = (
+                        _vlm_review(api, str(existing["id"])) if vlm_review else None
+                    )
                     ev = evaluate_class(
                         api, pid, str(existing["id"]), entries,
                         class_name=class_name, class_by_id=classes,
@@ -1521,6 +1546,8 @@ def run_agent(
                     )
                     ev["task_state"] = existing["state"]
                     ev["spec"] = existing.get("spec_json") or {}
+                    if vlm_result is not None:
+                        ev["vlm_review"] = vlm_result
                     transcript, sid = _agent_transcript(
                         api, pid, dataset, class_name,
                     )
@@ -1576,6 +1603,7 @@ def run_agent(
             task = wait_task(api, str(task["id"]))
             if rescore_clip:
                 _rescore_clip(api, str(task["id"]))
+            vlm_result = _vlm_review(api, str(task["id"])) if vlm_review else None
             ev = evaluate_class(
                 api, pid, str(task["id"]), entries, class_name=class_name,
                 class_by_id=classes,
@@ -1585,6 +1613,8 @@ def run_agent(
             )
             ev["task_state"] = task["state"]
             ev["spec"] = conv.get("spec") or {}
+            if vlm_result is not None:
+                ev["vlm_review"] = vlm_result
             ev["agent"] = {
                 "session_id": conv.get("session_id"),
                 "timeline": conv.get("timeline"),
@@ -1745,12 +1775,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_base.add_argument("--force", action="store_true", help="覆盖已有基线（谨慎）")
     p_base.add_argument("--rescore-clip", action="store_true",
                         help="任务完成后用 Vision 给标注补 clip 分并重算复核")
+    p_base.add_argument("--vlm-review", action="store_true",
+                        help="任务完成后同步跑有预算的 VLM 抽查（只写复核证据）")
 
     p_run = sub.add_parser("run", help="Agent 驱动回归")
     p_run.add_argument("--change", required=True)
     p_run.add_argument("--record", action="store_true")
     p_run.add_argument("--rescore-clip", action="store_true",
                        help="任务完成后用 Vision 给标注补 clip 分并重算复核")
+    p_run.add_argument("--vlm-review", action="store_true",
+                       help="任务完成后同步跑有预算的 VLM 抽查（只写复核证据）")
     p_run.add_argument("--smoke", type=int, default=None,
                        help="每组只跑前 N 张、每组第一个类（验证链路）")
     p_run.add_argument("--reuse-project", action="store_true",
@@ -1788,6 +1822,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cfg, api_base=args.api, worker=args.worker,
             change=args.change, record=bool(args.record), force=bool(args.force),
             rescore_clip=bool(args.rescore_clip),
+            vlm_review=bool(args.vlm_review),
         )
     if args.command == "run":
         return run_agent(
@@ -1796,6 +1831,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reuse_project=bool(args.reuse_project),
             skip_existing=bool(args.skip_existing),
             rescore_clip=bool(args.rescore_clip),
+            vlm_review=bool(args.vlm_review),
             require_same_device=bool(args.require_same_device),
         )
     if args.command == "record":

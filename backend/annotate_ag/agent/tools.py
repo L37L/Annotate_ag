@@ -92,6 +92,7 @@ _TOOL_ORDER = (
     "inspect_image",
     "score_crop",
     "verify_annotation",
+    "vlm_review_task",
     "list_annotations",
     "list_zero_detection_images",
     "list_tasks",
@@ -273,6 +274,33 @@ def tool_schemas() -> list[dict[str, Any]]:
                     "type": "string",
                     "enum": ["crop", "full"],
                     "description": "crop=只看标注区域（查误标）；full=看整图+mask（查漏标）",
+                },
+            },
+            required=[],
+        ),
+        tool_schema(
+            "vlm_review_task",
+            "对已完成的任务做一次**有预算的 VLM 抽查**：自动挑最可疑的标注"
+            "（灰区分数/极小目标/clip 低）和零检出图，调用本地 VLM 判断，"
+            "把 accept/reject/uncertain、置信度、理由写进复核队列。"
+            "只加复核证据，不自动删/补标注；默认每任务 20 条标注 + 5 张零检出图。"
+            "任务跑完、用户要求查质量或准备导出前使用；单条标注仍优先 verify_annotation。",
+            {
+                "task_id": {
+                    "type": "string",
+                    "description": "任务 id；留空则取当前项目最近一个已完成任务",
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "已经做过时是否强制重跑，默认 false",
+                },
+                "max_detections": {
+                    "type": "integer",
+                    "description": "抽查标注数上限，默认用配置（20）",
+                },
+                "max_zero_images": {
+                    "type": "integer",
+                    "description": "抽查零检出图上限，默认用配置（5）",
                 },
             },
             required=[],
@@ -544,6 +572,7 @@ class ToolRegistry:
             "inspect_image": self._inspect_image,
             "score_crop": self._score_crop,
             "verify_annotation": self._verify_annotation,
+            "vlm_review_task": self._vlm_review_task,
             "list_annotations": self._list_annotations,
             "list_zero_detection_images": self._list_zero_detection_images,
             "list_tasks": self._list_tasks,
@@ -1453,6 +1482,35 @@ class ToolRegistry:
             "class_name": class_name or class_name_en,
             "class_name_en": class_name_en or class_name,
         }
+
+    def _vlm_review_task(self, task_id: str = "", force: bool = False,
+                         max_detections: int | None = None,
+                         max_zero_images: int | None = None) -> dict[str, Any]:
+        """对已完成任务做有预算的 VLM 抽查；只写复核证据。"""
+        from ..services import vlm_review
+
+        tid = str(task_id or "").strip()
+        if tid:
+            task = repo.get_task(tid)
+            if task is None or str(task.get("project_id")) != self.ctx.project_id:
+                raise ToolError(f"任务 {tid!r} 不在当前项目里")
+        else:
+            tasks = repo.list_tasks(self.ctx.project_id, limit=50)
+            tid = next((
+                str(t["id"]) for t in tasks
+                if t.get("state") in ("done", "partial")
+                and not t.get("comparison_id")
+            ), "")
+            if not tid:
+                raise ToolError("当前项目没有已完成的任务，无法做 VLM 抽查")
+        res = vlm_review.review_task_vlm(
+            tid, force=bool(force),
+            max_detections=max_detections,
+            max_zero_images=max_zero_images,
+        )
+        if res.get("error"):
+            raise ToolError(str(res["error"]))
+        return res
 
     def _list_annotations(self, class_name: str = "",
                           image_id: int = 0,

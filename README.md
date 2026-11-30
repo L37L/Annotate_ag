@@ -84,6 +84,7 @@ Agent 现在能通过本地视觉栈获取**文字化的视觉证据**：
 | `name_crop` | Qwen3-VL 看裁剪框，给出类别中英文名 | 按需 VLM |
 | `inspect_image` | VLM 看整图/裁剪并回答问题 | 按需 VLM |
 | `verify_annotation` | VLM + embedding 判断一条标注；传 `annotation_id` 自动带框/类别/mask，`view=full` 查漏标 | 按需 VLM |
+| `vlm_review_task` | 对已完成任务做有预算的 VLM 抽查（默认 20 条可疑标注 + 5 张零检出图），结论写复核证据 | 按需 VLM |
 | `list_annotations` | 按分数/面积检索标注，拿 `annotation_id` 去复查 | 纯数据库 |
 | `list_zero_detection_images` | 列出零检出图片，用于查漏标 | 纯数据库 |
 | `list_review_queue` | 查看复核队列各状态条数与待复核项 | 纯数据库 |
@@ -104,6 +105,11 @@ Agent 现在能通过本地视觉栈获取**文字化的视觉证据**：
 confidence/tiling 和复核校准值（零检出率、框尺寸分位、分数分位），
 不按类别写死阈值。`create_task` 自动把这些校准值写进 `verification.review`。
 
+任务完成后会自动跑一次**有预算的 VLM 抽查**：挑最可疑的 20 条标注 + 5 张
+零检出图，让 Qwen3-VL 判断，把 accept/reject/uncertain、置信度、理由写进
+复核队列；**只加证据，不自动删/补标注**。也可以手动
+`POST /api/tasks/{id}/vlm_review` 或让 Agent 调 `vlm_review_task`。
+
 任务跑完后的复查流程：`list_zero_detection_images` 找零检出 →
 `inspect_image` 判断真漏还是真没有 → 漏标的用 `create_task(image_ids=[...])` 补跑；
 `list_annotations(order_by="score_asc")` 找最低分 → `verify_annotation(annotation_id=...)`
@@ -114,7 +120,7 @@ confidence/tiling 和复核校准值（零检出率、框尺寸分位、分数�
 > `view="full"` 看整图 + mask 覆盖。
 
 ```bash
-# 单独启动视觉服务（默认 :9102，绑 A6000；embedding 常开、VLM 空闲卸载）
+# 单独启动视觉服务（默认 :9102；加载时自动选空闲卡，embedding 常开、VLM 空闲卸载）
 ./scripts/start_vision.sh
 
 # 或与 API/worker/前端一起启动（start_all 已包含）
@@ -125,7 +131,9 @@ python scripts/smoke_vision.py
 ```
 
 配置在 `.env` 的 `VISION_*` 与 `configs/llm.yaml` 的 `vision:` 段：
-embedding 默认 `Qwen3-VL-Embedding-2B`，VLM 默认 `Qwen3-VL-4B-Instruct`（bf16/A6000）。
+embedding 默认 `Qwen3-VL-Embedding-2B`，VLM 默认 `Qwen3-VL-4B-Instruct`。
+`VISION_DEVICE` / `VISION_EMBED_DEVICE` / `VISION_VLM_DEVICE` 默认 `auto`：
+加载时按空闲显存选卡，bf16 优先 Ampere、Turing 自动回退 fp16；VLM OOM 会换卡重试。
 视觉服务不可用时，工具返回 `available=false` + 建议，Agent 继续走 probe + 人工确认。
 
 也可以完全不用 Agent：手动框选、画多边形、改类别、导出。
@@ -203,7 +211,7 @@ export DEEPSEEK_API_KEY=sk-...
 | `./scripts/run_tests.sh` | 单测：RLE / 划分 / 导出 / 路径沙箱 | 否 | 需 pytest |
 | `./scripts/smoke_sam3.sh` | SAM3 真实推理，产出叠加图供肉眼确认 | **是** | 通过 |
 | `./scripts/smoke_sam3.sh <图> <词> --via-worker` | 走 worker HTTP 的推理 + RLE 往返 | **是** | 通过 |
-| `./scripts/smoke_tools.py` | Agent 工具层（24 工具、标注检索、复核、删除确认） | 探测需要 | **42/42** |
+| `./scripts/smoke_tools.py` | Agent 工具层（25 工具、标注检索、复核、删除确认） | 探测需要 | **42/42** |
 | `./scripts/smoke_agent.py` | Agent 编排循环（假 provider，不联网） | 否 | **35/35** |
 | `./scripts/smoke_vision.py` | 视觉服务：embedding 打分 / 命名 / 查验 / 描述 | **是（A6000）** | 新增 |
 | `./scripts/smoke_memory.py` | Mem0：add/search/get_all/delete/reset（含 infer=True） | 否（本地 embedding） | **9/9** |
@@ -448,7 +456,7 @@ Annotate_ag/
 |---|---|
 | Agent 的真实模型验证 | 需要 `DEEPSEEK_API_KEY`；编排逻辑已用假 provider 全量测过（35/35），真实模型亦已跑通 |
 | 视觉打分 | 已接入：`Qwen3-VL-Embedding-2B` 常开，probe 自动打分 + `score_crop` 工具 |
-| VLM 查验 | 已接入：`inspect_image` / `name_crop` / `verify_annotation`；三视图叠加可继续扩展 |
+| VLM 查验 | 已接入：`inspect_image` / `name_crop` / `verify_annotation`；任务完成后自动 `vlm_review_task`（20+5 预算，只写复核证据）；三视图叠加可继续扩展 |
 | TTA 自一致性、零检出二遍 | 复核管线目前只落了结构性检查 |
 | VOC/LabelMe 的端到端验证 | 导出器已实现，但只在单测里覆盖 |
 | 多类别的 UI/Agent 入口 | 引擎已支持逐类推理（worker 每类跑一次），但计划卡片和 `create_task` 工具仍默认单类别；多类任务可走 `/api/projects/{id}/tasks` |

@@ -99,6 +99,7 @@ def tmp_project_db(tmp_path, monkeypatch):
         "annotate_ag.api.internal",
         "annotate_ag.services.label_import",
         "annotate_ag.services.comparison",
+        "annotate_ag.services.vlm_review",
     ]
     for name in modules:
         mod = __import__(name, fromlist=["get_config"])

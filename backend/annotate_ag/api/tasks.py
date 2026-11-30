@@ -132,6 +132,35 @@ def rescore_clip(task_id: str, limit: int | None = None) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/tasks/{task_id}/vlm_review")
+def vlm_review_task_endpoint(
+    task_id: str, force: bool = False,
+    max_detections: int | None = None,
+    max_zero_images: int | None = None,
+) -> dict:
+    """有预算的 VLM 抽查：只写复核证据，不自动删/补标注。
+
+    同步执行；VLM 不可用时返回 available=false，不改数据。
+    """
+    from ..services.vlm_review import review_task_vlm
+
+    task = repo.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if task.get("comparison_id"):
+        raise HTTPException(status_code=400, detail="对比任务不参与 VLM 抽查")
+    if task.get("state") not in ("done", "partial"):
+        raise HTTPException(status_code=400, detail="任务还没跑完")
+    try:
+        return review_task_vlm(
+            task_id, force=bool(force),
+            max_detections=max_detections,
+            max_zero_images=max_zero_images,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/tasks/{task_id}/discard")
 def discard_task_results(task_id: str) -> dict:
     """丢弃该任务的自动标注（保留人工修改），用于「换方案重试」。"""

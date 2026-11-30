@@ -61,14 +61,13 @@ indexing:
   cache_seconds: 60
 
 worker:
+  # auto=加载时按空闲显存自动选卡；也可写名称子串/UUID/索引显式绑定。
   # ⚠️ 不要用数字索引指定显卡：
   #    nvidia-smi 按 PCI 顺序，CUDA runtime 默认按「最快的排前面」，
   #    两者在本机不一致（torch 的 cuda:0 实际是 A6000，不是 2080 Ti）。
-  #    这里按**名称子串**选择，语义清晰且换插槽也不会绑错。
-  # Phase 0/1 只用 2080 Ti（空闲）；A6000 待确认有余量后再加一个 worker。
-  # 可用 .env 的 WORKER_DEVICE 覆盖
+  # 显式绑定时用名称子串更安全；可用 .env 的 WORKER_DEVICE 覆盖。
   devices:
-    - "${WORKER_DEVICE:-2080}"
+    - "${WORKER_DEVICE:-auto}"
   base_port: 9101
   # 空闲多久自动从显存卸载模型（秒）。共享服务器上做「好邻居」。
   # 注意：Agent 一轮对话可能持续几分钟，600 秒（10 分钟）会让模型在两次
@@ -126,8 +125,18 @@ verify:
   # 极小目标的相对回退阈值（图像短边的比例）；有 probe 校准时取更小者
   small_box_ratio: 0.02
   clip_rescore_max_annotations: 2000  # 单次任务补 clip 分的标注上限
+  # 任务完成后的有预算 VLM 抽查：只写复核证据，不自动删/补标注。
+  vlm_review:
+    enabled: true
+    after_task: true
+    max_detections: 20       # 每任务最多查多少条可疑标注
+    max_zero_images: 5       # 每任务最多查多少张零检出图
+    min_confidence: 0.6      # VLM 置信度低于此值只记录、不抬复核分
+    review_score_floor: 0.85 # reject/uncertain 时复核分至少抬到这里
+    zero_score: 0.9          # 零检出图发现覆盖问题时给的复核分
+    timeout_seconds: 300
   tta_enabled: false           # TTA 自一致性（成本 2x，Phase 3 默认关）
-  vlm_enabled: false           # 本地 Qwen3-VL 三视图查验（Phase 3 按需开）
+  vlm_enabled: false           # 旧开关（未消费；VLM 由 llm.yaml 的 vision.vlm.enabled 控制）
 
 # ── Agent 规划策略（probe 驱动，不按类别名/数据集名写阈值）────────────
 # 这些是全局保守默认值；每个任务的 confidence/tiling 由该任务自己的

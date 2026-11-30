@@ -1209,6 +1209,17 @@ def get_review_item(review_id: int) -> dict[str, Any] | None:
     )
 
 
+def get_review_item_for(image_id: int, task_id: str | None) -> dict[str, Any] | None:
+    """按图片+任务取复核项（不区分状态）。VLM 复核合并信号时用。"""
+    return db.row_to_dict(
+        db.query_one(
+            "SELECT * FROM review_item WHERE image_id = ? AND task_id IS ?",
+            (int(image_id), task_id),
+        ),
+        json_fields=["signals_json"],
+    )
+
+
 def resolve_review_item(review_id: int, state: str) -> bool:
     return db.update(
         "review_item", {"state": state, "resolved_at": db.now()},

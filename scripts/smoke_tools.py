@@ -61,7 +61,7 @@ def main() -> int:
     print("[0] 工具定义")
     schemas = tool_schemas()
     names = [s["function"]["name"] for s in schemas]
-    check("工具定义可生成", len(schemas) == 24, f"{len(schemas)} 个：{', '.join(names)}")
+    check("工具定义可生成", len(schemas) == 25, f"{len(schemas)} 个：{', '.join(names)}")
     for required in ("list_annotations", "list_zero_detection_images",
                      "verify_annotation", "list_review_queue",
                      "flag_for_review", "delete_annotations",

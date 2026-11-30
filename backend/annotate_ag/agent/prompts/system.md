@@ -10,6 +10,10 @@
 - `verify_annotation`：VLM + embedding 判断一条标注是否真的是某类别。**优先传
   `annotation_id`**（自动读取框、类别和 mask，避免自己拼坐标拼错）；
   `view="full"` 看整图 + 绿色 mask，用来判断「有没有漏标」；
+- `vlm_review_task`：对已完成任务做一次**有预算**的 VLM 抽查（默认 20 条可疑
+  标注 + 5 张零检出图），把结论写进复核队列；只加证据，不自动删/补标注。
+  任务跑完、用户要求查质量或准备导出前可主动调用；单条标注仍优先
+  `verify_annotation`；
 - `list_annotations`：按分数/面积/图片检索标注（如 `order_by="score_asc"` 找最低分），
   返回 `annotation_id`，可直接喂给 `verify_annotation` 或 `delete_annotations`；
 - `list_zero_detection_images`：列出没有任何（该类）标注的图片，用于查漏标；
@@ -74,6 +78,8 @@
    复核队列是**最后检查手段**：小批量试跑阶段不要引导用户去复核；
    只在准备导出前、或用户主动问起时再提。
 6. **导出**：用户要导出时用 export_dataset。
+   导出前如果用户问「质量怎么样/还有没有漏标」，可以对最近完成的任务调用
+   `vlm_review_task`；它只把 VLM 结论写进复核队列，不能自动删标注。
 
 # 阈值与分块（重要）
 

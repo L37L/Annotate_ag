@@ -111,20 +111,26 @@
 
 | 模块 | 职责 |
 |---|---|
-| `worker/device.py` | 按名称/UUID 选卡、显存预检、故障转移 |
+| `worker/device.py` | `auto`/名称/UUID 选卡、显存预检、dtype 回退、故障转移 |
 | `worker/runtime.py` | 模型加载/卸载、OOM 保护、空闲卸载 |
 | `worker/adapters/sam3_adapter.py` | SAM3 文本/点/框推理 |
 | `worker/ops/annotate_batch.py` | 批量标注、tiling、NMS、mask 合并 |
 | `worker/pull.py` | 主动拉任务、心跳、回传结果 |
 | `worker/server.py` | 内部 HTTP：annotate/refine/load/unload/health |
-| `worker/vision_server.py` | embedding 打分、VLM 描述/命名/查验 |
+| `worker/vision_server.py` | embedding 打分、VLM 描述/命名/查验；加载时自动选空闲卡 |
+
+**自动选卡**：`worker.devices` / `vision.device` / `vision.embedding.device` /
+`vision.vlm.device` 都支持 `auto`。加载前用 `select_idle_gpu` 按“空闲显存 −
+需求 − 余量”筛卡，bf16 优先 Ampere，Turing 自动回退 fp16；VLM 加载 OOM 时
+换下一张卡重试（最多 `max_load_attempts`）。找不到卡时返回结构化错误，不裸 OOM。
+`CUDA_VISIBLE_DEVICES` 若在外部设置，只在其可见范围内选择。
 
 ### 3.5 Agent
 
 | 模块 | 职责 |
 |---|---|
 | `agent/llm.py` | DeepSeek provider、function calling、JSON 模式 |
-| `agent/tools.py` | 20 个确定性工具（探测、视觉、任务、导出等） |
+| `agent/tools.py` | 25 个确定性工具（探测、视觉、VLM 抽查、任务、导出等） |
 | `agent/loop.py` | 工具轮次、挂起/确认、取消、记忆召回/写入 |
 | `agent/prompts/system.md` | 系统提示词：流程、视觉能力、成本约束 |
 
@@ -231,6 +237,19 @@ worker 回传 detections
 `services/clip_review.py` 的 `POST /api/tasks/{id}/rescore_clip` 是显式补分，
 Vision 不可用时不改数据；`reopen=False` 不重开已处理项。
 
+VLM 抽查（`services/vlm_review.py`）：
+```text
+任务完成（_bump_task） / POST /tasks/{id}/vlm_review / Agent vlm_review_task
+  → 选候选：灰区分数 > clip 低 > 极小目标；每任务最多 20 条
+  → 零检出图：probe expected_absence_rate 低才查；每任务最多 5 张
+  → VisionClient.verify(crop / full_image)
+  → review_item.signals_json 合并 vlm_verdict/confidence/reason/coverage_issues
+  → reject/uncertain 抬复核分；accept 不降低原分
+  → 不删除、不新增标注；已处理项 reopen=False
+```
+自动抽查在 daemon 线程跑；同一任务有 per-task 锁和 `stats_json.vlm_review`
+状态，避免重复。VLM 不可用/超时只记错误，不影响任务完成。
+
 ### 4.5 固定回归评测（v1）
 
 ```text
@@ -246,6 +265,7 @@ run（每次改动）
        → 计划卡片 → 脚本校验（强制文件夹/类别/全部图片，保留 Agent 的
          confidence/tiling/precision/prompt）→ POST /confirm
   → worker 执行单类任务 → 复核项按 task_id 过滤
+  → 可选 --vlm-review：同步调用任务 VLM 抽查后再评测
   → bench_metrics：实例匹配 / 像素 IoU / 零检出 / 复核命中/召回 / 修正率
        + 严重错误图 / 复核召回@预算 / thing-stuff 分组 / 边际精度
   → data/benchmarks/<run_id>/（metrics/per_image/report/agent transcript）
@@ -327,7 +347,7 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`。
 | `/api/projects` | 项目、类别、索引、文件夹统计 |
 | `/api/images` | 列表、原图、缩略图、拼图 |
 | `/api/annotations`、`/api/images/{id}/annotations` | 标注读写/软删除 |
-| `/api/tasks` | 任务创建、进度、取消、重试、汇总 |
+| `/api/tasks` | 任务创建、进度、取消、重试、汇总、`rescore_clip`、`vlm_review` |
 | `/api/review` | 复核队列 |
 | `/api/projects/{id}/annotations/analyze|dedupe` | 质量分析 |
 | `/api/projects/{id}/export`、`/api/exports` | 导出 |

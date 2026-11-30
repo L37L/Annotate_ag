@@ -284,6 +284,10 @@ buoy 关掉 tiling 后 precision 0.523（上次开 tiling 是 0.181）、修正�
 /home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py run \
     --reuse-project --skip-existing --change "…" --record
 
+# 任务完成后同步跑有预算的 VLM 抽查（只写复核证据，不删/补标注）
+/home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py run \
+    --vlm-review --change "…" --record
+
 # 快速验证链路（每组 1 张、每组第一个类；不写历史）
 /home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py run \
     --smoke 1 --change "smoke"
@@ -328,5 +332,10 @@ Agent 候选约 1–1.5 小时。结果在 `data/benchmarks/<run_id>/`，项目�
 5. `ablate`/`run` 记录 `config_sha1`、`manifest_sha1`、`git.diff_sha1` 和
    `review_policy_version`；跨设备比较写 `device_mismatch` warning。
 
-配套工具：`scripts/bench_regression.py` 的 `--rescore-clip`、`--require-same-device`；
-`scripts/bench_metrics.py` 的 `review_metrics_at_budget` / `marginal_precision`。
+配套工具：`scripts/bench_regression.py` 的 `--rescore-clip`、`--vlm-review`、
+`--require-same-device`；`scripts/bench_metrics.py` 的
+`review_metrics_at_budget` / `marginal_precision`。
+
+VLM 抽查只把结论写进复核项（`vlm_verdict/confidence/reason/coverage_issues`），
+不自动删/补标注；每任务默认 20 条可疑标注 + 5 张零检出图。要比较 VLM 开/关
+对复核命中/召回的影响，用与 regression_v1 不重叠的 calibration split 做 A/B。 
