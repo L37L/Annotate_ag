@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 # 低于这个空闲显存就拒绝启动/加载，避免把同机其他用户的任务挤爆
 MIN_FREE_VRAM_GB = 4.0
 
+#: 这些选择器都表示“自动挑空闲卡”，不当作名称子串。
+AUTO_TOKENS = {"", "auto", "idle", "any"}
+
 
 class DeviceError(RuntimeError):
     """设备不存在或资源不足。"""
@@ -121,13 +124,49 @@ def _nvidia_smi_gpus() -> list[GpuInfo]:
     return sorted(infos, key=lambda g: g.index)
 
 
+def _visible_tokens() -> list[str] | None:
+    """解析 CUDA_VISIBLE_DEVICES；None 表示不限制。"""
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if not raw or raw == "-1":
+        return None
+    return [t.strip() for t in raw.split(",") if t.strip()]
+
+
+def _apply_visibility(gpus: list[GpuInfo]) -> list[GpuInfo]:
+    """把物理 GPU 列表映射成 CUDA 可见列表。
+
+    CUDA_VISIBLE_DEVICES 可能是物理索引、UUID 或 MIG 名称。匹配不到
+    的项直接跳过；返回的 index 是**本地 cuda:N**，与 torch 一致。
+    """
+    tokens = _visible_tokens()
+    if tokens is None:
+        return gpus
+    by_uuid = {g.uuid: g for g in gpus if g.uuid}
+    by_index = {str(g.index): g for g in gpus}
+    out: list[GpuInfo] = []
+    for local_index, token in enumerate(tokens):
+        match = by_uuid.get(token) or by_index.get(token)
+        if match is None:
+            continue
+        out.append(GpuInfo(
+            index=local_index,
+            uuid=match.uuid,
+            name=match.name,
+            total_gb=match.total_gb,
+            free_gb=match.free_gb,
+            compute_capability=match.compute_capability,
+        ))
+    return out
+
+
 def list_gpus() -> list[GpuInfo]:
-    """列出所有 GPU（索引与 nvidia-smi 对齐）。
+    """列出所有可见 GPU（index 与本地 cuda:N 对齐）。
 
     优先走 nvidia-smi（快、不初始化 CUDA）；只有查询失败时才回退 torch。
+    若设置了 CUDA_VISIBLE_DEVICES，只返回其中可见的卡，并重映射为本地索引。
     """
     ensure_cuda_device_order()
-    smi = _nvidia_smi_gpus()
+    smi = _apply_visibility(_nvidia_smi_gpus())
     if smi:
         return smi
 
@@ -166,13 +205,12 @@ def resolve_device(selector: str | int | None = None) -> GpuInfo:
     if not gpus:
         raise DeviceError("没有可用的 CUDA 设备（torch.cuda.is_available() 为 False）")
 
-    if selector is None or selector == "":
+    sel = str(selector).strip() if selector is not None else ""
+    if sel.lower() in AUTO_TOKENS:
         # 默认挑空闲显存最多的卡
         best = max(gpus, key=lambda g: g.free_gb)
-        logger.info("未指定设备，自动选择空闲显存最多的：%s", best.describe())
+        logger.info("自动选择设备（空闲显存最多）：%s", best.describe())
         return best
-
-    sel = str(selector).strip()
 
     # UUID（全串或前缀）
     if sel.startswith("GPU-"):
@@ -203,6 +241,95 @@ def resolve_device(selector: str | int | None = None) -> GpuInfo:
     best = max(matches, key=lambda g: g.free_gb)
     logger.info("名称 %r 匹配到 %d 张卡，选择最空闲的：%s", sel, len(matches), best.describe())
     return best
+
+
+def resolve_dtype(gpu: GpuInfo, requested: str | None = "auto") -> str:
+    """把配置里的 dtype 落到当前卡能用的精度。
+
+    - ``auto``：Ampere+ 用 bfloat16，Turing 用 float16；
+    - 显式 bfloat16 但卡不支持（如 2080 Ti）时回退 float16 并 warning；
+    - 其它显式值原样返回（float32 等）。
+    """
+    req = str(requested or "auto").strip().lower()
+    if req in ("", "auto"):
+        return gpu.preferred_dtype
+    if req in ("bfloat16", "bf16"):
+        if gpu.supports_bf16:
+            return "bfloat16"
+        logger.warning(
+            "显卡 %s 不支持原生 bfloat16，回退 float16", gpu.describe(),
+        )
+        return "float16"
+    if req in ("float16", "fp16", "half"):
+        return "float16"
+    if req in ("float32", "fp32"):
+        return "float32"
+    return req
+
+
+def _selector_matches(gpu: GpuInfo, selector: str | int) -> bool:
+    sel = str(selector).strip()
+    if not sel:
+        return False
+    if sel.startswith("GPU-"):
+        return gpu.uuid == sel or gpu.uuid.startswith(sel)
+    if sel.isdigit():
+        return gpu.index == int(sel)
+    return sel.lower() in gpu.name.lower()
+
+
+def select_idle_gpu(
+    need_gb: float,
+    *,
+    min_free_after_gb: float = 1.5,
+    dtype: str | None = "auto",
+    exclude: tuple[str | int, ...] = (),
+    allowlist: tuple[str | int, ...] | None = None,
+) -> GpuInfo:
+    """挑一张现在装得下模型的空闲卡。
+
+    这是给视觉服务（embedding / VLM）用的：加载前才查显存，按空闲量选卡，
+    不绑定死某一张。``dtype`` 给定时优先选支持该精度的卡（例如 bf16 优先
+    Ampere），但找不到时仍会返回可用卡，由调用方 ``resolve_dtype`` 回退。
+    """
+    gpus = list_gpus()
+    if not gpus:
+        raise DeviceError("没有可见的 CUDA 设备")
+
+    candidates: list[GpuInfo] = []
+    for gpu in gpus:
+        if any(_selector_matches(gpu, ex) for ex in exclude):
+            continue
+        if allowlist and not any(_selector_matches(gpu, ok) for ok in allowlist):
+            continue
+        free = free_vram_gb(gpu.index)
+        if free - float(need_gb) < float(min_free_after_gb):
+            continue
+        candidates.append(gpu)
+
+    if not candidates:
+        detail = ", ".join(
+            f"[{g.index}] {g.name} {free_vram_gb(g.index):.1f}GB" for g in gpus
+        )
+        raise DeviceError(
+            f"没有显卡装得下模型（需要约 {need_gb:.1f}GB + "
+            f"{min_free_after_gb:.1f}GB 余量）。现有：{detail}"
+        )
+
+    req = str(dtype or "auto").strip().lower()
+    prefer_bf16 = req in ("bfloat16", "bf16")
+    candidates.sort(
+        key=lambda g: (
+            0 if (prefer_bf16 and g.supports_bf16) else 1,
+            -free_vram_gb(g.index),
+        )
+    )
+    chosen = candidates[0]
+    logger.info(
+        "自动选择加载卡：%s（需要 %.1fGB，精度 %s）",
+        chosen.describe(), need_gb, resolve_dtype(chosen, dtype),
+    )
+    return chosen
 
 
 def free_vram_gb(index: int) -> float:
@@ -248,6 +375,7 @@ def pick_device_for_load(
     *,
     min_free_after_gb: float = 1.5,
     allow_failover: bool = True,
+    exclude: tuple[str | int, ...] = (),
 ) -> GpuInfo:
     """挑一张现在装得下模型的卡。
 
@@ -263,7 +391,10 @@ def pick_device_for_load(
     Raises:
         DeviceError: 所有卡都不满足余量要求。
     """
-    if free_vram_gb(preferred.index) - need_gb >= min_free_after_gb:
+    if (
+        not any(_selector_matches(preferred, ex) for ex in exclude)
+        and free_vram_gb(preferred.index) - need_gb >= min_free_after_gb
+    ):
         return preferred
 
     if not allow_failover:
@@ -274,6 +405,8 @@ def pick_device_for_load(
     candidates: list[tuple[float, GpuInfo]] = []
     for g in list_gpus():
         if g.index == preferred.index:
+            continue
+        if any(_selector_matches(g, ex) for ex in exclude):
             continue
         free = free_vram_gb(g.index)
         if free - need_gb >= min_free_after_gb:

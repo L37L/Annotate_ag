@@ -52,8 +52,8 @@ llm:
 # 实际模型服务是 worker/vision_server.py（默认 :9102，绑 A6000）。
 vision:
   enabled: ${VISION_ENABLED:-true}
-  # 按名称选卡，不要用 cuda:0：PCI 顺序下 cuda:0 是 2080 Ti。
-  device: ${VISION_DEVICE:-A6000}
+  # auto=加载时按空闲显存自动选卡；也可写名称子串/UUID/索引显式绑定。
+  device: ${VISION_DEVICE:-auto}
   service:
     base_url: ${VISION_SERVICE_URL:-http://127.0.0.1:9102}
     timeout: ${VISION_SERVICE_TIMEOUT:-180}
@@ -63,7 +63,10 @@ vision:
     enabled: true
     # 本地 Qwen3-VL-Embedding-2B（模型目录自带 scripts/qwen3_vl_embedding.py）
     model: ${VISION_EMBED_MODEL:-/media/ddc/新加卷/hys/hysnew3/model/Qwen3-VL-Embedding-2B}
-    dtype: ${VISION_EMBED_DTYPE:-bfloat16}
+    device: ${VISION_EMBED_DEVICE:-auto}
+    vram_estimate_gb: ${VISION_EMBED_VRAM_GB:-3}
+    # auto -> 按选中卡算力选 bf16/fp16
+    dtype: ${VISION_EMBED_DTYPE:-auto}
     instruction: "Represent the image or text for zero-shot classification."
 
   # Track 2：按需加载，独立进程，空闲即卸。做命名、描述、Accept/Reject 查验。
@@ -71,8 +74,12 @@ vision:
     enabled: ${VISION_VLM_ENABLED:-true}
     base_url: ${VISION_VLM_BASE_URL:-http://127.0.0.1:9102}
     model: ${VISION_VLM_MODEL:-/media/ddc/新加卷/hys/hysnew3/model/Qwen3-VL-4B-Instruct}
-    # A6000（sm_80+）用 bfloat16；若要绑 2080 Ti，改成 float16
-    dtype: ${VISION_VLM_DTYPE:-bfloat16}
+    # auto=加载时选空闲卡；显式 bfloat16 在 2080 Ti 上会自动回退 float16
+    device: ${VISION_VLM_DEVICE:-auto}
+    vram_estimate_gb: ${VISION_VLM_VRAM_GB:-10}
+    dtype: ${VISION_VLM_DTYPE:-auto}
+    max_load_attempts: ${VISION_VLM_MAX_LOAD_ATTEMPTS:-3}
+    min_free_after_gb: ${VISION_VLM_MIN_FREE_GB:-1.5}
     attn_implementation: sdpa            # 不要用 flash_attention_2
     max_new_tokens: ${VISION_VLM_MAX_NEW_TOKENS:-256}
     idle_unload_seconds: ${VISION_VLM_IDLE_UNLOAD_SECONDS:-600}

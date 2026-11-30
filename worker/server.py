@@ -144,9 +144,17 @@ def _startup() -> None:
         device_selector=selector,
         idle_unload_seconds=int(_cfg.get("worker.idle_unload_seconds", 600)),
         memory_fraction=_cfg.get("worker.memory_fraction"),
-        worker_id=f"worker-{selector}",
+        worker_id="worker",
         dtype=str(_cfg.get("worker.dtype", "auto")),
         allow_device_failover=bool(_cfg.get("worker.allow_device_failover", True)),
+    )
+    # auto 时用解析后的卡标识，避免同机多个 auto worker 重名
+    _slug = "".join(
+        c if c.isalnum() else "-" for c in runtime.gpu.name
+    ).strip("-")[:24] or "gpu"
+    runtime.worker_id = (
+        f"worker-{_slug}-{runtime.gpu.uuid[:8]}"
+        if runtime.gpu.uuid else f"worker-{_slug}"
     )
     _register_adapters(runtime, _cfg)
 

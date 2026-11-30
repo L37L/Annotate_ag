@@ -76,9 +76,7 @@ class Runtime:
         Ampere 及以上 (sm_80+) 用 bf16。切卡后必须重新算一遍——
         fp16 的模型拿到 Ampere 上跑是浪费，bf16 拿到 Turing 上跑是错的。
         """
-        if self.dtype_pref and self.dtype_pref != "auto":
-            return self.dtype_pref
-        return gpu.preferred_dtype
+        return device_utils.resolve_dtype(gpu, self.dtype_pref)
 
     def _switch_device(self, gpu: device_utils.GpuInfo) -> None:
         """在加载前切换到另一张卡（只在原卡空间不足时发生）。"""

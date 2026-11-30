@@ -25,11 +25,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gc
 import importlib.util
 import io
 import json
 import logging
-import os
 import sys
 import threading
 import time
@@ -48,17 +48,34 @@ from worker import device as device_utils  # noqa: E402
 
 logger = logging.getLogger("vision.server")
 
-# 必须在 import torch 之前选卡并设置 CUDA_VISIBLE_DEVICES / CUDA_DEVICE_ORDER
+# 必须在 import torch 之前设置 CUDA_DEVICE_ORDER；但不在这里把进程钉死到
+# 某一张卡——embedding / VLM 在真正加载时按空闲显存自动选卡，才能换卡重试。
+# 若外部设置了 CUDA_VISIBLE_DEVICES，device_utils.list_gpus() 会只返回可见卡。
 device_utils.ensure_cuda_device_order()
 _cfg = get_config()
+_GPU = None
+_PREFERRED_EMBED = None
+_PREFERRED_VLM = None
+for _key, _target in (
+    ("vision.embedding.device", "_PREFERRED_EMBED"),
+    ("vision.vlm.device", "_PREFERRED_VLM"),
+):
+    _selector = str(_cfg.get(_key, "auto") or "auto")
+    if _selector.strip().lower() in device_utils.AUTO_TOKENS:
+        continue
+    try:
+        _gpu = device_utils.resolve_device(_selector)
+        if _target == "_PREFERRED_EMBED":
+            _PREFERRED_EMBED = _gpu
+        else:
+            _PREFERRED_VLM = _gpu
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("解析 %s=%r 失败，改用 auto：%s", _key, _selector, exc)
 try:
-    _GPU = device_utils.resolve_device(_cfg.get("vision.device", "A6000"))
+    _GPU = device_utils.resolve_device(_cfg.get("vision.device", "auto"))
+    logger.info("视觉服务首选卡：%s", _GPU.describe())
 except Exception as exc:  # noqa: BLE001 - 没有 nvidia-smi 时仍允许 CPU 调试
     logger.warning("GPU 选择失败，退回 cuda:0：%s", exc)
-    _GPU = None
-if _GPU is not None:
-    os.environ["CUDA_VISIBLE_DEVICES"] = _GPU.uuid
-    logger.info("视觉服务使用：%s", _GPU.describe())
 apply_runtime_env(_cfg)
 
 import numpy as np  # noqa: E402
@@ -75,10 +92,16 @@ from annotate_ag.utils import rle as rle_utils  # noqa: E402
 
 _EMBEDDER: Any = None
 _EMBED_LOCK = threading.RLock()
+_EMBED_DEVICE: device_utils.GpuInfo | None = None
+_EMBED_DTYPE = ""
+_EMBED_LAST_ERROR = ""
 _VLM: Any = None
 _VLM_PROCESSOR: Any = None
+_VLM_DEVICE = ""
+_VLM_DTYPE = ""
 _VLM_LOCK = threading.RLock()
 _VLM_LAST_ACTIVE = 0.0
+_VLM_LAST_ERROR = ""
 
 
 def _dtype(name: str) -> torch.dtype:
@@ -90,8 +113,33 @@ def _dtype(name: str) -> torch.dtype:
     }.get(str(name).lower(), torch.bfloat16)
 
 
+def _choose_load_device(
+    selector: str, *, need_gb: float, dtype: str,
+    preferred: device_utils.GpuInfo | None,
+    exclude: tuple[str | int, ...] = (),
+    min_free_after_gb: float = 1.5,
+) -> device_utils.GpuInfo:
+    """加载前选卡：auto 用空闲显存；显式 selector 作为首选。"""
+    sel = str(selector or "auto").strip()
+    if sel.lower() in device_utils.AUTO_TOKENS:
+        return device_utils.select_idle_gpu(
+            need_gb, dtype=dtype, exclude=exclude,
+            min_free_after_gb=min_free_after_gb,
+        )
+    pinned = device_utils.resolve_device(sel)
+    device_utils.check_free_vram_fast(
+        pinned.index, need_gb, min_free_after_gb, gpu_name=pinned.name,
+    )
+    return pinned
+
+
 def _load_embedder() -> Any:
-    """加载 Qwen3-VL-Embedding（模型自带 scripts/qwen3_vl_embedding.py）。"""
+    """加载 Qwen3-VL-Embedding（模型自带 scripts/qwen3_vl_embedding.py）。
+
+    embedder 内部用 ``torch.device("cuda")``（当前卡），所以先选卡并
+    ``torch.cuda.set_device``，再构造。
+    """
+    global _EMBED_DEVICE, _EMBED_DTYPE, _EMBED_LAST_ERROR
     model_path = Path(str(_cfg.get("vision.embedding.model", ""))).expanduser()
     if not model_path.exists():
         raise RuntimeError(f"embedding 模型不存在：{model_path}")
@@ -99,16 +147,33 @@ def _load_embedder() -> Any:
     if not script.exists():
         raise RuntimeError(f"embedding 脚本不存在：{script}")
 
-    spec = importlib.util.spec_from_file_location("qwen3_vl_embedding", script)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"无法加载 embedding 脚本：{script}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    cls = getattr(mod, "Qwen3VLEmbedder")
-    return cls(
-        str(model_path),
-        dtype=_dtype(_cfg.get("vision.embedding.dtype", "bfloat16")),
-    )
+    selector = str(_cfg.get("vision.embedding.device", "auto"))
+    need_gb = float(_cfg.get("vision.embedding.vram_estimate_gb", 3.0))
+    dtype_req = str(_cfg.get("vision.embedding.dtype", "auto"))
+    try:
+        gpu = _choose_load_device(
+            selector, need_gb=need_gb, dtype=dtype_req,
+            preferred=_PREFERRED_EMBED,
+        )
+        dtype_name = device_utils.resolve_dtype(gpu, dtype_req)
+        torch.cuda.set_device(gpu.index)
+        _EMBED_DEVICE = gpu
+        _EMBED_DTYPE = dtype_name
+        _EMBED_LAST_ERROR = ""
+        logger.info(
+            "加载 embedding：设备 cuda:%d（%s），dtype=%s",
+            gpu.index, gpu.name, dtype_name,
+        )
+        spec = importlib.util.spec_from_file_location("qwen3_vl_embedding", script)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"无法加载 embedding 脚本：{script}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls = getattr(mod, "Qwen3VLEmbedder")
+        return cls(str(model_path), dtype=_dtype(dtype_name))
+    except Exception as exc:  # noqa: BLE001
+        _EMBED_LAST_ERROR = str(exc)
+        raise
 
 
 def _ensure_embedder() -> Any:
@@ -122,20 +187,76 @@ def _ensure_embedder() -> Any:
 
 
 def _load_vlm() -> tuple[Any, Any]:
+    global _VLM_DEVICE, _VLM_DTYPE, _VLM_LAST_ERROR
     from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
     model_path = str(_cfg.get("vision.vlm.model", ""))
     if not Path(model_path).exists():
         raise RuntimeError(f"VLM 模型不存在：{model_path}")
-    logger.info("加载 VLM：%s", model_path)
-    model = Qwen3VLForConditionalGeneration.from_pretrained(
-        model_path,
-        dtype=_dtype(_cfg.get("vision.vlm.dtype", "bfloat16")),
-        device_map="cuda:0",
-        attn_implementation=str(_cfg.get("vision.vlm.attn_implementation", "sdpa")),
-    ).eval()
-    processor = AutoProcessor.from_pretrained(model_path)
-    return model, processor
+
+    selector = str(_cfg.get("vision.vlm.device", "auto"))
+    need_gb = float(_cfg.get("vision.vlm.vram_estimate_gb", 10.0))
+    min_after = float(_cfg.get("vision.vlm.min_free_after_gb", 1.5))
+    dtype_req = str(_cfg.get("vision.vlm.dtype", "auto"))
+    attempts = max(1, int(_cfg.get("vision.vlm.max_load_attempts", 3)))
+    auto = selector.strip().lower() in device_utils.AUTO_TOKENS
+    exclude: list[str | int] = []
+    last_error: Exception | None = None
+
+    for attempt in range(attempts):
+        gpu = None
+        try:
+            gpu = _choose_load_device(
+                selector, need_gb=need_gb, dtype=dtype_req,
+                preferred=_PREFERRED_VLM, exclude=tuple(exclude),
+                min_free_after_gb=min_after,
+            )
+            dtype_name = device_utils.resolve_dtype(gpu, dtype_req)
+            logger.info(
+                "加载 VLM：%s -> cuda:%d（%s），dtype=%s，尝试 %d/%d",
+                model_path, gpu.index, gpu.name, dtype_name,
+                attempt + 1, attempts,
+            )
+            model = Qwen3VLForConditionalGeneration.from_pretrained(
+                model_path,
+                dtype=_dtype(dtype_name),
+                device_map=f"cuda:{gpu.index}",
+                attn_implementation=str(
+                    _cfg.get("vision.vlm.attn_implementation", "sdpa")
+                ),
+            ).eval()
+            processor = AutoProcessor.from_pretrained(model_path)
+            _VLM_DEVICE = f"cuda:{gpu.index}"
+            _VLM_DTYPE = dtype_name
+            _VLM_LAST_ERROR = ""
+            return model, processor
+        except torch.OutOfMemoryError as exc:
+            last_error = exc
+            if gpu is not None:
+                exclude.append(gpu.uuid or gpu.index)
+            logger.warning(
+                "VLM 加载 OOM（cuda:%s），清理后重试：%s",
+                getattr(gpu, "index", "?"), exc,
+            )
+            torch.cuda.empty_cache()
+            gc.collect()
+            if not auto:
+                break
+        except Exception as exc:  # noqa: BLE001 - 模型/参数错误不重试
+            last_error = exc
+            logger.warning("VLM 加载失败：%s", exc)
+            if auto and "out of memory" in str(exc).lower():
+                if gpu is not None:
+                    exclude.append(gpu.uuid or gpu.index)
+                torch.cuda.empty_cache()
+                gc.collect()
+                continue
+            torch.cuda.empty_cache()
+            gc.collect()
+            break
+
+    _VLM_LAST_ERROR = str(last_error) if last_error else "VLM 加载失败"
+    raise RuntimeError(_VLM_LAST_ERROR)
 
 
 def _ensure_vlm() -> tuple[Any, Any]:
@@ -143,19 +264,24 @@ def _ensure_vlm() -> tuple[Any, Any]:
     with _VLM_LOCK:
         if _VLM is None:
             _VLM, _VLM_PROCESSOR = _load_vlm()
-            logger.info("VLM 就绪")
+            logger.info("VLM 就绪（%s）", _VLM_DEVICE)
         return _VLM, _VLM_PROCESSOR
 
 
 def _vlm_generate(messages: list[dict], max_new_tokens: int) -> str:
     global _VLM_LAST_ACTIVE
     with _VLM_LOCK:
-        model, processor = _ensure_vlm()
+        try:
+            model, processor = _ensure_vlm()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=503, detail=f"VLM 不可用：{exc}",
+            ) from exc
         _VLM_LAST_ACTIVE = time.time()
         inputs = processor.apply_chat_template(
             messages, tokenize=True, add_generation_prompt=True,
             return_dict=True, return_tensors="pt",
-        ).to("cuda:0")
+        ).to(_VLM_DEVICE or "cuda:0")
         with torch.inference_mode():
             out = model.generate(
                 **inputs, max_new_tokens=max_new_tokens, do_sample=False,
@@ -165,13 +291,15 @@ def _vlm_generate(messages: list[dict], max_new_tokens: int) -> str:
 
 
 def _unload_vlm() -> None:
-    global _VLM, _VLM_PROCESSOR
+    global _VLM, _VLM_PROCESSOR, _VLM_DEVICE, _VLM_DTYPE
     with _VLM_LOCK:
         if _VLM is None:
             return
-        logger.info("空闲卸载 VLM")
+        logger.info("空闲卸载 VLM（%s）", _VLM_DEVICE or "?")
         _VLM = None
         _VLM_PROCESSOR = None
+        _VLM_DEVICE = ""
+        _VLM_DTYPE = ""
         try:
             torch.cuda.empty_cache()
         except Exception:  # noqa: BLE001
@@ -333,17 +461,27 @@ app = FastAPI(title="Annotate_ag Vision Service", version="0.1.0", lifespan=life
 
 @app.get("/health")
 def health() -> dict:
+    embed_enabled = bool(_cfg.get("vision.embedding.enabled", True))
+    vlm_enabled = bool(_cfg.get("vision.vlm.enabled", True))
     return {
         "status": "ok",
-        "gpu": _GPU.describe() if _GPU is not None else "cuda:0",
+        "gpu": _GPU.describe() if _GPU is not None else "auto",
         "embedding": {
-            "enabled": bool(_cfg.get("vision.embedding.enabled", True)),
+            "enabled": embed_enabled,
+            "available": bool(embed_enabled and not _EMBED_LAST_ERROR),
             "loaded": _EMBEDDER is not None,
+            "device": _EMBED_DEVICE.describe() if _EMBED_DEVICE else None,
+            "dtype": _EMBED_DTYPE or None,
+            "last_error": _EMBED_LAST_ERROR,
             "model": str(_cfg.get("vision.embedding.model", "")),
         },
         "vlm": {
-            "enabled": bool(_cfg.get("vision.vlm.enabled", True)),
+            "enabled": vlm_enabled,
+            "available": bool(vlm_enabled and not _VLM_LAST_ERROR),
             "loaded": _VLM is not None,
+            "device": _VLM_DEVICE or None,
+            "dtype": _VLM_DTYPE or None,
+            "last_error": _VLM_LAST_ERROR,
             "model": str(_cfg.get("vision.vlm.model", "")),
             "idle_seconds": int(_cfg.get("vision.vlm.idle_unload_seconds", 600)),
         },
