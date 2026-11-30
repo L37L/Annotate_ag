@@ -134,6 +134,8 @@ python scripts/smoke_vision.py
 embedding 默认 `Qwen3-VL-Embedding-2B`，VLM 默认 `Qwen3-VL-4B-Instruct`。
 `VISION_DEVICE` / `VISION_EMBED_DEVICE` / `VISION_VLM_DEVICE` 默认 `auto`：
 加载时按空闲显存选卡，bf16 优先 Ampere、Turing 自动回退 fp16；VLM OOM 会换卡重试。
+VLM 输入按 `VISION_VLM_MAX_PIXELS`（默认 2MP）等比缩小，加载/生成时显式设置
+当前卡，避免线程池跨卡 staging 把单次查验拖到几十秒。
 视觉服务不可用时，工具返回 `available=false` + 建议，Agent 继续走 probe + 人工确认。
 
 也可以完全不用 Agent：手动框选、画多边形、改类别、导出。

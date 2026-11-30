@@ -125,6 +125,17 @@
 换下一张卡重试（最多 `max_load_attempts`）。找不到卡时返回结构化错误，不裸 OOM。
 `CUDA_VISIBLE_DEVICES` 若在外部设置，只在其可见范围内选择。
 
+**VLM 输入缩图**：送 Qwen3-VL 前按 `vision.vlm.max_pixels`（默认 2MP）等比缩小，
+只缩小不放大。模型预处理器默认允许 16MP，一张 12MP 整图约 4.9 万视觉 token，
+4B 单次查验会从秒级涨到分钟级；任务级抽查（20 条 + 5 张）和 Agent 的
+`verify_annotation` 会互相排队，客户端容易超时。
+
+**当前卡必须显式设置**：VLM 的加载和每次生成都在 FastAPI 线程池线程里执行，
+线程的当前 CUDA 卡默认是 `cuda:0`。往选中的 `cuda:N` 做 `.to()` 而不先
+`torch.cuda.set_device(N)` 会走跨卡 staging：8GB 模型加载从几秒变成几十秒，
+单次生成也会慢约 10 倍。加载时设置一次，并在每次 `_vlm_generate` 里再设置，
+保证线程池里任意线程都命中同一张卡。
+
 ### 3.5 Agent
 
 | 模块 | 职责 |

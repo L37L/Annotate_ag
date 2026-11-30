@@ -84,6 +84,8 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 - 任务完成后自动跑有预算的 VLM 抽查（默认 20 条可疑标注 + 5 张零检出图），
   也可用 `POST /api/tasks/{id}/vlm_review` 或 Agent 工具 `vlm_review_task` 触发；
   VLM 的 accept/reject/uncertain、置信度、理由写进复核证据，**不自动删/补标注**；
+  送 VLM 前按 `vision.vlm.max_pixels`（默认 2MP）等比缩小，避免 12MP 整图
+  产生数万视觉 token、单次查验拖到分钟级；
 - 零检出不再无条件入队：`verify.zero_suspicious_absence_rate` 控制；
 - `verify.review_score_threshold` 真正参与入队判定；`low_conf` 旧信号已删除
   （adapter 先按阈值过滤，它永远不会触发）；
@@ -159,6 +161,7 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_probe_tools.py` | probe threshold_scan、compare_tiling、recommend_params、create_task 附带 verification.review |
 | `test_device_selection.py` | 多卡 auto 选空闲、dtype 回退、exclude、CUDA_VISIBLE_DEVICES 映射、load failover |
 | `test_vlm_review.py` | VLM 抽查预算/候选、只写复核证据不删标注、零检出整图检查、幂等/force、Agent 工具 |
+| `test_vision_pixels.py` | VLM 输入像素预算：大图等比缩小、小图不动、消息只改图片内容 |
 | `test_review_signals.py` | 零检出门控、相对极小目标、灰区分数、入队阈值 |
 | `test_review_clip.py` | clip 补分、复核重算、已处理项不重开、Vision 不可用降级 |
 | `test_agent_comparison.py` | Agent `list_imports` / `create_comparison` 计划、确认后真正建对比任务、类别颜色修复 |
@@ -185,7 +188,7 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出/沙箱/质量/视觉/记忆/导入/对比/迁移/回归评测 | 131 通过 / 10 失败（见 3.4） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出/沙箱/质量/视觉/记忆/导入/对比/迁移/回归评测 | 176 通过 / 10 失败（见 3.4） |
 | 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-11-25） |
 | 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 35/35（2026-11-24，需离线模型缓存） |
 | 工具 | `python scripts/smoke_tools.py` | 25 工具、探测、复核、删除、对比工具定义 | 42/42（2026-11-24） |

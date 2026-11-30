@@ -337,5 +337,7 @@ Agent 候选约 1–1.5 小时。结果在 `data/benchmarks/<run_id>/`，项目�
 `review_metrics_at_budget` / `marginal_precision`。
 
 VLM 抽查只把结论写进复核项（`vlm_verdict/confidence/reason/coverage_issues`），
-不自动删/补标注；每任务默认 20 条可疑标注 + 5 张零检出图。要比较 VLM 开/关
-对复核命中/召回的影响，用与 regression_v1 不重叠的 calibration split 做 A/B。 
+不自动删/补标注；每任务默认 20 条可疑标注 + 5 张零检出图。送模型前按
+`vision.vlm.max_pixels`（默认 2MP）等比缩小，避免大图查验拖长时间；这只影响
+延迟，不改变复核预算或指标口径。要比较 VLM 开/关对复核命中/召回的影响，
+用与 regression_v1 不重叠的 calibration split 做 A/B。 

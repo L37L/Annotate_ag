@@ -80,6 +80,10 @@ vision:
     dtype: ${VISION_VLM_DTYPE:-auto}
     max_load_attempts: ${VISION_VLM_MAX_LOAD_ATTEMPTS:-3}
     min_free_after_gb: ${VISION_VLM_MIN_FREE_GB:-1.5}
-    attn_implementation: sdpa            # 不要用 flash_attention_2
+    attn_implementation: ${VISION_VLM_ATTN:-sdpa}   # 不要用 flash_attention_2
     max_new_tokens: ${VISION_VLM_MAX_NEW_TOKENS:-256}
+    # 送模型前按像素预算等比缩小（只缩小不放大）。Qwen3-VL 默认允许 16MP，
+    # 一张 12MP 整图约 4.9 万视觉 token，4B 查验会从秒级涨到分钟级；
+    # 任务级抽查和 Agent 交互会互相排队。2MP 足够判断区域类别/整图漏标。
+    max_pixels: ${VISION_VLM_MAX_PIXELS:-2097152}
     idle_unload_seconds: ${VISION_VLM_IDLE_UNLOAD_SECONDS:-600}

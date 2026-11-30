@@ -85,6 +85,10 @@ from PIL import Image, ImageOps  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 from annotate_ag.utils import rle as rle_utils  # noqa: E402
+from annotate_ag.utils.vision_input import (  # noqa: E402
+    DEFAULT_MAX_PIXELS,
+    cap_message_images,
+)
 
 # --------------------------------------------------------------------------- #
 # 模型状态
@@ -217,15 +221,26 @@ def _load_vlm() -> tuple[Any, Any]:
                 model_path, gpu.index, gpu.name, dtype_name,
                 attempt + 1, attempts,
             )
+            # 先按 CPU 加载，再整体搬到选中的卡。关键是先 set_device：
+            # 请求在 FastAPI 线程池里执行，线程的当前卡默认是 cuda:0；
+            # 跨卡 .to() 会走很慢的 staging（实测 8GB 加载几十秒、生成慢 10 倍）。
+            torch.cuda.set_device(gpu.index)
             model = Qwen3VLForConditionalGeneration.from_pretrained(
                 model_path,
                 dtype=_dtype(dtype_name),
-                device_map=f"cuda:{gpu.index}",
+                low_cpu_mem_usage=True,
                 attn_implementation=str(
                     _cfg.get("vision.vlm.attn_implementation", "sdpa")
                 ),
-            ).eval()
+            )
+            model = model.to(f"cuda:{gpu.index}").eval()
             processor = AutoProcessor.from_pretrained(model_path)
+            try:
+                places = sorted({str(p.device) for p in model.parameters()})
+                dtypes = sorted({str(p.dtype) for p in model.parameters()})
+                logger.info("VLM 参数分布：device=%s dtype=%s", places, dtypes)
+            except Exception:  # noqa: BLE001 - 仅诊断
+                pass
             _VLM_DEVICE = f"cuda:{gpu.index}"
             _VLM_DTYPE = dtype_name
             _VLM_LAST_ERROR = ""
@@ -270,6 +285,29 @@ def _ensure_vlm() -> tuple[Any, Any]:
 
 def _vlm_generate(messages: list[dict], max_new_tokens: int) -> str:
     global _VLM_LAST_ACTIVE
+    # 12MP 整图在 Qwen3-VL 的默认预处理下约 4.9 万视觉 token，单次查验
+    # 会从秒级涨到分钟级；按像素预算缩小后再送模型（只缩小、不放大）。
+    max_pixels = int(_cfg.get("vision.vlm.max_pixels",
+                              DEFAULT_MAX_PIXELS) or 0)
+    before = [
+        item["image"].size
+        for msg in messages for item in (msg.get("content") or [])
+        if isinstance(item, dict) and item.get("type") == "image"
+        and isinstance(item.get("image"), Image.Image)
+    ]
+    messages = cap_message_images(messages, max_pixels)
+    if before:
+        after = [
+            item["image"].size
+            for msg in messages for item in (msg.get("content") or [])
+            if isinstance(item, dict) and item.get("type") == "image"
+            and isinstance(item.get("image"), Image.Image)
+        ]
+        if before != after:
+            logger.debug(
+                "VLM 输入缩图 %s -> %s（max_pixels=%d）",
+                before, after, max_pixels,
+            )
     with _VLM_LOCK:
         try:
             model, processor = _ensure_vlm()
@@ -278,15 +316,32 @@ def _vlm_generate(messages: list[dict], max_new_tokens: int) -> str:
                 status_code=503, detail=f"VLM 不可用：{exc}",
             ) from exc
         _VLM_LAST_ACTIVE = time.time()
+        t_pre = time.time()
+        device = _VLM_DEVICE or "cuda:0"
+        # FastAPI 的同步端点在线程池里跑；每个线程的当前卡默认是 cuda:0。
+        # 不设当前卡时，往 cuda:N 的 .to() 会走跨卡 staging，实测慢 10 倍。
+        try:
+            torch.cuda.set_device(torch.device(device))
+        except Exception:  # noqa: BLE001 - 保持原行为
+            pass
         inputs = processor.apply_chat_template(
             messages, tokenize=True, add_generation_prompt=True,
             return_dict=True, return_tensors="pt",
-        ).to(_VLM_DEVICE or "cuda:0")
+        ).to(device)
+        input_tokens = int(inputs["input_ids"].shape[1])
+        t_gen = time.time()
         with torch.inference_mode():
             out = model.generate(
                 **inputs, max_new_tokens=max_new_tokens, do_sample=False,
+                use_cache=True,
             )
+        t_done = time.time()
         new_tokens = out[:, inputs["input_ids"].shape[1]:]
+        log = logger.info if t_done - t_gen >= 5 else logger.debug
+        log(
+            "VLM 生成：预处理 %.1fs，推理 %.1fs（输入 %d token，输出 %d token）",
+            t_gen - t_pre, t_done - t_gen, input_tokens, int(new_tokens.shape[1]),
+        )
         return processor.batch_decode(new_tokens, skip_special_tokens=True)[0].strip()
 
 
@@ -712,8 +767,22 @@ def main() -> int:
         # 重新选卡需要重启进程；这里只提示
         logger.warning("--device 只在进程启动前通过 vision.device 生效，当前已选：%s",
                        _GPU.describe() if _GPU is not None else "cuda:0")
+    import faulthandler
+    import signal
+
     import uvicorn
 
+    # 视觉服务自己的 logger 之前没有 handler，加载/换卡/生成耗时全被丢掉，
+    # 出问题只能靠 uvicorn 的 access log。这里和 worker.server 保持一致。
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s | %(message)s",
+    )
+    try:
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+        logger.info("收到 SIGUSR1 时打印所有线程栈（排查卡顿用）")
+    except Exception:  # noqa: BLE001 - 诊断功能失败不影响服务
+        pass
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
     return 0
 
