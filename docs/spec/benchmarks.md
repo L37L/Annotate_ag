@@ -144,6 +144,7 @@ yz_seg/water 都是 100 张、同一个类别名，只比名称和图片数会�
 | 2026-11-25 | `20261125-174034_baseline` | baseline | 初始纯 SAM3 固定基线（conf 0.35，无 tiling，standard，8 类） | 0.565 | 0.603 | 0.436 | 0.655 | 0.614 | 0.622 | 1.000 | 0.971 | 0.617 | 0.957 | 0.015 | 0.316 | 0.083 | 0.915 | 纯 SAM3 固定参数 | **baseline** |
 | 2026-11-26 | `20261126-114552_agent` | agent | 首次 Agent 候选：完整 8 类（Agent 自选 tiling/阈值；worker 2080 Ti fp16；修复任务复用误匹配后重跑 yz_seg/water） | 0.559 | 0.641 | 0.480 | 0.733 | 0.614 | 0.622 | 1.000 | 0.986 | 0.651 | 0.958 | 0.004 | 0.632 | 0.211 | 0.932 | cityscapes/car:conf=0.35,tile=on,standard; cityscapes/person:conf=0.35,tile=on,standard; cityscapes/bicycle:conf=0.35,tile=on,standard; cityscapes/traffic sign:conf=0.35,tile=on,standard; gqyyz/water:conf=0.35,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.35,tile=off,standard; yz_detect/buoy:conf=0.35,tile=on,standard | **mixed** |
 | 2026-11-26 | `20261126-184206_agent` | agent | main: probe 阈值扫描/分块对照 + 复核信号校准 + 评测报告增强 | 0.566 | 0.603 | 0.409 | 0.590 | 0.614 | 0.622 | 1.000 | 0.971 | 0.597 | 0.957 | 0.010 | 0.987 | 0.444 | 0.911 | cityscapes/car:conf=0.35,tile=off,standard; cityscapes/person:conf=0.35,tile=off,standard; cityscapes/bicycle:conf=0.45,tile=off,standard; cityscapes/traffic sign:conf=0.45,tile=off,standard; gqyyz/water:conf=0.35,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.45,tile=off,standard; yz_detect/buoy:conf=0.35,tile=off,standard | **regression** |
+| 2026-11-30 | `20261130-212649_agent` | agent | main: 多卡 auto + VLM 抽查（20+5）+ 当前卡/输入缩图修复 | 0.555 | 0.570 | 0.409 | 0.579 | 0.607 | 0.622 | 1.000 | 0.913 | 0.583 | 0.958 | 0.025 | 0.922 | 0.341 | 0.903 | cityscapes/car:conf=0.45,tile=off,standard; cityscapes/person:conf=0.45,tile=off,standard; cityscapes/bicycle:conf=0.45,tile=off,standard; cityscapes/traffic sign:conf=0.45,tile=off,standard; gqyyz/water:conf=0.5,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.45,tile=off,standard; yz_detect/buoy:conf=0.4,tile=off,standard | **regression** |
 <!-- BENCH_HISTORY_END -->
 
 > 2026-11-26 的首次 Agent 运行（`20261126-112504_agent`）因 `--skip-existing` 复用匹配只比
@@ -263,6 +264,40 @@ buoy 关掉 tiling 后 precision 0.523（上次开 tiling 是 0.181）、修正�
 旧 baseline 的 worker 信息从对应 `run.json` 补齐后检测出来的。`marginal_precision`
 为 null 是因为本次预测数比 baseline 少（没有“新增检出”可算）；
 `thing_recall −0.0228`、`stuff_iou 0.0` 是新增分组报告。
+
+### VLM 接入后的 main 验证（2026-11-30，`20261130-212649_agent`）
+
+这次在 **A6000 bf16** 上跑完整 8 类，与 baseline 同设备（`device_mismatch=null`），
+并开启 `--vlm-review`：每任务 20 条可疑标注 + 5 张零检出图。Agent 仍全部选择
+`tiling=off`，但置信度比 baseline 更保守：car/person/bicycle/traffic sign/boat
+0.45，gqyyz water 0.50，yz_seg water 0.35，buoy 0.40。
+
+| 指标 | baseline | 本次 main | Δ |
+|---|---:|---:|---:|
+| 实例召回 | 0.6172 | 0.5829 | **−0.0343** |
+| 实例精确率 | 0.3811 | 0.4461 | **+0.0650** |
+| 像素 IoU | 0.9570 | 0.9577 | +0.0007 |
+| 零检出率 | 0.0155 | 0.0251 | +0.0096 |
+| 复核命中率 | 0.3164 | **0.9221** | +0.6057 |
+| 复核召回率 | 0.0828 | **0.3409** | +0.2581（策略版本不同，不参与判定） |
+| 人工修正率 | 0.9154 | 0.9035 | −0.0119 |
+| 预测 / 匹配 | 5285 / 2014 | 4264 / 1902 | −1021 / −112 |
+
+状态 regression 的直接原因是总召回 −0.034，超过 0.02 门限；精确率同时明显提升，
+说明 Agent 用召回换精度。分类型看，召回损失主要在 traffic sign（0.579 vs 0.655）、
+buoy（0.913 vs 0.971）、person（0.570 vs 0.603），car/bicycle/gqyyz water 小跌，
+yz_seg water 与 boat 持平。
+
+**这不是 VLM 造成的**：VLM 只把 `vlm_verdict/confidence/reason/coverage_issues` 写进
+复核证据，不删除、不新增标注。8 个任务各查 20 条（共 160 条），另查 6 张零检出图
+（car 5 + yz_seg 1），`errors=[]`，共 161 次复核项合并（yz_seg 多一条零检出）。
+
+召回损失来自 Agent 的阈值选择：8 类中只有 bicycle/traffic sign/gqyyz water/yz_seg
+water 调用了 `recommend_params`，car/person/boat/buoy 是模型自己给的档位（例如 car
+的 probe 三档零检出都是 0/12，Agent 仍把 0.45 标成「推荐」）。调用策略的类别也可能
+被 `zero_rate_target=0.10` 推高阈值：probe 抽样零检出率偏高时，策略会选更高档。
+这两点都应在与 regression_v1 不重叠的 calibration split 上验证，不在这次回归结果上反调。
+与 2026-11-26 那次（2080 Ti fp16、阈值 0.35/0.45 混合）不能直接比较，设备不同。
 
 ---
 
