@@ -524,6 +524,7 @@ export interface ComparisonItemView {
     color: string
     bbox: number[]
     polygon: number[][]
+    mask_index?: number | null
     deleted: boolean
     stale: boolean
   } | null
@@ -534,6 +535,7 @@ export interface ComparisonItemView {
     color: string
     bbox: number[]
     polygon: number[][]
+    mask_index?: number | null
     score: number
   } | null
 }
@@ -542,6 +544,9 @@ export interface ComparisonImageDetail {
   comparison: Comparison
   image: { id: number; rel_path: string; width: number; height: number }
   items: ComparisonItemView[]
+  /** baseline 使用项目 mask 文件，candidate 使用 comparison 自己的 mask 文件 */
+  baseline_masks?: Rle[]
+  candidate_masks?: Rle[]
   pending_count: number
   stale: boolean
 }

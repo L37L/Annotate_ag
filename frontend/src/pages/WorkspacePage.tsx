@@ -10,9 +10,7 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'reac
 import { api, errorText } from '../api/client'
 import type { ClassLabel, ImageRow, Project, Task } from '../api/types'
 import AgentPanel from '../components/AgentPanel'
-import AnnotationList from '../components/AnnotationList'
 import AnnotationCanvas from '../components/Canvas/AnnotationCanvas'
-import ClassPanel from '../components/ClassPanel'
 import ImportDialog from '../components/ImportDialog'
 import ErrorBoundary from '../components/ErrorBoundary'
 import ImageGrid from '../components/ImageGrid'
@@ -30,8 +28,16 @@ const RIGHT_KEY = 'annotate.workspace.rightWidth'
 const LEFT_MIN = 140
 const LEFT_HIDE_AT = 120
 
-type RightTab = 'edit' | 'agent'
 type ResizeSide = 'left' | 'right'
+
+const TASK_NOTICE_STATE: Record<Task['state'], string> = {
+  pending: '等待中',
+  running: '进行中',
+  done: '已完成',
+  partial: '部分失败',
+  failed: '失败',
+  cancelled: '已取消',
+}
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
@@ -91,7 +97,9 @@ export default function WorkspacePage() {
   const [statusFilter, setStatusFilter] = useState('')
   const [search, setSearch] = useState('')
   const [tasks, setTasks] = useState<Task[]>([])
-  const [tab, setTab] = useState<RightTab>('edit')
+  const [completionNotices, setCompletionNotices] = useState<Task[]>([])
+  const prevTaskStates = useRef<Map<string, Task['state']>>(new Map())
+  const taskPollInitialized = useRef(false)
   const [error, setError] = useState('')
   const [loadingImages, setLoadingImages] = useState(false)
 
@@ -100,7 +108,6 @@ export default function WorkspacePage() {
   const setProjectId = useEditor((s) => s.setProject)
   const setClassesInStore = useEditor((s) => s.setClasses)
   const dirty = useEditor((s) => s.dirty)
-  const annotationCount = useEditor((s) => s.annotations.length)
 
   const searchTimer = useRef<number | null>(null)
 
@@ -316,6 +323,26 @@ export default function WorkspacePage() {
     try {
       const data = await api.listTasks(projectId, 8)
       setTasks(data.tasks)
+      // 只在本次页面会话里“从运行中变为终态”时提醒；首次加载不为历史任务补弹。
+      const terminal = new Set(['done', 'partial', 'failed', 'cancelled'])
+      const additions: Task[] = []
+      for (const t of data.tasks) {
+        const prev = prevTaskStates.current.get(t.id)
+        if (taskPollInitialized.current
+          && prev != null
+          && (prev === 'pending' || prev === 'running')
+          && terminal.has(t.state)) {
+          additions.push(t)
+        }
+        prevTaskStates.current.set(t.id, t.state)
+      }
+      taskPollInitialized.current = true
+      if (additions.length) {
+        setCompletionNotices((prev) => {
+          const seen = new Set(prev.map((t) => t.id))
+          return [...prev, ...additions.filter((t) => !seen.has(t.id))].slice(-3)
+        })
+      }
     } catch {
       /* 任务列表失败不影响主流程 */
     }
@@ -419,6 +446,13 @@ export default function WorkspacePage() {
           <button type="button" className="btn-ghost" onClick={() => void openImport()}>
             导入标签
           </button>
+          <Link
+            className="btn-primary"
+            to={`/p/${projectId}/review${imageId ? `?image=${imageId}` : ''}`}
+            onClick={guardLeave}
+          >
+            编辑此图
+          </Link>
           <Link className="btn-ghost" to={`/p/${projectId}/review`} onClick={guardLeave}>
             复核队列{reviewCount > 0 ? ` (${reviewCount})` : ''}
           </Link>
@@ -463,6 +497,42 @@ export default function WorkspacePage() {
           >
             知道了
           </button>
+        </div>
+      )}
+
+      {completionNotices.length > 0 && (
+        <div className="task-completion-notices">
+          {completionNotices.map((t) => {
+            const progress = t.progress ?? {
+              total: t.total, done: t.done, failed: t.failed, running: 0,
+            }
+            return (
+              <div key={t.id} className="notice task-completion-notice">
+                <span>
+                  任务「{t.name || t.id}」{TASK_NOTICE_STATE[t.state]}：
+                  {progress.done + progress.failed}/{progress.total}
+                  {progress.failed > 0 ? `，失败 ${progress.failed}` : ''}
+                </span>
+                <span className="task-completion-actions">
+                  <button
+                    type="button"
+                    className="btn-ghost tiny"
+                    onClick={() => nav(`/p/${projectId}?task=${t.id}`)}
+                  >
+                    查看结果
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost tiny"
+                    aria-label="关闭任务完成提醒"
+                    onClick={() => setCompletionNotices((prev) => prev.filter((x) => x.id !== t.id))}
+                  >
+                    关闭
+                  </button>
+                </span>
+              </div>
+            )
+          })}
         </div>
       )}
 
@@ -530,7 +600,7 @@ export default function WorkspacePage() {
 
         <main className="col-center">
           <ErrorBoundary label="画布">
-            <AnnotationCanvas />
+            <AnnotationCanvas readOnly />
           </ErrorBoundary>
           {viewerUrl && (
             <SheetViewer url={viewerUrl} onClose={() => setViewerUrl(null)} />
@@ -545,61 +615,24 @@ export default function WorkspacePage() {
         />
 
         <aside className="col-right" style={{ width: rightWidth }}>
-          <div className="tabs">
-            <button
-              type="button"
-              className={tab === 'edit' ? 'active' : ''}
-              onClick={() => setTab('edit')}
-            >
-              标注
-              {annotationCount > 0 && <span className="muted"> ({annotationCount})</span>}
-              {dirty && <span className="dirty-dot" title="有未保存的修改" />}
-            </button>
-            <button
-              type="button"
-              className={tab === 'agent' ? 'active' : ''}
-              onClick={() => setTab('agent')}
-            >
-              Agent
-            </button>
-          </div>
-
           {tasks.length > 0 && <TaskProgress tasks={tasks} />}
-
-          <div className="tab-body">
-            {/* 两个页签都保持挂载：切走再切回不会丢 Agent 的对话、
-                正在进行的请求和本地输入；隐藏用 hidden 而不是卸载。 */}
-            <div className="tab-pane" hidden={tab !== 'edit'}>
-              <ClassPanel
-                projectId={projectId}
-                classes={classes}
-                onClassesChanged={() => void loadProject()}
-              />
-              <AnnotationList classes={classes} />
-            </div>
-            <div className="tab-pane" hidden={tab !== 'agent'}>
-              <ErrorBoundary label="Agent 面板">
-                <AgentPanel
-                  projectId={projectId}
-                  onOpenSheet={openSheet}
-                  onDataChanged={() => {
-                    void loadProject()
-                    void loadTasks()
-                    void loadImages(true)
-                    // 有未保存编辑时不要 reload，否则会静默丢掉用户刚画的东西
-                    if (!useEditor.getState().dirty) {
-                      void useEditor.getState().reload()
-                    }
-                  }}
-                  onTaskCreated={() => {
-                    void loadTasks()
-                    // 任务跑完会有新标注，过一会儿刷新网格状态
-                    window.setTimeout(() => void loadImages(true), 3000)
-                  }}
-                />
-              </ErrorBoundary>
-            </div>
-          </div>
+          <ErrorBoundary label="Agent 面板">
+            <AgentPanel
+              projectId={projectId}
+              onOpenSheet={openSheet}
+              onDataChanged={() => {
+                void loadProject()
+                void loadTasks()
+                void loadImages(true)
+                void useEditor.getState().reload()
+              }}
+              onTaskCreated={() => {
+                void loadTasks()
+                // 任务跑完会有新标注，过一会儿刷新网格状态
+                window.setTimeout(() => void loadImages(true), 3000)
+              }}
+            />
+          </ErrorBoundary>
         </aside>
       </div>
     </div>

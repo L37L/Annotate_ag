@@ -1,6 +1,5 @@
 import type Konva from 'konva'
 import { Circle, Group, Label, Line, Tag, Text } from 'react-konva'
-import { useRef } from 'react'
 
 import type { EditAnnotation } from '../../api/types'
 import { polygonArea } from '../../utils/rle'
@@ -14,11 +13,21 @@ export interface PolygonShapeProps {
   scale: number
   /** 正在绘制中的多边形（点还没闭合）——画成虚线并显示每个点 */
   drawing?: boolean
-  onChange: (polygon: number[][]) => void
-  /** 一次连续操作开始（拖顶点），调用方在此记录快照 */
-  onBegin: () => void
+  /** 是否允许整体拖动（选择工具下由画布统一接管） */
+  draggable?: boolean
+  /** 按下多边形本体，由画布统一接管移动 */
+  onStartMove: (e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => void
+  /** 按下一个顶点，由画布统一接管拖动 */
+  onStartVertex: (
+    e: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
+    index: number,
+  ) => void
+  /** 双击顶点删除；剩不到 3 个点时由画布决定丢弃 */
+  onDeleteVertex: (
+    e: Konva.KonvaEventObject<Event>,
+    index: number,
+  ) => void
   onSelect: (additive: boolean) => void
-  onCommit: () => void
 }
 
 export default function PolygonShape({
@@ -27,59 +36,18 @@ export default function PolygonShape({
   selected,
   scale,
   drawing = false,
-  onChange,
-  onBegin,
+  draggable = false,
+  onStartMove,
+  onStartVertex,
+  onDeleteVertex,
   onSelect,
-  onCommit,
 }: PolygonShapeProps) {
   const poly = annotation.polygon
-  const dragIndex = useRef<number | null>(null)
-  const dragOrigin = useRef<number[][] | null>(null)
 
   if (poly.length === 0) return null
 
   // Line 的 points 是扁平数组 [x1,y1,x2,y2,...]
   const flat = poly.flat()
-
-  const onVertexDown = (e: Konva.KonvaEventObject<MouseEvent>, index: number) => {
-    e.cancelBubble = true
-    dragIndex.current = index
-    dragOrigin.current = poly.map((p) => [...p])
-    onBegin()
-    onSelect(false)
-  }
-
-  const onVertexMove = (e: Konva.KonvaEventObject<MouseEvent>) => {
-    const idx = dragIndex.current
-    const origin = dragOrigin.current
-    if (idx == null || !origin) return
-    e.cancelBubble = true
-    const stage = e.target.getStage()
-    const pointer = stage?.getPointerPosition()
-    if (!pointer) return
-    const x = (pointer.x - (stage?.x() ?? 0)) / scale
-    const y = (pointer.y - (stage?.y() ?? 0)) / scale
-    const next = origin.map((p) => [...p])
-    next[idx] = [x, y]
-    onChange(next)
-  }
-
-  const onVertexUp = (e: Konva.KonvaEventObject<MouseEvent>) => {
-    if (dragIndex.current == null) return
-    e.cancelBubble = true
-    dragIndex.current = null
-    dragOrigin.current = null
-    onCommit()
-  }
-
-  /** 双击顶点把它删掉；剩不到 3 个点时调用方会丢弃整个多边形。 */
-  const onVertexDblClick = (e: Konva.KonvaEventObject<MouseEvent>, index: number) => {
-    e.cancelBubble = true
-    const next = poly.filter((_, i) => i !== index)
-    onChange(next)
-    onCommit()
-  }
-
   const area = polygonArea(poly)
 
   return (
@@ -90,11 +58,30 @@ export default function PolygonShape({
         stroke={color}
         strokeWidth={(selected ? 3 : 2) / scale}
         dash={drawing ? [10 / scale, 6 / scale] : undefined}
-        fill={selected && !drawing ? `${color}33` : undefined}
-        onClick={(e) => {
+        // 透明填充让多边形内部也能被点中；不选中时几乎不可见
+        fill={selected && !drawing ? `${color}33` : 'rgba(0,0,0,0.001)'}
+        onMouseDown={(e) => {
           if (drawing) return
           e.cancelBubble = true
-          onSelect(e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey)
+          const additive = e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey
+          if (additive) {
+            onSelect(true)
+            return
+          }
+          if (draggable && selected) {
+            onStartMove(e)
+            return
+          }
+          onSelect(false)
+        }}
+        onTouchStart={(e) => {
+          if (drawing) return
+          e.cancelBubble = true
+          if (draggable && selected) {
+            onStartMove(e)
+            return
+          }
+          onSelect(false)
         }}
         onTap={(e) => {
           if (drawing) return
@@ -117,10 +104,10 @@ export default function PolygonShape({
             stroke={color}
             strokeWidth={1.5 / scale}
             draggable={false}
-            onMouseDown={(e) => !drawing && onVertexDown(e, i)}
-            onMouseMove={onVertexMove}
-            onMouseUp={onVertexUp}
-            onDblClick={(e) => !drawing && onVertexDblClick(e, i)}
+            onMouseDown={(e) => !drawing && onStartVertex(e, i)}
+            onTouchStart={(e) => !drawing && onStartVertex(e, i)}
+            onDblClick={(e) => !drawing && onDeleteVertex(e, i)}
+            onDblTap={(e) => !drawing && onDeleteVertex(e, i)}
             onMouseEnter={(e) => {
               const stage = e.target.getStage()
               if (stage && !drawing) stage.container().style.cursor = 'move'

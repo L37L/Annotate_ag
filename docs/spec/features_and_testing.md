@@ -10,11 +10,12 @@
 | 模块 | 功能 | 入口 | 状态 |
 |---|---|---|---|
 | 项目 | 创建、索引、重命名、重新索引、删除 | 首页项目卡片 | ✅ |
-| 图片 | 网格、缩略图、原图、拼图 | 工作台 | ✅ |
-| 手动标注 | 框、多边形、改类别、删除/恢复、撤销重做 | 画布 | ✅ |
-| SAM 交互 | 点提示、框提示、AI 精修选中 | 画布 / 右侧标注列表 | ✅ |
+| 图片 | 网格、缩略图、原图、拼图；当前图片只读预览 | 工作台 | ✅ |
+| 手动标注 | 框、多边形、改类别、删除/恢复、撤销重做 | 复核页编辑画布 | ✅ |
+| SAM 交互 | 点提示、框提示、AI 精修选中 | 复核页画布 / 标注列表 | ✅ |
+| 任务完成提醒 | 运行中显示进度条；完成后改为一次性可关闭提醒 | 工作台 | ✅ |
 | 批量标注 | 文本提示、tiling、precision、同义词兜底 | 任务 / Agent | ✅ |
-| Agent | 自然语言规划、探测、计划卡片、建任务、汇报 | 右侧 Agent 页签 | ✅ |
+| Agent | 自然语言规划、探测、计划卡片、建任务、汇报 | 工作台右侧 Agent 面板 | ✅ |
 | 视觉能力 | embedding 打分、VLM 描述/命名/查验 | Agent 工具 | ✅（需 Vision 服务） |
 | 长期记忆 | Mem0 跨会话召回/写入 | Agent 自动 | ✅（可降级） |
 | 复核 | 低置信、零检出、极小、异常长宽比 | 复核页 | ✅ |
@@ -44,13 +45,18 @@
 - 删除项目只清数据库/缩略图/mask，不删原图；缩略图并发删除；
 - 图片必须在 API 机器的 `paths.allowed_roots` 内。
 
-### 2.2 手动标注
+### 2.2 手动标注（复核页）
 
+- 工作台只做图库 + 当前图片只读预览 + Agent；「编辑此图」或图片/任务结果入口
+  跳到 `/p/<pid>/review?image=<id>`；
+- 复核页左栏是待复核队列，右栏是复核信号 + 编辑面板；无待复核项时也可直接编辑；
 - `V` 选择、`B` 框、`G` 多边形；
 - `S` SAM 点提示（左键正/Shift+左键负）、`Shift+B` 框提示；
 - `Enter` 采用、`Esc` 清除；
-- `←/→` 切图、`Ctrl+S` 保存、`F` 适应窗口；
-- 拖拽期间合并撤销点，避免一像素一回退。
+- `←/→` 切队列、`Ctrl+S` 保存、`F` 聚焦编辑面板；
+- 拖拽/缩放/拖顶点统一由 Stage 级指针状态机处理；一次手势只产生一个撤销点；
+- 多边形整体移动和顶点移动都会同步重算 bbox；指针移出控制点也能继续拖动；
+- 普通复核项可编辑后保存；对比项在对比未收尾前保持只读逐实例决策。
 
 ### 2.3 批量标注
 
@@ -81,6 +87,8 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 
 - 复核原因：灰区分数（probe 分位）、相对极小目标（probe 框分位/图像比例）、
   异常长宽比、clip 相似度低、零检出（仅当 probe 显示该类别通常存在）、Agent 视觉标记；
+- 普通复核项显示 mask + bbox/polygon；对比项同时显示 baseline/candidate 的
+  mask + bbox/polygon（mask 缺失时降级为轮廓）；
 - 任务完成后自动跑有预算的 VLM 抽查（默认 20 条可疑标注 + 5 张零检出图），
   也可用 `POST /api/tasks/{id}/vlm_review` 或 Agent 工具 `vlm_review_task` 触发；
   VLM 的 accept/reject/uncertain、置信度、理由写进复核证据，**不自动删/补标注**；
@@ -146,7 +154,8 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 |---|---|
 | `test_rle.py` | COCO RLE 编解码、Fortran 顺序 |
 | `test_split.py` | 小数据集划分、稀有类分层 |
-| `test_exporters.py` | YOLO/COCO/VOC/LabelMe 产物 |
+| `test_exporters.py` | YOLO/COCO/VOC/LabelMe 产物与退化/越界/负样本 |
+| `test_export_roundtrip.py` | 真实 DB 快照导出回读：活动/软删标注、polygon/bbox/mask、五种格式、split |
 | `test_sandbox.py` | 路径沙箱、索引、目录图片计数、超上限拒绝 |
 | `test_quality.py` | 重复/嵌套、mask 优先 |
 | `test_vision.py` | 视觉客户端、工具降级、annotation_id |
@@ -188,7 +197,7 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出/沙箱/质量/视觉/记忆/导入/对比/迁移/回归评测 | 176 通过 / 10 失败（见 3.4） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/迁移/回归评测 | **187 通过 / 0 失败**（2026-12-02） |
 | 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-11-25） |
 | 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 35/35（2026-11-24，需离线模型缓存） |
 | 工具 | `python scripts/smoke_tools.py` | 25 工具、探测、复核、删除、对比工具定义 | 42/42（2026-11-24） |
@@ -200,19 +209,20 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | 评测 | `python scripts/eval_gqyyz_water.py --project-id ...` | 与官方 mask 对比（历史） | 历史 IoU 0.9669 |
 | 回归评测 | `python scripts/bench_regression.py baseline/run` | 450 张 / 8 类；纯 SAM3 基线 + Agent 候选 | 见 `docs/spec/benchmarks.md` |
 
-### 3.4 当前已知失败（2026-11-24，共享环境）
+### 3.4 原已知失败已清零（2026-12-02）
 
-`pytest` 共 141 项：131 通过、10 失败。v0.2 的 39 项 + 回归评测的 22 项新增测试全部通过；
-10 项失败与 v0.2 改动无关，集中在测试用例与当前实现/夹具的偏差，不是部署问题：
+此前 10 项失败已全部处理，全量 `pytest` 为 **187 通过 / 0 失败**：
 
-| 用例 | 现象 | 初步判断 |
+| 用例 | 原因 | 处理 |
 |---|---|---|
-| `test_exporters.py`（7 项） | 导出产物行数为 0 | 测试夹具/输出目录与当前导出实现不一致 |
-| `test_rle.py::test_fortran_order_not_transposed` | 解码顺序断言失败 | RLE 顺序断言需按当前解码实现更新 |
-| `test_sandbox.py::test_index_folder_finds_images` | 伪造 jpg 无法解码被跳过 | 索引现在会校验图片可读，夹具需用真实图片 |
-| `test_split.py::test_stratification_keeps_rare_class_in_all_splits` | 稀有类分层断言失败 | 划分策略需复核 |
+| `test_exporters.py`（7 项） | 夹具 `class_id=1`，但测试类别表 id 是 7/42，导出器按未知类别跳过 | 夹具改为真实类别 id；其余断言全部保留 |
+| `test_rle.py::test_fortran_order_not_transposed` | 断言把 6x12 图的前两行当成整行全 True | 改为只断言前 9 列；RLE 实现本身正确 |
+| `test_sandbox.py::test_index_folder_finds_images` | 夹具用 `b"x"` 伪 jpg，索引会跳过不可解码文件 | 夹具改用真实 PNG/JPG |
+| `test_split.py::test_stratification_keeps_rare_class_in_all_splits` | 5 张稀有类按 80/10/10 取整后 test 为 0 | 增加 `_ensure_class_coverage`：对 ≥3 张图的类别做最小覆盖修正 |
+| `test_exporters.py::test_yolo_segment_drops_degenerate_polygon` | 2 点多边形被静默退化成 bbox | 明确 polygon 非空但 <3 点时丢弃并 warning；只有 polygon 为空才 bbox 回退 |
 
-**发布前应把这 10 项清零或明确标注为“预期失败”。**
+另新增 `test_export_roundtrip.py`：从真实 DB 快照导出 YOLO detect/segment、COCO、
+VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软删除过滤。
 
 注意：`scripts/smoke_agent.py` 会初始化 Mem0 的本地 embedding。若缓存未就绪，
 在线拉取 `hf-mirror.com` 会长时间超时；用 `HF_HUB_OFFLINE=1` 复跑（2026-11-24

@@ -129,13 +129,16 @@ class _YoloCommon:
             except Exception:  # noqa: BLE001
                 pts = None
 
-        if pts:
+        if pts is not None and len(pts) > 0:
             try:
                 pts = poly_utils.smooth_polygon(pts, ctx.options.polygon_smooth)
             except Exception:  # noqa: BLE001
                 pass
             if pts and len(pts) >= 3:
                 return pts
+            # 明确给了 polygon 但少于 3 点：这是坏几何，丢掉并告警；
+            # 不要静默用 bbox 顶替（只有 polygon 为空/None 才退化成矩形）。
+            return None
 
         x1, y1, x2, y2 = ann.bbox
         return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]

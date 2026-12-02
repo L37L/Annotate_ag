@@ -39,7 +39,7 @@ def images(tmp_path):
             image_id=i + 1, path=p, rel_path=f"img{i}.png",
             width=200, height=120, split="train",
             annotations=[ExportAnnotation(
-                class_id=1, bbox=(50.0, 30.0, 130.0, 90.0),
+                class_id=7, bbox=(50.0, 30.0, 130.0, 90.0),
                 polygon=[[50, 30], [130, 30], [130, 90], [50, 90]],
                 score=0.9, source="auto",
             )],

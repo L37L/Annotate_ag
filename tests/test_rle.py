@@ -27,8 +27,9 @@ def test_fortran_order_not_transposed():
     decoded = R.decode(R.encode(m))
     assert decoded.shape == (6, 12)
     assert np.array_equal(decoded, m)
-    # 逐行核对：前两行应为全 True，其余全 False
-    assert decoded[0].all() and decoded[1].all()
+    # 逐行核对：前两行的前 9 列为 True，其余全 False
+    assert decoded[0, :9].all() and decoded[1, :9].all()
+    assert not decoded[0, 9:].any() and not decoded[1, 9:].any()
     assert not decoded[2:].any()
 
 

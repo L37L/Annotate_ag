@@ -9,9 +9,16 @@ export interface ClassPanelProps {
   projectId: string
   classes: ClassLabel[]
   onClassesChanged: () => void
+  /** 保存成功后通知宿主（复核页用它在队列里移除当前项） */
+  onSaved?: () => void
 }
 
-export default function ClassPanel({ projectId, classes, onClassesChanged }: ClassPanelProps) {
+export default function ClassPanel({
+  projectId,
+  classes,
+  onClassesChanged,
+  onSaved,
+}: ClassPanelProps) {
   const tool = useEditor((s) => s.tool)
   const setTool = useEditor((s) => s.setTool)
   const activeClassId = useEditor((s) => s.activeClassId)
@@ -36,6 +43,11 @@ export default function ClassPanel({ projectId, classes, onClassesChanged }: Cla
 
   const counts = new Map<number, number>()
   annotations.forEach((a) => counts.set(a.classId, (counts.get(a.classId) ?? 0) + 1))
+
+  const handleSave = async () => {
+    const ok = await save()
+    if (ok) onSaved?.()
+  }
 
   const addClass = async () => {
     const name = newName.trim()
@@ -175,7 +187,7 @@ export default function ClassPanel({ projectId, classes, onClassesChanged }: Cla
           <button
             type="button"
             className={`btn-primary${dirty ? ' pulse' : ''}`}
-            onClick={() => void save()}
+            onClick={() => void handleSave()}
             disabled={saving || !dirty}
           >
             {saving ? '保存中…' : dirty ? '保存 (Ctrl+S)' : '已保存'}

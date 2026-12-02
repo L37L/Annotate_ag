@@ -1,6 +1,5 @@
 import type Konva from 'konva'
 import { Group, Label, Rect, Tag, Text } from 'react-konva'
-import { useRef } from 'react'
 
 import type { EditAnnotation } from '../../api/types'
 
@@ -25,13 +24,14 @@ export interface BoxShapeProps {
   selected: boolean
   scale: number
   draggable: boolean
-  /** 拖动过程中的实时几何（每次 mousemove 都调），调用方不应据此压撤销栈 */
-  onChange: (bbox: [number, number, number, number]) => void
-  /** 一次连续操作开始（拖框/拉手柄），调用方在此记录快照 */
-  onBegin: () => void
+  /** 按下框体，由画布统一接管拖动（不要在形状内部改坐标） */
+  onStartMove: (e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => void
+  /** 按下缩放手柄，由画布统一接管拖动 */
+  onStartResize: (
+    e: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
+    handle: string,
+  ) => void
   onSelect: (additive: boolean) => void
-  /** 连续操作结束，调用方在此把快照压入撤销栈（只压一次） */
-  onCommit: () => void
 }
 
 export default function BoxShape({
@@ -40,100 +40,17 @@ export default function BoxShape({
   selected,
   scale,
   draggable,
-  onChange,
-  onBegin,
+  onStartMove,
+  onStartResize,
   onSelect,
-  onCommit,
 }: BoxShapeProps) {
   const [x1, y1, x2, y2] = annotation.bbox
   const w = x2 - x1
   const h = y2 - y1
 
-  // 拖动过程中的实时几何，避免每一帧都写回 store 触发整棵树重渲染
-  const dragOrigin = useRef<{ x: number; y: number } | null>(null)
-  const resizeOrigin = useRef<{
-    bbox: [number, number, number, number]
-    startX: number
-    startY: number
-    handle: string
-  } | null>(null)
-
   const handleWheelGuard = (e: Konva.KonvaEventObject<MouseEvent>) => {
     // 在框上滚轮仍应缩放画布，不要被形状吃掉
     e.cancelBubble = false
-  }
-
-  const onDragStart = (e: Konva.KonvaEventObject<DragEvent>) => {
-    e.cancelBubble = true
-    dragOrigin.current = { x: e.target.x(), y: e.target.y() }
-    onBegin()
-    onSelect(false)
-  }
-
-  const onDragMove = (e: Konva.KonvaEventObject<DragEvent>) => {
-    e.cancelBubble = true
-    const dx = e.target.x() - (dragOrigin.current?.x ?? 0)
-    const dy = e.target.y() - (dragOrigin.current?.y ?? 0)
-    onChange([x1 + dx, y1 + dy, x2 + dx, y2 + dy])
-    // 同步基准，否则位移会累积
-    dragOrigin.current = { x: e.target.x(), y: e.target.y() }
-    e.target.position({ x: 0, y: 0 })
-  }
-
-  const onDragEnd = (e: Konva.KonvaEventObject<DragEvent>) => {
-    e.cancelBubble = true
-    dragOrigin.current = null
-    e.target.position({ x: 0, y: 0 })
-    onCommit()
-  }
-
-  const onHandleDown = (
-    e: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
-    handle: string,
-  ) => {
-    e.cancelBubble = true
-    const stage = e.target.getStage()
-    const pointer = stage?.getPointerPosition()
-    if (!pointer) return
-    resizeOrigin.current = {
-      bbox: [x1, y1, x2, y2],
-      startX: (pointer.x - (stage?.x() ?? 0)) / scale,
-      startY: (pointer.y - (stage?.y() ?? 0)) / scale,
-      handle,
-    }
-    onBegin()
-    onSelect(false)
-  }
-
-  const onHandleMove = (e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
-    const origin = resizeOrigin.current
-    if (!origin) return
-    e.cancelBubble = true
-    const stage = e.target.getStage()
-    const pointer = stage?.getPointerPosition()
-    if (!pointer) return
-
-    const curX = (pointer.x - (stage?.x() ?? 0)) / scale
-    const curY = (pointer.y - (stage?.y() ?? 0)) / scale
-    const dx = curX - origin.startX
-    const dy = curY - origin.startY
-    let [bx1, by1, bx2, by2] = origin.bbox
-    const hnd = origin.handle
-
-    // 边和角分别处理；用 let 逐步调整，最后统一排序保证 x1<x2, y1<y2
-    if (hnd.includes('w')) bx1 += dx
-    if (hnd.includes('e')) bx2 += dx
-    if (hnd.includes('n')) by1 += dy
-    if (hnd.includes('s')) by2 += dy
-
-    onChange([bx1, by1, bx2, by2])
-  }
-
-  const onHandleUp = (e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
-    if (!resizeOrigin.current) return
-    e.cancelBubble = true
-    resizeOrigin.current = null
-    onCommit()
   }
 
   const hw = HANDLE_SIZE / scale
@@ -148,20 +65,34 @@ export default function BoxShape({
         stroke={color}
         strokeWidth={(selected ? 3 : 2) / scale}
         dash={annotation.source === 'auto' ? [8 / scale, 5 / scale] : undefined}
-        fillEnabled={false}
-        draggable={draggable && selected}
+        // 透明填充让框内部也能点中拖动；视觉上仍然只有边框
+        fill="rgba(0,0,0,0.001)"
         onWheel={handleWheelGuard}
-        onClick={(e) => {
+        onMouseDown={(e) => {
           e.cancelBubble = true
-          onSelect(e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey)
+          const additive = e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey
+          if (additive) {
+            onSelect(true)
+            return
+          }
+          if (draggable && selected) {
+            onStartMove(e)
+            return
+          }
+          onSelect(false)
+        }}
+        onTouchStart={(e) => {
+          e.cancelBubble = true
+          if (draggable && selected) {
+            onStartMove(e)
+            return
+          }
+          onSelect(false)
         }}
         onTap={(e) => {
           e.cancelBubble = true
           onSelect(false)
         }}
-        onDragStart={onDragStart}
-        onDragMove={onDragMove}
-        onDragEnd={onDragEnd}
         // 命中区域：细边框很难点中，加宽命中范围
         hitStrokeWidth={Math.max(10, 12 / scale)}
         perfectDrawEnabled={false}
@@ -190,12 +121,8 @@ export default function BoxShape({
                   const stage = e.target.getStage()
                   if (stage) stage.container().style.cursor = 'default'
                 }}
-                onMouseDown={(e) => onHandleDown(e, hdl.name)}
-                onMouseMove={onHandleMove}
-                onMouseUp={onHandleUp}
-                onTouchStart={(e) => onHandleDown(e, hdl.name)}
-                onTouchMove={onHandleMove}
-                onTouchEnd={onHandleUp}
+                onMouseDown={(e) => onStartResize(e, hdl.name)}
+                onTouchStart={(e) => onStartResize(e, hdl.name)}
               />
             )
           })}

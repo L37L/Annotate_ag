@@ -419,6 +419,10 @@ def image_detail(comparison_id: str, image_id: int) -> dict[str, Any]:
     candidates = {int(c["id"]): c for c in comparison_store.list_candidates(comparison_id, image_id)}
     classes = {int(c["id"]): c for c in repo.list_classes(comp["project_id"])}
     live = _live_annotations(image_id)
+    # 复核页要能看 mask；baseline 在项目 mask 文件里，候选在 comparison 自己的
+    # masks 文件里。两者都可能不存在（老数据/bbox-only），前端按空数组降级。
+    baseline_masks = repo.read_masks(str(comp["project_id"]), image_id)
+    candidate_masks = _comparison_masks(str(comp["project_id"]), comparison_id, image_id) or []
 
     out_items = []
     stale_any = False
@@ -451,6 +455,11 @@ def image_detail(comparison_id: str, image_id: int) -> dict[str, Any]:
                 "color": base_cls["color"] if base_cls else "#888888",
                 "bbox": item["baseline_bbox_json"] or [],
                 "polygon": item["baseline_polygon_json"] or [],
+                "mask_index": (
+                    int(live_base["mask_index"])
+                    if live_base and live_base.get("mask_index") is not None
+                    else None
+                ),
                 "deleted": deleted,
                 "stale": stale,
             } if item["baseline_annotation_id"] else None,
@@ -461,6 +470,7 @@ def image_detail(comparison_id: str, image_id: int) -> dict[str, Any]:
                 "color": cand_cls["color"] if cand_cls else "#888888",
                 "bbox": [cand["bbox_x1"], cand["bbox_y1"], cand["bbox_x2"], cand["bbox_y2"]],
                 "polygon": cand["polygon_json"] or [],
+                "mask_index": int(cand.get("mask_index", -1)),
                 "score": float(cand["score"]),
             } if cand else None,
         })
@@ -473,6 +483,8 @@ def image_detail(comparison_id: str, image_id: int) -> dict[str, Any]:
         "comparison": comp,
         "image": {k: img[k] for k in ("id", "rel_path", "width", "height")},
         "items": out_items,
+        "baseline_masks": baseline_masks,
+        "candidate_masks": candidate_masks,
         "pending_count": pending,
         "stale": stale_any,
     }

@@ -195,12 +195,64 @@ def _assign_by_ratios(
     for iid, _ in items:
         assignment.setdefault(iid, "train")
 
+    # 分层按「类别指纹」分组后，稀有类仍可能整组落进 train。
+    # 这里做一次小幅覆盖修正：每个至少 3 张图的类别尽量在 train/val/test
+    # 都出现；只移动必要的最少图片，不破坏常规类的比例。
+    assignment = _ensure_class_coverage(items, assignment)
+
     counts = {s: sum(1 for v in assignment.values() if v == s) for s in SPLITS}
     return SplitResult(assignment=assignment, stats={
         "mode": "ratios", "stratified": True, "seed": options.seed,
         "targets": {"train": n_train, "val": n_val, "test": n_test},
         "counts": counts, "groups": len(groups),
     })
+
+
+def _ensure_class_coverage(
+    items: Sequence[tuple[int, Sequence[int]]],
+    assignment: dict[int, str],
+) -> dict[int, str]:
+    """让稀有类尽量在三个 split 都出现。
+
+    分层只按「类别集合」分组；一个稀有类只有 5 张图时，组内按 80/10/10
+    取整很容易把 4 张给 train、1 张给 val、test 为 0。这里对有至少 3 张图的
+    类别做最小移动：缺哪个 split，就从 train 挪一张含该类的图过去。
+    少于 3 张图的类别无法保证三边都有，保持原划分。
+    """
+    by_class: dict[int, list[int]] = defaultdict(list)
+    for iid, classes in items:
+        for cid in sorted(set(classes)):
+            by_class[int(cid)].append(int(iid))
+
+    moved: set[int] = set()
+    for ids in by_class.values():
+        if len(ids) < 3:
+            continue
+        present = {assignment[iid] for iid in ids}
+        for split in SPLITS:
+            if split in present:
+                continue
+            candidates = [
+                iid for iid in ids
+                if assignment[iid] == "train" and iid not in moved
+            ]
+            if not candidates:
+                # train 已经没得挪：从其它多于 1 张的 split 借一张
+                for source in SPLITS:
+                    if source == split:
+                        continue
+                    source_ids = [iid for iid in ids if assignment[iid] == source]
+                    if len(source_ids) > 1:
+                        candidates = [iid for iid in source_ids if iid not in moved]
+                        if candidates:
+                            break
+            if not candidates:
+                break
+            move = min(candidates)
+            assignment[move] = split
+            moved.add(move)
+            present.add(split)
+    return assignment
 
 
 def _take_sequential(

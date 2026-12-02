@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Image as KonvaImage, Layer, Line, Rect, Stage, Text } from 'react-konva'
 import type Konva from 'konva'
 
-import type { ComparisonItemView } from '../../api/types'
+import type { ComparisonItemView, Rle } from '../../api/types'
 import { getCachedImage, loadImage, peekCachedImage } from '../../utils/imageCache'
+import { maskToCanvas } from '../../utils/rle'
 
 export interface CompareCanvasProps {
   imageUrl: string
@@ -15,6 +16,9 @@ export interface CompareCanvasProps {
   selectedId: number | null
   showBaseline: boolean
   showCandidate: boolean
+  /** 当前图的 baseline / 候选 mask；缺失时只画 polygon/bbox */
+  baselineMasks?: Rle[]
+  candidateMasks?: Rle[]
   stale?: boolean
 }
 
@@ -74,8 +78,9 @@ function diffColor(diff: string, side: 'baseline' | 'candidate'): string {
 }
 
 /**
- * 只读对比画布：原标注橙色虚线，候选绿色实线；只画 polygon / bbox，不加载 mask。
- * 选择通过右侧列表驱动，画布本身支持滚轮缩放与拖拽平移。
+ * 只读对比画布：原标注橙色虚线，候选绿色实线；有 mask 时先铺 mask，
+ * polygon / bbox 作为轮廓与 fallback。选择通过右侧列表驱动，画布支持
+ * 滚轮缩放与拖拽平移。
  */
 export default function CompareCanvas({
   imageUrl,
@@ -86,6 +91,8 @@ export default function CompareCanvas({
   selectedId,
   showBaseline,
   showCandidate,
+  baselineMasks = [],
+  candidateMasks = [],
   stale,
 }: CompareCanvasProps) {
   const { img, status } = useHtmlImage(imageUrl)
@@ -132,6 +139,48 @@ export default function CompareCanvas({
     const my = (pointer.y - view.y) / old
     setView({ scale: next, x: pointer.x - mx * next, y: pointer.y - my * next })
   }
+
+  // mask 解码比 polygon 重；按 (side, mask_index, color) 缓存 canvas，
+  // 逐条决策导致 items 数组重建时不需要重新解码整图 mask。
+  const maskCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map())
+  const maskCanvases = useMemo(() => {
+    const cache = maskCacheRef.current
+    const alive = new Set<string>()
+    const out: {
+      key: string
+      side: 'baseline' | 'candidate'
+      canvas: HTMLCanvasElement
+    }[] = []
+    const add = (
+      side: 'baseline' | 'candidate',
+      masks: Rle[],
+    ) => {
+      for (const item of items) {
+        const obj = side === 'baseline' ? item.baseline : item.candidate
+        const idx = obj?.mask_index
+        if (obj == null || idx == null || idx < 0 || idx >= masks.length) continue
+        const cacheKey = `${side}|${idx}|${obj.color}`
+        alive.add(cacheKey)
+        let canvas = cache.get(cacheKey)
+        if (!canvas) {
+          try {
+            canvas = maskToCanvas(masks[idx], obj.color, 0.32)
+            cache.set(cacheKey, canvas)
+          } catch {
+            // 单条 mask 坏掉不应让整个对比画布失败
+            continue
+          }
+        }
+        out.push({ key: `${cacheKey}|${item.item_id}`, side, canvas })
+      }
+    }
+    add('baseline', baselineMasks)
+    add('candidate', candidateMasks)
+    for (const key of cache.keys()) {
+      if (!alive.has(key)) cache.delete(key)
+    }
+    return out
+  }, [items, baselineMasks, candidateMasks])
 
   const shape = (
     item: ComparisonItemView,
@@ -182,6 +231,19 @@ export default function CompareCanvas({
         {/* 标注层只在当前图片解码完成后渲染，避免「旧标签先叠在新图上」 */}
         {ready && (
           <Layer listening={false}>
+            {maskCanvases.map((m) =>
+              (m.side === 'baseline' && showBaseline)
+              || (m.side === 'candidate' && showCandidate) ? (
+                <KonvaImage
+                  key={m.key}
+                  image={m.canvas}
+                  x={0}
+                  y={0}
+                  width={width}
+                  height={height}
+                />
+              ) : null,
+            )}
             {showBaseline && items.map((it) => shape(it, 'baseline'))}
             {showCandidate && items.map((it) => shape(it, 'candidate'))}
           </Layer>

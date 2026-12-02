@@ -9,6 +9,9 @@ export type ToolMode = 'select' | 'box' | 'polygon' | 'point' | 'prompt_box'
 /** 撤销栈深度上限。标注一张图的操作量不大，50 步足够且不会吃内存。 */
 const HISTORY_LIMIT = 50
 
+/** 防止快速切图时旧图的 annotations 响应覆盖新图。 */
+let loadToken = 0
+
 interface EditorState {
   projectId: string | null
   imageId: number | null
@@ -126,9 +129,12 @@ export const useEditor = create<EditorState>((set, get) => ({
     })),
 
   loadImage: async (imageId) => {
+    const token = ++loadToken
     set({ loading: true, error: '' })
     try {
       const data = await api.getAnnotations(imageId)
+      // 快速切图/复核队列连续切换时，旧请求可能后返回；只接受最新一次
+      if (token !== loadToken) return
       set({
         imageId,
         image: data.image,
@@ -160,7 +166,9 @@ export const useEditor = create<EditorState>((set, get) => ({
           get().activeClassId ?? (data.classes[0]?.id ?? null),
       })
     } catch (err) {
-      set({ loading: false, error: errorText(err) })
+      if (token === loadToken) {
+        set({ loading: false, error: errorText(err) })
+      }
     }
   },
 
@@ -251,7 +259,7 @@ export const useEditor = create<EditorState>((set, get) => ({
   endTransient: () =>
     set((s) => {
       const before = s.transientSnapshot
-      if (!before) return { dirty: true }
+      if (!before) return {}
       // 只有几何真的变了才压栈，避免「点一下没动」也产生一个撤销点
       const changed =
         JSON.stringify(before.map((a) => [a.uid, a.bbox, a.polygon])) !==
@@ -260,7 +268,7 @@ export const useEditor = create<EditorState>((set, get) => ({
         past: changed ? [...s.past, before].slice(-HISTORY_LIMIT) : s.past,
         future: changed ? [] : s.future,
         transientSnapshot: null,
-        dirty: true,
+        dirty: changed ? true : s.dirty,
       }
     }),
 

@@ -22,7 +22,12 @@ export interface TaskProgressProps {
  * 中途发现提示词不对却停不下来是最糟糕的体验。
  */
 export default function TaskProgress({ tasks, onChanged }: TaskProgressProps) {
-  if (tasks.length === 0) return null
+  // 已完成/失败/取消的任务由 WorkspacePage 的一次性提醒展示；
+  // 这里只保留正在跑的任务，避免截图里那一排 100% 进度条一直占着面板。
+  const activeTasks = tasks.filter(
+    (t) => t.state === 'pending' || t.state === 'running',
+  )
+  if (activeTasks.length === 0) return null
 
   const act = async (fn: () => Promise<unknown>) => {
     try {
@@ -36,7 +41,7 @@ export default function TaskProgress({ tasks, onChanged }: TaskProgressProps) {
   return (
     <div className="task-panel">
       <div className="panel-title">任务</div>
-      {tasks.slice(0, 4).map((t) => {
+      {activeTasks.slice(0, 4).map((t) => {
         const p = t.progress ?? { total: t.total, done: t.done, failed: t.failed, running: 0 }
         const finished = p.done + p.failed
         const pct = p.total ? Math.round((finished / p.total) * 100) : 0

@@ -140,13 +140,20 @@ VLM 输入按 `VISION_VLM_MAX_PIXELS`（默认 2MP）等比缩小，加载/生�
 
 也可以完全不用 Agent：手动框选、画多边形、改类别、导出。
 
+**编辑入口已统一到复核页**：工作台只保留图库、当前图片只读预览（mask + bbox +
+polygon）和 Agent 对话。选中图片后点「编辑此图」，或在 Agent 任务结果里点图片，
+进入 `/p/<pid>/review?image=<id>`；没有待复核项的图也可以直接编辑。
+
 手动标注常用操作：
 
 - `V` 选择/编辑，`B` 画框，`G` 画多边形；
+- 框可整体拖动、8 个手柄缩放；多边形可整体拖动、拖顶点，bbox 会跟着重算；
 - `S` SAM 点提示（左键正样本，Shift+左键负样本），`Shift+B` SAM 框提示；
   `Enter` 采用 SAM 结果，`Esc` 清除；
-- `←` / `→` 在当前图片列表里切换（有未保存修改会先自动保存），`Ctrl+S` 保存，`F` 适应窗口；
-- 右侧「本图标注」选中一条后可点「AI 精修选中」，用原框重新分割以贴合边缘。
+- `←` / `→` 切复核队列（有未保存修改会先自动保存），`Ctrl+S` 保存，`F` 聚焦编辑面板；
+- 复核页右侧「本图标注」选中一条后可点「AI 精修选中」，用原框重新分割以贴合边缘。
+
+任务运行中在右侧显示进度条；完成后进度条消失，只出现一次可关闭的完成提醒。
 
 首页项目卡片支持打开、重命名、重新索引和删除（删除会清理该项目的标注/mask/缩略图，
 不会删除原始图片文件）。
@@ -210,7 +217,7 @@ export DEEPSEEK_API_KEY=sk-...
 | 命令 | 验证内容 | 是否需要 GPU | 上次结果 |
 |---|---|---|---|
 | `./scripts/doctor.sh` | 环境、配置、GPU 映射、依赖 | 否 | 13 通过 |
-| `./scripts/run_tests.sh` | 单测：RLE / 划分 / 导出 / 路径沙箱 | 否 | 需 pytest |
+| `./scripts/run_tests.sh` | 单测 + 导出回读：RLE / 划分 / YOLO/COCO/VOC/LabelMe / 路径沙箱 | 否 | **187 通过 / 0 失败**（2026-12-02） |
 | `./scripts/smoke_sam3.sh` | SAM3 真实推理，产出叠加图供肉眼确认 | **是** | 通过 |
 | `./scripts/smoke_sam3.sh <图> <词> --via-worker` | 走 worker HTTP 的推理 + RLE 往返 | **是** | 通过 |
 | `./scripts/smoke_tools.py` | Agent 工具层（25 工具、标注检索、复核、删除确认） | 探测需要 | **42/42** |
@@ -445,10 +452,9 @@ Annotate_ag/
     / `delete_class` 曾用它判断影响行数，结果是「数据删掉了、接口却回 404」。
     判断删除是否生效要看 `cursor.rowcount`。
 
-24. **右侧「标注 / Agent」页签要隐藏而不是卸载**。条件渲染会让 AgentPanel
-    每次切回来都重新挂载，对话、正在进行的请求和输入全部丢失；无条件卸载
-    还会在 StrictMode 下重复建会话。现在两个页签都保持挂载，Agent 面板按
-    项目恢复最近一个非空会话。
+24. **Agent 面板按项目恢复最近一个非空会话**。工作台不再承载标注编辑，
+    只保留图库、当前图片只读预览和 Agent；Agent 面板切页/刷新后不应重新
+    挂载丢对话。
 
 ---
 
@@ -460,7 +466,7 @@ Annotate_ag/
 | 视觉打分 | 已接入：`Qwen3-VL-Embedding-2B` 常开，probe 自动打分 + `score_crop` 工具 |
 | VLM 查验 | 已接入：`inspect_image` / `name_crop` / `verify_annotation`；任务完成后自动 `vlm_review_task`（20+5 预算，只写复核证据）；三视图叠加可继续扩展 |
 | TTA 自一致性、零检出二遍 | 复核管线目前只落了结构性检查 |
-| VOC/LabelMe 的端到端验证 | 导出器已实现，但只在单测里覆盖 |
+| 导出端到端验证 | 已覆盖：`test_export_roundtrip.py` 从真实 DB 快照回读 YOLO/COCO/VOC/LabelMe/split |
 | 多类别的 UI/Agent 入口 | 引擎已支持逐类推理（worker 每类跑一次），但计划卡片和 `create_task` 工具仍默认单类别；多类任务可走 `/api/projects/{id}/tasks` |
 | stuff/语义类标注 | 数据模型是实例式的；道路/建筑/天空只能当大实例画，没有语义分割专用模式 |
 | Agent 流式输出 | `/messages` 仍是同步返回；有耗时计时和「停止」按钮，但不逐 token 推送 |

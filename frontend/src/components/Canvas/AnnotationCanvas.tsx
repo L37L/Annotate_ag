@@ -24,6 +24,18 @@ import PolygonShape from './PolygonShape'
 
 type ImageStatus = 'idle' | 'loading' | 'loaded' | 'error'
 
+type DragKind = 'box-move' | 'box-resize' | 'polygon-move' | 'vertex'
+
+interface DragState {
+  uid: string
+  kind: DragKind
+  start: { x: number; y: number }
+  originBbox?: [number, number, number, number]
+  originPolygon?: number[][]
+  handle?: string
+  vertexIndex?: number
+}
+
 /** 交互式 SAM 的提示点。positive=false 是负样本（Shift+点击）。 */
 interface SamPoint {
   x: number
@@ -202,7 +214,7 @@ function useMaskCanvases(
   return rendered
 }
 
-export default function AnnotationCanvas() {
+export default function AnnotationCanvas({ readOnly = false }: { readOnly?: boolean } = {}) {
   const stageRef = useRef<Konva.Stage | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
 
@@ -217,9 +229,6 @@ export default function AnnotationCanvas() {
     select,
     clearSelection,
     addAnnotation,
-    updateAnnotationLive,
-    beginTransient,
-    endTransient,
     deleteSelected,
     undo,
     redo,
@@ -247,6 +256,10 @@ export default function AnnotationCanvas() {
   const samSeqRef = useRef(0)
   // 空格 + 拖动平移（点/框/多边形模式下也能平移，不必切回选择工具）
   const [spaceDown, setSpaceDown] = useState(false)
+  // 形状拖拽/缩放的手势状态。形状本身不再使用 Konva draggable；
+  // 统一由 Stage/窗口级指针事件计算几何，避免节点位置和 React 坐标互相打架。
+  const dragRef = useRef<DragState | null>(null)
+  const [gestureActive, setGestureActive] = useState(false)
 
   // ⚠️ draftPoly 的同步镜像。Konva 的 mousedown 状态更新到 dblclick 之间
   // 不保证已经 re-render；finishPolygon 如果读 state 闭包，可能少最后两个点，
@@ -343,6 +356,8 @@ export default function AnnotationCanvas() {
     setSamBusy(false)
     samBusyRef.current = false
     samSeqRef.current += 1
+    dragRef.current = null
+    setGestureActive(false)
   }, [image?.id, tool])
 
   /** 调用 worker 的点/框提示分割。每次点击重算，worker 侧有特征缓存。 */
@@ -448,6 +463,8 @@ export default function AnnotationCanvas() {
       const target = e.target as HTMLElement | null
       // 正在输入框里打字时不要抢快捷键
       if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return
+      // 只读预览不抢编辑快捷键
+      if (readOnly) return
       // 弹窗/拼图查看器打开时，画布快捷键让位
       if (document.querySelector('.modal-backdrop, .sheet-viewer')) return
 
@@ -514,7 +531,7 @@ export default function AnnotationCanvas() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [
-    adoptSam, clearSelection, deleteSelected, finishPolygon, fit, redo,
+    adoptSam, clearSelection, deleteSelected, finishPolygon, fit, readOnly, redo,
     runRefine, samPoints, samResult, setTool, tool, undo,
   ])
 
@@ -554,6 +571,187 @@ export default function AnnotationCanvas() {
     [image],
   )
 
+  /** 客户端坐标 -> 图像坐标。窗口级 pointermove 在画布外也能用。 */
+  const clientToImage = useCallback((clientX: number, clientY: number) => {
+    const stage = stageRef.current
+    const el = containerRef.current
+    if (!stage || !el) return null
+    const rect = el.getBoundingClientRect()
+    return {
+      x: (clientX - rect.left - stage.x()) / stage.scaleX(),
+      y: (clientY - rect.top - stage.y()) / stage.scaleY(),
+    }
+  }, [])
+
+  const eventToImage = useCallback(
+    (
+      e: Konva.KonvaEventObject<MouseEvent | TouchEvent>
+        | PointerEvent
+        | MouseEvent
+        | TouchEvent,
+    ) => {
+      const native = 'evt' in e ? e.evt : e
+      const touch = (native as TouchEvent).touches?.[0]
+        ?? (native as TouchEvent).changedTouches?.[0]
+      const clientX = touch?.clientX ?? (native as MouseEvent).clientX
+      const clientY = touch?.clientY ?? (native as MouseEvent).clientY
+      if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null
+      return clientToImage(clientX, clientY)
+    },
+    [clientToImage],
+  )
+
+  const clampDeltaToBox = useCallback(
+    (
+      dx: number, dy: number,
+      bbox: [number, number, number, number],
+      width: number, height: number,
+    ): [number, number] => [
+      Math.max(-bbox[0], Math.min(width - bbox[2], dx)),
+      Math.max(-bbox[1], Math.min(height - bbox[3], dy)),
+    ],
+    [],
+  )
+
+  /** 形状指针按下：只记录起点/原点，实际移动由 window pointermove 统一处理。 */
+  const beginShapeDrag = useCallback(
+    (
+      uid: string,
+      kind: DragKind,
+      e: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
+      extra: { handle?: string; vertexIndex?: number } = {},
+    ) => {
+      if (tool !== 'select' || !image) return
+      const p = eventToImage(e)
+      const state = useEditor.getState()
+      const ann = state.annotations.find((a) => a.uid === uid)
+      if (!p || !ann) return
+      e.cancelBubble = true
+      // 形状拖动时不要让 Stage 同时开始平移
+      const stage = e.target.getStage()
+      stage?.stopDrag()
+      dragRef.current = {
+        uid,
+        kind,
+        start: p,
+        originBbox: [...ann.bbox] as [number, number, number, number],
+        originPolygon: ann.polygon.map((pt) => [...pt]),
+        ...extra,
+      }
+      setGestureActive(true)
+      state.select([uid])
+      state.beginTransient()
+    },
+    [eventToImage, image, tool],
+  )
+
+  const deletePolygonVertex = useCallback(
+    (uid: string, index: number, e: Konva.KonvaEventObject<Event>) => {
+      e.cancelBubble = true
+      const state = useEditor.getState()
+      const ann = state.annotations.find((a) => a.uid === uid)
+      if (!ann) return
+      const next = ann.polygon.filter((_, i) => i !== index)
+      if (next.length < 3) {
+        // 多边形退化后没有合法几何可保存；按删除处理
+        state.select([uid])
+        state.deleteSelected()
+        return
+      }
+      state.updateAnnotation(uid, {
+        polygon: next,
+        bbox: boundsOf(next),
+      })
+    },
+    [],
+  )
+
+  // 形状拖动/缩放的全局指针监听：指针移出画布或移出小圆点也能继续。
+  useEffect(() => {
+    const onMove = (ev: PointerEvent) => {
+      const drag = dragRef.current
+      if (!drag) return
+      const p = clientToImage(ev.clientX, ev.clientY)
+      if (!p) return
+      ev.preventDefault()
+      const state = useEditor.getState()
+      const ann = state.annotations.find((a) => a.uid === drag.uid)
+      const img = state.image
+      if (!ann || !img) return
+
+      let dx = p.x - drag.start.x
+      let dy = p.y - drag.start.y
+
+      if (drag.kind === 'box-move' && drag.originBbox) {
+        ;[dx, dy] = clampDeltaToBox(dx, dy, drag.originBbox, img.width, img.height)
+        const [x1, y1, x2, y2] = drag.originBbox
+        state.updateAnnotationLive(drag.uid, {
+          bbox: [x1 + dx, y1 + dy, x2 + dx, y2 + dy],
+        })
+        return
+      }
+
+      if (drag.kind === 'box-resize' && drag.originBbox && drag.handle) {
+        let [x1, y1, x2, y2] = drag.originBbox
+        if (drag.handle.includes('w')) x1 += dx
+        if (drag.handle.includes('e')) x2 += dx
+        if (drag.handle.includes('n')) y1 += dy
+        if (drag.handle.includes('s')) y2 += dy
+        const nx1 = Math.max(0, Math.min(img.width, x1))
+        const nx2 = Math.max(0, Math.min(img.width, x2))
+        const ny1 = Math.max(0, Math.min(img.height, y1))
+        const ny2 = Math.max(0, Math.min(img.height, y2))
+        const left = Math.min(nx1, nx2)
+        const right = Math.max(nx1, nx2)
+        const top = Math.min(ny1, ny2)
+        const bottom = Math.max(ny1, ny2)
+        if (right - left < 1 || bottom - top < 1) return
+        state.updateAnnotationLive(drag.uid, { bbox: [left, top, right, bottom] })
+        return
+      }
+
+      if (drag.originPolygon && drag.originPolygon.length >= 3) {
+        let next: number[][]
+        if (drag.kind === 'polygon-move') {
+          const xs = drag.originPolygon.map((pt) => pt[0])
+          const ys = drag.originPolygon.map((pt) => pt[1])
+          dx = Math.max(-Math.min(...xs), Math.min(img.width - Math.max(...xs), dx))
+          dy = Math.max(-Math.min(...ys), Math.min(img.height - Math.max(...ys), dy))
+          next = drag.originPolygon.map((pt) => [pt[0] + dx, pt[1] + dy])
+        } else if (drag.kind === 'vertex' && drag.vertexIndex != null) {
+          const clamped = {
+            x: Math.max(0, Math.min(img.width, p.x)),
+            y: Math.max(0, Math.min(img.height, p.y)),
+          }
+          next = drag.originPolygon.map((pt) => [...pt])
+          next[drag.vertexIndex] = [clamped.x, clamped.y]
+        } else {
+          return
+        }
+        state.updateAnnotationLive(drag.uid, {
+          polygon: next,
+          bbox: boundsOf(next),
+        })
+      }
+    }
+
+    const onUp = () => {
+      if (!dragRef.current) return
+      dragRef.current = null
+      setGestureActive(false)
+      useEditor.getState().endTransient()
+    }
+
+    window.addEventListener('pointermove', onMove, { passive: false })
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+    }
+  }, [clampDeltaToBox, clientToImage])
+
   // ---- 滚轮缩放 ----
   const onWheel = (e: Konva.KonvaEventObject<WheelEvent>) => {
     e.evt.preventDefault()
@@ -579,7 +777,10 @@ export default function AnnotationCanvas() {
 
   // ---- 空白处按下 ----
   const onStageMouseDown = (e: Konva.KonvaEventObject<MouseEvent>) => {
+    if (readOnly) return
     if (imageStatus !== 'loaded') return
+    // 形状拖动/缩放手势进行中，不要再开始画框或平移
+    if (dragRef.current) return
     // 空格按住时交给 Stage 拖动平移，不要加点/画框
     if (spaceDown) return
     // 只在点到空白（stage 自身或底图）时生效；形状自己会 cancelBubble
@@ -628,6 +829,7 @@ export default function AnnotationCanvas() {
   }
 
   const onStageMouseUp = () => {
+    if (dragRef.current) return
     if ((tool !== 'box' && tool !== 'prompt_box') || !draftBox || !draftStart) return
     const [x1, y1, x2, y2] = draftBox
     setDraftBox(null)
@@ -655,13 +857,15 @@ export default function AnnotationCanvas() {
     setTool('select')
   }
 
-  const cursor = spaceDown
-    ? 'grab'
-    : tool === 'box' || tool === 'polygon' || tool === 'prompt_box'
-      ? 'crosshair'
-      : tool === 'point'
-        ? 'cell'
-        : 'default'
+  const cursor = readOnly
+    ? 'default'
+    : spaceDown
+      ? 'grab'
+      : tool === 'box' || tool === 'polygon' || tool === 'prompt_box'
+        ? 'crosshair'
+        : tool === 'point'
+          ? 'cell'
+          : 'default'
 
   if (!image) {
     return (
@@ -681,7 +885,11 @@ export default function AnnotationCanvas() {
         scaleY={scale}
         x={pos.x}
         y={pos.y}
-        draggable={imageStatus === 'loaded' && (tool === 'select' || spaceDown)}
+        draggable={
+          imageStatus === 'loaded'
+          && (readOnly || tool === 'select' || spaceDown)
+          && !gestureActive
+        }
         listening={imageStatus === 'loaded'}
         onWheel={onWheel}
         onMouseDown={onStageMouseDown}
@@ -732,7 +940,7 @@ export default function AnnotationCanvas() {
         )}
 
         {imageStatus === 'loaded' && (
-        <Layer listening={!spaceDown && (tool === 'select' || tool === 'box')}>
+        <Layer listening={!readOnly && !spaceDown && (tool === 'select' || tool === 'box')}>
           {annotations.map((a) =>
             a.polygon.length >= 3 ? (
               <PolygonShape
@@ -741,11 +949,11 @@ export default function AnnotationCanvas() {
                 color={colorOf(a.classId)}
                 selected={selected.includes(a.uid)}
                 scale={scale}
-                // 拖动顶点期间走 live 更新（不进撤销栈），松手时 endTransient 压一次
-                onChange={(poly) => updateAnnotationLive(a.uid, { polygon: poly })}
-                onBegin={beginTransient}
+                draggable={tool === 'select'}
+                onStartMove={(e) => beginShapeDrag(a.uid, 'polygon-move', e)}
+                onStartVertex={(e, index) => beginShapeDrag(a.uid, 'vertex', e, { vertexIndex: index })}
+                onDeleteVertex={(e, index) => deletePolygonVertex(a.uid, index, e)}
                 onSelect={(additive) => select([a.uid], additive)}
-                onCommit={endTransient}
               />
             ) : (
               <BoxShape
@@ -755,10 +963,9 @@ export default function AnnotationCanvas() {
                 selected={selected.includes(a.uid)}
                 scale={scale}
                 draggable={tool === 'select'}
-                onChange={(bbox) => updateAnnotationLive(a.uid, { bbox })}
-                onBegin={beginTransient}
+                onStartMove={(e) => beginShapeDrag(a.uid, 'box-move', e)}
+                onStartResize={(e, handle) => beginShapeDrag(a.uid, 'box-resize', e, { handle })}
                 onSelect={(additive) => select([a.uid], additive)}
-                onCommit={endTransient}
               />
             ),
           )}

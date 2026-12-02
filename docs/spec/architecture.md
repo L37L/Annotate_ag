@@ -67,10 +67,10 @@
 | 模块 | 职责 |
 |---|---|
 | `ProjectsPage` | 项目卡片：打开、重命名、重新索引、删除 |
-| `WorkspacePage` | 图片网格 + 画布 + 标注列表 + Agent 面板 |
-| `ReviewPage` | 复核队列：接受/修正/忽略 |
+| `WorkspacePage` | 图库 + 当前图片只读预览 + Agent 对话；编辑统一跳复核页 |
+| `ReviewPage` | 复核队列 + 手动/SAM 标注编辑 + 接受/忽略/修正；支持 `?image=<id>` 直接编辑 |
 | `ExportPage` | 选择格式、划分、导出 |
-| `AnnotationCanvas` | Konva 画布：框、多边形、拖拽、缩放、SAM 提示 |
+| `AnnotationCanvas` | Konva 画布：框、多边形、Stage 级拖拽/缩放、SAM 提示；`readOnly` 供工作台/复核预览复用 |
 | `editorStore` | 当前图片的标注状态、选中项、撤销/重做 |
 | `AgentPanel` | 对话、工具轨迹、确认卡片、任务进度 |
 
@@ -151,11 +151,19 @@
 
 ### 4.1 手动标注
 
+手动标注统一在复核页完成；工作台只做图库、只读预览和 Agent 对话。
+
 ```text
-浏览器画布 → PUT /api/images/{id}/annotations
+复核页 AnnotationCanvas（框/多边形/SAM）
+  → PUT /api/images/{id}/annotations
   → API 校验并写 annotation + mask
   → 前端更新 editorStore / 撤销栈
+  → 该图 pending 的非对比复核项自动标为 fixed
 ```
+
+拖拽/缩放不再用 Konva 节点的 `draggable`：形状只上报 pointerdown，画布在
+window 级监听指针移动，统一算 bbox/polygon 并 clamp 到图像内。这样不会出现
+「节点位置复位到 0 + React 重设坐标」互相打架导致的漂移。
 
 SAM 交互：
 
@@ -316,6 +324,11 @@ baseline（仅第一次）
 | 完成对比删候选留记录 | 候选行 + mask 是临时推理产物；收尾时删除可释放磁盘，`comparison_item` 保留最终状态与统计供回看 | 已关闭对比不能再展开候选几何 |
 | 完成对比三选一 | 未处理差异不能静默丢；默认保留原标注最安全，也允许用户一次全部采用新推理 | 多一个弹窗 |
 | 顶栏只保留高频入口 | 隐藏画布、检查重复、新建对比都不再是独立按钮；检查在导出时自动做 | 功能仍保留在 Agent/导出流程里 |
+| 编辑统一到复核页 | 工作台只做图库/只读预览/Agent；所有手动与 SAM 标注在复核页完成，保存即收尾复核项 | 工作台不再是编辑入口，需通过「编辑此图」或复核队列进入 |
+| 画布用 Stage 级拖拽状态机 | 形状不再使用 Konva `draggable`，避免节点位置与 React 坐标互相覆盖；多边形同步 bbox | 形状组件只上报 pointerdown，交互逻辑集中在 AnnotationCanvas |
+| 不换第三方标注前端 | CVAT/Label Studio/Annotorious 无法直接覆盖 SAM mask、导入对比和复核收尾；Konva 已提供稳定的画布能力 | 需要自己维护拖拽/缩放状态机（已集中到共享画布） |
+| 任务完成改为一次性提醒 | 进度区只保留 pending/running；终态从进度条移除，改为可关闭提醒，避免一排 100% 进度条长期占位 | 用户需在提醒里进入结果；历史任务不再自动展开 |
+| 复核页同时显示 mask 与轮廓 | 普通项复用 annotations+masks；对比项由 comparison detail 附带 baseline/candidate mask | mask 数据较大，只加载当前图并按 mask_index 缓存 |
 | 固定回归集 + 双模式 | 同一 450 张清单上：第一次纯 SAM3 基线，之后每次走 Agent 计划确认；指标可跨改动比较 | Agent 非确定性；候选与基线差异是综合影响 |
 | 子目录任务的 rel_path 相对项目根 | `index_folder(rel_root=项目根)`，避免 Agent 预览/子目录任务把同一文件再插一行 | 多一个参数，但修复了重复图片行 |
 | 目录浏览与索引分离 | 浏览只 readdir + 后缀计数，不读图片头；索引才读尺寸/EXIF | 浏览显示的是“目录内图片数”，不是完整元信息 |

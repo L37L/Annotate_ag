@@ -96,6 +96,10 @@ def test_index_folder_rejects_outside(sandbox):
 
 def test_index_folder_finds_images(sandbox):
     allowed, _ = sandbox
+    # 索引现在会校验图片可读；sandbox 夹具里的 b"x" 假 jpg 会被跳过
+    from PIL import Image
+
+    Image.new("RGB", (20, 20), (10, 20, 30)).save(allowed / "imgs" / "a.jpg")
     refs = storage.index_folder(allowed, cfg=_FakeCfg(allowed))
     assert len(refs) == 1
     assert refs[0].rel_path == "imgs/a.jpg"

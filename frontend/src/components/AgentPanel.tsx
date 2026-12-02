@@ -549,7 +549,7 @@ export default function AgentPanel({
           onDismiss={dismissTask}
           onOpenImage={(id) => {
             setTaskCollapsed(true)
-            nav(`/p/${projectId}?task=${taskInfo.id}&focus=${id}`)
+            nav(`/p/${projectId}/review?image=${id}`)
           }}
           onOpenBatch={() => {
             setTaskCollapsed(true)
