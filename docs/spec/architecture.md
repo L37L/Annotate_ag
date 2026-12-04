@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.2.2（2026-11-26）
+> 版本：0.2.6（2026-12-03）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -47,6 +47,7 @@
 | 状态 | Zustand | editorStore（画布状态 + 撤销栈） |
 | 列表 | @tanstack/react-virtual | 大图列表虚拟滚动 |
 | 请求 | 原生 fetch 封装 | `frontend/src/api/client.ts` |
+| Markdown | react-markdown + remark-gfm | Agent 回答渲染（GFM 表格/列表） |
 | 路由 | react-router-dom | 6 |
 | API | FastAPI + Uvicorn | Python 3.11 |
 | 校验 | Pydantic | TaskSpec 等 |
@@ -67,12 +68,18 @@
 | 模块 | 职责 |
 |---|---|
 | `ProjectsPage` | 项目卡片：打开、重命名、重新索引、删除 |
-| `WorkspacePage` | 图库 + 当前图片只读预览 + Agent 对话；编辑统一跳复核页 |
-| `ReviewPage` | 复核队列 + 手动/SAM 标注编辑 + 接受/忽略/修正；支持 `?image=<id>` 直接编辑 |
+| `WorkspacePage` | 图库 + 当前图片只读预览 + Agent 对话；顶栏按是否选中图片显示「编辑当前图」/「复核队列」，画布右下角有「编辑此图」；模型与导入标注同时存在时中央自动上下对照 |
+| `ImageGrid` | 行虚拟化图库；当前显示图片带高亮框 + 「当前」徽标，切换图片自动滚动到可见区域；悬停 120ms 预取原图 |
+| `ReviewPage` | 三栏编辑器：待复核队列 + 画布 + 复核/标注属性；手动/SAM 标注、接受/忽略/修正；支持 `?image=<id>` 直接编辑 |
 | `ExportPage` | 选择格式、划分、导出 |
-| `AnnotationCanvas` | Konva 画布：框、多边形、Stage 级拖拽/缩放、SAM 提示；`readOnly` 供工作台/复核预览复用 |
+| `EditorToolbar` | 画布上方常驻工具栏：工具、类别、撤销/重做、保存；复核页专用 |
+| `AnnotationCanvas` | Konva 画布：框、多边形、Stage 级拖拽/缩放、SAM 提示；Ctrl+滚轮缩放、滚轮平移；`readOnly` 供工作台复用；`showLegend` 显示当前图类别颜色/数量；mask 只按自身外接框生成离屏 canvas |
+| `SplitCanvas` | 通用上下两栏只读画布：同一底图、共享缩放/平移，逐栏传 masks + 形状；两栏统一用调用方给的类别颜色 |
+| `CompareCanvas` | 对比适配层：上模型标注（新推理）、下导入标注（原标签），按 `ComparisonItemView` 生成两栏形状；虚线只标识导入侧 |
+| `WorkspaceSplitCanvas` | 工作台适配层：按 `import_id` 拆分模型 / 导入标注；两边都有时用 `SplitCanvas` 上下对照，只有导入标签时回退整图预览 |
 | `editorStore` | 当前图片的标注状态、选中项、撤销/重做 |
-| `AgentPanel` | 对话、工具轨迹、确认卡片、任务进度 |
+| `AgentPanel` | 对话（Markdown 渲染）、工具轨迹、确认卡片（含「其他」自由输入）、任务进度、处理中进度轮询 |
+| `SheetViewer` | 中央区域查看探测拼图；Ctrl+滚轮缩放、滚轮/Shift+滚轮平移、拖动、`F` 适应窗口 |
 
 ### 3.2 API（FastAPI）
 
@@ -90,6 +97,7 @@
 | `api/comparisons.py` | 对比任务创建、进度、逐实例决策、收尾 |
 | `api/agent.py` | Agent 会话、消息、确认、记忆管理、健康检查 |
 | `api/ws.py` | 任务进度、Agent 事件 WebSocket |
+| `api/http.py` | 重 JSON 按需 gzip；只处理 `application/json`，不压缩图片文件 |
 
 ### 3.3 服务层
 
@@ -142,8 +150,9 @@
 |---|---|
 | `agent/llm.py` | DeepSeek provider、function calling、JSON 模式 |
 | `agent/tools.py` | 25 个确定性工具（探测、视觉、VLM 抽查、任务、导出等） |
-| `agent/loop.py` | 工具轮次、挂起/确认、取消、记忆召回/写入 |
-| `agent/prompts/system.md` | 系统提示词：流程、视觉能力、成本约束 |
+| `agent/loop.py` | 工具轮次、挂起/确认（含自由意见回灌）、取消、记忆召回/写入 |
+| `agent/prompts/system.md` | 系统提示词：流程、视觉能力、成本约束、Markdown 回答风格 |
+| `services/warmup.py` | 后台预热 SAM3 / VLM / Mem0，避免首次会话等待模型冷加载 |
 
 ---
 
@@ -153,6 +162,11 @@
 
 手动标注统一在复核页完成；工作台只做图库、只读预览和 Agent 对话。
 
+复核页是占满视口的三栏布局：左侧待复核队列（<1600px 默认折叠）、中间画布、
+右侧「复核 / 标注」属性栏。画布上方是常驻 `EditorToolbar`，工具、当前类别、
+撤销/重做、保存都不依赖右侧分页；右侧只保留人类可读的复核原因，不展示
+`review_score/gray/tiny/zero_suspicious` 等原始 signal 键值。
+
 ```text
 复核页 AnnotationCanvas（框/多边形/SAM）
   → PUT /api/images/{id}/annotations
@@ -161,9 +175,17 @@
   → 该图 pending 的非对比复核项自动标为 fixed
 ```
 
-拖拽/缩放不再用 Konva 节点的 `draggable`：形状只上报 pointerdown，画布在
+画布交互对齐 x-AnyLabeling/LabelMe：
+
+- `Ctrl/Cmd + 滚轮`：以指针为中心缩放；
+- 普通滚轮：上下平移；`Shift + 滚轮` 或触控板横向：左右平移；
+- 空格 + 左键、或中键拖动：平移；
+- `F`：适应窗口（只读预览也可用）。
+
+形状拖拽/缩放不再用 Konva 节点的 `draggable`：形状只上报 pointerdown，画布在
 window 级监听指针移动，统一算 bbox/polygon 并 clamp 到图像内。这样不会出现
-「节点位置复位到 0 + React 重设坐标」互相打架导致的漂移。
+「节点位置复位到 0 + React 重设坐标」互相打架导致的漂移。滚轮缩放/平移的
+纯函数在 `frontend/src/components/Canvas/viewport.ts`，普通画布和对比画布共用。
 
 SAM 交互：
 
@@ -230,6 +252,11 @@ SAM 交互：
 ### 4.4 Agent 对话
 
 ```text
+API 启动 / 打开 Agent 面板
+  → POST /api/agent/warmup（后台线程，立即返回）
+  → Mem0 单例 + worker /load SAM3 + vision /warmup VLM
+  → 冷加载与用户读需求/敲字重叠，首次 probe 不再等权重
+
 用户消息 → POST /api/agent/sessions/{id}/messages
   → loop 召回 Mem0 记忆 + 拼系统提示词
   → DeepSeek 选择工具
@@ -240,9 +267,21 @@ SAM 交互：
        写 pending，会话挂起 awaiting_confirm
         create_task 会把最近一次 probe 的复核校准值写入 verification.review
   → 用户确认 POST /confirm
+       确认卡片固定选项 + 「其他」自由输入；
+       自由输入不执行原动作，作为 tool 结果 + user 消息回灌给模型重新规划
   → 真正建任务 / 删除 / 继续
-  → 回复用户；后台写入 Mem0
+  → 回复用户（前端按 Markdown 渲染）；后台写入 Mem0
 ```
+
+处理期间前端每 2 秒回读一次会话：工具结果逐步落库，界面显示
+「正在执行 probe_prompt / 已完成 …」，而不是只有一个静止计时器。
+探测拼图在中央 `SheetViewer` 打开，交互与普通画布一致（Ctrl+滚轮缩放、
+滚轮/Shift+滚轮平移、拖动、`F` 适应窗口）。
+
+首次消息也不能被 Mem0 初始化阻塞：`build_memory` 首次加载本地 embedding
+约 30 秒；`AgentLoop` 只取已就绪的实例（`get_memory_if_ready`），预热未完成
+就跳过该轮记忆，预热结束后后续轮次自动恢复。API 启动时 `start_all.sh` 优先
+使用 `.venv-mem0`，避免回退到不带 mem0 的 worker 环境导致长期记忆静默降级。
 
 复核信号（api/internal.py → services/review_signals.py）：
 ```text
@@ -324,11 +363,26 @@ baseline（仅第一次）
 | 完成对比删候选留记录 | 候选行 + mask 是临时推理产物；收尾时删除可释放磁盘，`comparison_item` 保留最终状态与统计供回看 | 已关闭对比不能再展开候选几何 |
 | 完成对比三选一 | 未处理差异不能静默丢；默认保留原标注最安全，也允许用户一次全部采用新推理 | 多一个弹窗 |
 | 顶栏只保留高频入口 | 隐藏画布、检查重复、新建对比都不再是独立按钮；检查在导出时自动做 | 功能仍保留在 Agent/导出流程里 |
-| 编辑统一到复核页 | 工作台只做图库/只读预览/Agent；所有手动与 SAM 标注在复核页完成，保存即收尾复核项 | 工作台不再是编辑入口，需通过「编辑此图」或复核队列进入 |
+| 编辑统一到复核页 | 工作台只做图库/只读预览/Agent；所有手动与 SAM 标注在复核页完成，保存即收尾复核项 | 工作台不再是编辑入口，需通过「编辑当前图」/「编辑此图」进入 |
+| 任意图片可直接编辑 | `?image=<id>` 不要求存在 pending 复核项，直接编辑模式不创建 review_item；保存后停留当前图，完成后再回工作台 | 需要显式「完成编辑」退出，不能靠保存自动离开 |
+| 复核页三栏 + 常驻工具栏 | 左队列、中画布、右属性；工具/类别/保存不随「复核/标注」分页切换，画布占用视口剩余空间 | 左栏在 <1600px 默认折叠；右侧内容需要独立滚动 |
 | 画布用 Stage 级拖拽状态机 | 形状不再使用 Konva `draggable`，避免节点位置与 React 坐标互相覆盖；多边形同步 bbox | 形状组件只上报 pointerdown，交互逻辑集中在 AnnotationCanvas |
 | 不换第三方标注前端 | CVAT/Label Studio/Annotorious 无法直接覆盖 SAM mask、导入对比和复核收尾；Konva 已提供稳定的画布能力 | 需要自己维护拖拽/缩放状态机（已集中到共享画布） |
+| 全站浅色主题 | 参考 AnyLabeling/Label Studio 的白底标注工作区；浅灰画布、白色面板，长时间标注更易读 | 需要调整画布草稿色、类别调色板和 mask/标签对比度 |
+| 复核页不展示原始信号 | `review_score/gray/tiny/zero_suspicious` 等是内部判定参数，用户只需要人类可读的复核原因 | 排障时需查看 API 或日志；VLM 证据压成一句摘要 |
+| 启动脚本校验端口归属 | 仅凭 curl 会把其它工作区的旧 Vite 当成自己的；按监听 PID 的 cwd/命令行判断，只清理同仓库 Vite | 未知进程不会被自动停止，需要用户处理端口 |
 | 任务完成改为一次性提醒 | 进度区只保留 pending/running；终态从进度条移除，改为可关闭提醒，避免一排 100% 进度条长期占位 | 用户需在提醒里进入结果；历史任务不再自动展开 |
+| 重 JSON 按需 gzip | 标注和对比详情里有大量未压缩 RLE 整数数组，gzip 压缩率高；只压 `application/json` 的这两个接口，不碰图片 FileResponse | 客户端需带 `Accept-Encoding: gzip`；不支持时返回原文 |
+| 对比详情裁剪 mask | 项目/候选 mask 文件里可能残留大量未参与当前差异的历史 mask；详情只保留 item 引用的下标并重映射，决策仍读完整文件 | 裁剪只适用于只读详情，不能用于决策写入 |
+| 对比页先出图后出标注 | 详情请求较大时，等详情返回才显示画布会让用户以为卡死；先用当前图片尺寸渲染底图并允许缩放，详情返回后补标注 | 加载中会出现一张无标注图片，需要明确的加载提示 |
 | 复核页同时显示 mask 与轮廓 | 普通项复用 annotations+masks；对比项由 comparison detail 附带 baseline/candidate mask | mask 数据较大，只加载当前图并按 mask_index 缓存 |
+| 对比画布上下分栏 | 模型标注与导入标注并排叠加时互相遮挡，难以判断差异；改成上下两图、同一视角，并统一使用类别颜色 | 上下两栏各占一半高度，小图可用空间略小；隐藏某侧时该栏保留底图 |
+| mask 只渲染外接框 | 原实现为每条 mask 分配整图 ImageData（1920×1080≈8MB）；22 个目标切图时写 9100 万像素、阻塞主线程约 450ms。改成只分配 mask 外接框大小的 canvas，再按原图坐标贴回 | `maskToCanvas` 需要先扫描一次外接框；空 mask 返回 1×1 占位 |
+| 切图先换底图 + 预取 | 图库已给出目标图的尺寸/路径，`loadImage(id, imageRow)` 立刻切换底图并开始下载，不等待 annotations；图库悬停 120ms 预取原图，相邻图仍按 250ms 后台预取 | annotations 后返回时仍需清空旧标注，避免叠在新图上 |
+| Agent 回答用 Markdown | 长段数字/档位/类别结果需要标题、列表、表格和段落间距才能扫读；前端用 react-markdown + remark-gfm，禁止原始 HTML | 增加两个前端依赖，气泡样式要单独维护 |
+| 确认卡片始终有「其他」 | 固定选项来自 probe 档位，但用户常要改提示词、换类别或只跑部分图；自由输入不执行原动作，作为反馈回灌模型重新规划 | 需要前后端同时支持 answer 反馈字段 |
+| 启动/打开面板预热模型 | SAM3 与 VLM 冷加载合计约 2 分钟，是首次会话最大固定开销；后台预热与用户输入重叠，接口不阻塞 | 共享 GPU 上会提前占用显存，可用 `agent.warmup_on_startup=false` 关闭 |
+| 拼图复用画布视口语义 | 拼图很宽，固定「适应/原始大小」看不清框；复用 viewport 纯函数，Ctrl+滚轮缩放、滚轮平移、拖动 | SheetViewer 从 `<img>` 改为 transform 视口 |
 | 固定回归集 + 双模式 | 同一 450 张清单上：第一次纯 SAM3 基线，之后每次走 Agent 计划确认；指标可跨改动比较 | Agent 非确定性；候选与基线差异是综合影响 |
 | 子目录任务的 rel_path 相对项目根 | `index_folder(rel_root=项目根)`，避免 Agent 预览/子目录任务把同一文件再插一行 | 多一个参数，但修复了重复图片行 |
 | 目录浏览与索引分离 | 浏览只 readdir + 后缀计数，不读图片头；索引才读尺寸/EXIF | 浏览显示的是“目录内图片数”，不是完整元信息 |
@@ -377,7 +431,7 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`。
 | `/api/projects/{id}/export`、`/api/exports` | 导出 |
 | `/api/projects/{id}/imports` | 标签预览/导入/批次列表/删除 |
 | `/api/projects/{id}/comparisons`、`/api/comparisons/*` | 对比创建、详情、逐实例决策、收尾 |
-| `/api/agent` | Agent 会话、确认、记忆、健康 |
+| `/api/agent` | Agent 会话、确认（含自由意见）、记忆、健康、模型预热 |
 | `/internal/*` | worker 专用（claim/heartbeat/progress/result） |
 | `/ws/*` | WebSocket |
 
@@ -396,6 +450,9 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`。
 - 云服务器 2C2G：只做门卫，不跑 Python/GPU；
 - GPU 机器：API、worker、vision、SQLite、图片；
 - `/internal/*` 只在私网可达；
+- 本机开发前端由 `scripts/start_all.sh` 管理；脚本按监听 PID 的 cwd/命令行
+  校验 5173 归属，发现同仓库其它工作区的旧 Vite 会先停止再由当前工作区接管，
+  未知进程不会被误杀；
 - 部署细节见本地 `docs/ops/`（不纳入版本管理）。
 
 ---
@@ -442,6 +499,5 @@ Annotate_ag/
 - stuff/语义分割、3D 尚未实现；
 - Agent 同步返回，不逐 token 流式；
 - 导入 v0.2 同步执行，默认 10 万条 / 512MB 上限；
-- 对比画布只画 polygon/bbox，不展示 mask 叠加；
 - 导入仍在前端对话框完成；对比由 Agent 发起（`list_imports` → `create_comparison`），
   没有独立对比入口；完成对比会删除候选几何，已关闭对比不能再展开候选。

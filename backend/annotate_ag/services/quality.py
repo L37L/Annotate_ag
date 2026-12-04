@@ -378,22 +378,23 @@ def _recommendation(
     parts: list[str] = []
     if removable:
         parts.append(
-            f"发现 {removable} 条重复标注，建议先 dry_run 查看再清理；"
-            "人工标注会优先保留。"
+            f"有 {removable} 条重复标注。人工确认过的会优先保留；"
+            "可以先打开「检查重复标注」预览，确认后再删除。"
         )
     if border:
         parts.append(
-            f"{border} 条标注贴到图片边缘，可能是目标被裁断或框越界，"
-            "可对这些图开 tiling 或让人工确认。"
+            f"有 {border} 条标注紧贴图片边缘，可能是目标被裁掉或框画出了图片；"
+            "建议人工确认。"
         )
     if tiny:
-        parts.append(f"{tiny} 条极小目标，分块放大（tiling）通常能改善。")
+        parts.append(
+            f"有 {tiny} 条目标非常小，放大图片或分块检测更容易识别。"
+        )
     if low_conf:
         parts.append(
-            f"{low_conf} 条自动标注置信度偏低；若集中在少数图片，"
-            "可降低阈值重跑或改提示词。"
+            f"有 {low_conf} 条自动标注把握较低，建议复核。"
         )
-    return " ".join(parts) or "没有发现明显的重复或边缘/小目标风险。"
+    return " ".join(parts) or "没有发现明显的重复、贴边或小目标问题。"
 
 
 def dedupe(

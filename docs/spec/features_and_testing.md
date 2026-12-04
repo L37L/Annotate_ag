@@ -1,6 +1,6 @@
 # Annotate_ag 功能与测试文档
 
-> 版本：0.2.2（2026-11-26）
+> 版本：0.2.6（2026-12-03）
 > 本文同时回答两个问题：**现在有什么功能**、**怎么验证它没坏**。
 
 ---
@@ -9,7 +9,7 @@
 
 | 模块 | 功能 | 入口 | 状态 |
 |---|---|---|---|
-| 项目 | 创建、索引、重命名、重新索引、删除 | 首页项目卡片 | ✅ |
+| 项目 | 创建、索引、重命名、重新索引、删除；卡片显示已处理/总数与有标注数 | 首页项目卡片 | ✅ |
 | 图片 | 网格、缩略图、原图、拼图；当前图片只读预览 | 工作台 | ✅ |
 | 手动标注 | 框、多边形、改类别、删除/恢复、撤销重做 | 复核页编辑画布 | ✅ |
 | SAM 交互 | 点提示、框提示、AI 精修选中 | 复核页画布 / 标注列表 | ✅ |
@@ -47,16 +47,34 @@
 
 ### 2.2 手动标注（复核页）
 
-- 工作台只做图库 + 当前图片只读预览 + Agent；「编辑此图」或图片/任务结果入口
-  跳到 `/p/<pid>/review?image=<id>`；
-- 复核页左栏是待复核队列，右栏是复核信号 + 编辑面板；无待复核项时也可直接编辑；
-- `V` 选择、`B` 框、`G` 多边形；
-- `S` SAM 点提示（左键正/Shift+左键负）、`Shift+B` 框提示；
-- `Enter` 采用、`Esc` 清除；
-- `←/→` 切队列、`Ctrl+S` 保存、`F` 聚焦编辑面板；
+- 工作台只做图库 + 当前图片只读预览 + Agent；顶栏按当前状态显示「编辑当前图」或
+  「复核队列 (N)」，选中图片时跳到 `/p/<pid>/review?image=<id>`，未选图片时打开复核队列；
+- 中央显示的图片在图库中始终有醒目的高亮框（蓝色描边 + 「当前」徽标）；
+  切换图片时图库会自动滚动到该缩略图，翻页加载不会把正在浏览的用户拽回去；
+- 切图性能：悬停缩略图 120ms 预取原图，当前图前后各预取两张；`loadImage`
+  拿到图库行后立刻换底图并下载，不等 annotations；mask 只按外接框生成 canvas
+  （22 个目标的切图主线程耗时从约 450ms 降到约 6ms）；
+- 只读预览右上角显示当前图片的标注颜色说明（实际出现的类别、色块、数量），
+  不列出本图没有的类别；
+- 当前图片同时有模型标注和导入标注时，工作台中央自动变成上下两栏：
+  上「模型标注」、下「导入标注」，共享缩放/平移并使用同一套类别颜色；
+  按 `import_id` 分组，导入标注被人工改过（source=edited）仍留在导入栏；
+  只有导入标签时保持原来的整图预览；
+- 复核页是占满视口的三栏布局：左侧待复核队列（<1600px 默认折叠）、中间画布、
+  右侧「复核 / 标注」属性分页；画布上方是常驻工具栏；
+- 工具栏：选择 `V`、画框 `B`、多边形 `G`、SAM 点提示 `S`、SAM 框提示 `Shift+B`；
+- 画布：`Ctrl/Cmd+滚轮` 以指针为中心缩放，普通滚轮上下移动，`Shift+滚轮` 左右移动，
+  空格+左键或中键拖动平移，`F` 适应窗口（只读预览也可用）；
+- `Enter` 采用 SAM 结果、`Esc` 清除；`←/→` 切队列、`Ctrl+S` 保存；
 - 拖拽/缩放/拖顶点统一由 Stage 级指针状态机处理；一次手势只产生一个撤销点；
 - 多边形整体移动和顶点移动都会同步重算 bbox；指针移出控制点也能继续拖动；
-- 普通复核项可编辑后保存；对比项在对比未收尾前保持只读逐实例决策。
+- 普通复核项可编辑后保存；对比项在对比未收尾前保持只读逐实例决策；
+- 任意图片都能直接编辑：工作台选中图片后顶栏显示「编辑当前图」，画布右下角
+  有「编辑此图」浮动按钮；没被收进复核队列的图片走 `?image=<id>` 直接编辑模式，
+  不创建复核项。直接编辑保存后停留当前图，点「完成编辑」回工作台；
+- 标注加载中/失败会在画布上显示状态条，失败可点「重试」；同一张图加载失败后
+  再点一次缩略图也会重新请求；
+- 全站浅色主题，画布为浅灰工作区，不再使用近黑色底。
 
 ### 2.3 批量标注
 
@@ -83,12 +101,33 @@
 probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值写进
 `verification.review`。`vlm_review_task` 可对已完成任务做有预算的 VLM 抽查。
 
+体验与回答：
+
+- Agent 回答按 Markdown 渲染：标题、无序/有序列表、GFM 表格、加粗、代码块、
+  引用和段落间距；工具调用轮次产生的空 assistant 消息不再显示「（无文字）」气泡，
+  改成一行紧凑的工具调用轨迹；
+- 处理期间每 2 秒回读会话，显示「正在执行 probe_prompt / 已完成 …」和已落库的
+  工具结果，不必等整轮结束才看到进度；
+- 所有确认卡片（提问 / 计划 / 删除）在固定选项之外都有「其他（自己填写）」。
+  提交自由意见时**不执行原动作**，后端把它作为工具结果 + 用户消息回灌给模型，
+  由模型调整方案后重新出卡片；
+- 首次会话：API 启动和打开 Agent 面板都会后台预热 SAM3、VLM 和 Mem0；
+  `agent.warmup_on_startup` 可关闭启动预热。冷加载不阻塞接口；Mem0 未就绪时
+  首条消息跳过记忆召回而不是等 30 秒，`start_all.sh` 优先使用 `.venv-mem0`；
+  提示词要求首次探测优先单次 `probe_prompt`，目标小/零检出率高/用户要求时才
+  做 `compare_tiling`，减少首次会话的重复推理；
+- 探测拼图在中央区域打开后，`Ctrl/Cmd+滚轮` 缩放、普通滚轮上下移动、
+  `Shift+滚轮` 左右移动、拖动平移、`F` 适应窗口，和普通画布一致。
+
 ### 2.5 复核与质量
 
 - 复核原因：灰区分数（probe 分位）、相对极小目标（probe 框分位/图像比例）、
   异常长宽比、clip 相似度低、零检出（仅当 probe 显示该类别通常存在）、Agent 视觉标记；
 - 普通复核项显示 mask + bbox/polygon；对比项同时显示 baseline/candidate 的
   mask + bbox/polygon（mask 缺失时降级为轮廓）；
+- 复核页只展示人类可读的 `reason`（如“1 个灰区分数目标、1 个极小目标”），
+  不再展示 `review_score/gray/tiny/zero_suspicious` 等原始 signal 键值；
+  VLM 证据压成一句摘要（结论 + 置信度 + 理由），不展示原始字段；
 - 任务完成后自动跑有预算的 VLM 抽查（默认 20 条可疑标注 + 5 张零检出图），
   也可用 `POST /api/tasks/{id}/vlm_review` 或 Agent 工具 `vlm_review_task` 触发；
   VLM 的 accept/reject/uncertain、置信度、理由写进复核证据，**不自动删/补标注**；
@@ -123,7 +162,11 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 - 普通任务行为不变；对比任务候选写独立表，不覆盖导入标签；
 - 匹配类型：unchanged / modified / class_changed / added / missing；
 - **没有独立的「新建对比 / 对比复核」页面**：差异条目统一进入现有复核队列；
-  每图一条，展开后左侧原标注/候选叠加，右侧逐实例操作；
+  每图一条，展开后中央**上下两栏**：上「模型标注（新推理）」、下「导入标注（原）」，
+  两栏共享缩放/平移且统一使用类别颜色（虚线只标识导入侧），右侧逐实例操作；
+- 对比详情加载时先显示底图，图片可先缩放/拖动；标注详情返回后自动补上，
+  失败时显示错误和「重试」。详情只返回当前差异引用到的 mask并重映射下标，
+  JSON 过大时按 `Accept-Encoding` gzip；
 - 动作：采用新（软删原+插入新）、保留原、两者都留、删原标注、忽略；
 - 处理完自动收尾 review_item；对比可取消/重试/重算/收尾/删除；
 - **完成对比**：还有未处理差异时弹窗三选一——「全部保留原标注（默认）」
@@ -197,14 +240,14 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/迁移/回归评测 | **187 通过 / 0 失败**（2026-12-02） |
-| 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-11-25） |
-| 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 35/35（2026-11-24，需离线模型缓存） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/迁移/回归评测 | **188 通过 / 0 失败**（2026-12-03） |
+| 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-12-02） |
+| 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 38/38（2026-12-03，需离线模型缓存） |
 | 工具 | `python scripts/smoke_tools.py` | 25 工具、探测、复核、删除、对比工具定义 | 42/42（2026-11-24） |
 | 模型 | `python scripts/smoke_llm.py` | DeepSeek 能力 | 需 key |
 | 视觉 | `python scripts/smoke_vision.py` | 打分/命名/查验/描述 | 需 Vision |
 | 记忆 | `python scripts/smoke_memory.py` | Mem0 全链路 | 历史 9/9 |
-| 前端 | `python scripts/smoke_frontend.py` | Vite 代理与接口 | 21/21（2026-11-24，需 dev server） |
+| 前端 | `python scripts/smoke_frontend.py` | Vite 代理与接口 | 21/21（2026-12-03，需 dev server） |
 | 端到端 | `python scripts/e2e_test.py` | 全链路 | 历史 25/25 |
 | 评测 | `python scripts/eval_gqyyz_water.py --project-id ...` | 与官方 mask 对比（历史） | 历史 IoU 0.9669 |
 | 回归评测 | `python scripts/bench_regression.py baseline/run` | 450 张 / 8 类；纯 SAM3 基线 + Agent 候选 | 见 `docs/spec/benchmarks.md` |
@@ -224,9 +267,9 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 另新增 `test_export_roundtrip.py`：从真实 DB 快照导出 YOLO detect/segment、COCO、
 VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软删除过滤。
 
-注意：`scripts/smoke_agent.py` 会初始化 Mem0 的本地 embedding。若缓存未就绪，
-在线拉取 `hf-mirror.com` 会长时间超时；用 `HF_HUB_OFFLINE=1` 复跑（2026-11-24
-结果 35/35）可避免该环境问题，与 v0.2 导入/对比改动无关。
+注意：`scripts/smoke_agent.py` 不再等待 Mem0 初始化（未就绪时跳过该轮记忆召回），
+但若本地仍触发 embedding 加载，缓存未就绪时在线拉取 `hf-mirror.com` 可能长时间
+超时；用 `HF_HUB_OFFLINE=1` 复跑（2026-12-03 结果 38/38）可避免该环境问题。
 
 ### 3.5 v0.2 新增功能测试用例（2026-11-24）
 
@@ -264,6 +307,19 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | MIG-02 | 数据库版本高于程序 | 启动被拒绝，避免旧代码写坏新库 | ✅ |
 | API-01 | `smoke_import_compare.py` 全链路 | 导入→对比→三类差异→三种决策→复核收尾→候选清理→导出→删除批次，29/29 | ✅ |
 | FE-01 | 前端构建与联调 | `typecheck`、`build` 通过；`smoke_frontend.py` 21/21（含 imports/comparisons 接口） | ✅ |
+| FE-02 | 启动脚本端口归属 | 5173 被同仓库旧 Vite 占用时自动停止旧前端；当前工作区 Vite 接管 5173，`status` 显示 pid；`smoke_frontend.py` 21/21 | ✅（2026-12-02） |
+| FE-03 | 复核页三栏与浅色主题 | 左队列 + 中画布 + 右「复核/标注」；画布占满剩余高度，原 1400px/76vh 限制移除；原始信号隐藏，只显示原因 | ✅（typecheck/build + Firefox headless 截图） |
+| FE-04 | 画布交互 | Ctrl+滚轮缩放，普通滚轮上下平移，Shift+滚轮左右平移，空格/中键拖动，`F` 适应窗口；工作台只读画布同规则 | ✅（Firefox headless 中 Ctrl+滚轮 68%→75%；滚轮不改变缩放） |
+| FE-05 | 工作台标注颜色说明 | 只读预览右上角列出当前图片实际出现的类别、色块、数量；无标注或未选图时不显示 | ✅（Firefox headless 截图：4 类/13 个标注） |
+| FE-06 | Agent 回答可读性 | 长段数字/档位按 Markdown 渲染为标题、列表或表格；关键数字加粗；段落有间距 | ✅（typecheck/build；浏览器手工验收） |
+| FE-07 | 工具调用不产生空气泡 | 只有 tool_calls、没有文字的 assistant 消息渲染为一行工具轨迹，不再出现「（无文字）」气泡 | ✅（浏览器手工验收） |
+| FE-08 | 确认卡片「其他」 | 提问/计划/删除卡片都有自由输入；提交后不建任务/不删除，意见回灌模型重新规划 | ✅（smoke_agent + 浏览器手工验收） |
+| FE-09 | 首次会话预热与拼图视口 | API 启动即后台加载 SAM3/VLM/Mem0；拼图支持 Ctrl+滚轮缩放、滚轮/Shift+滚轮平移、拖动、`F` 适应 | ✅（vision `/warmup`、typecheck/build；浏览器手工验收） |
+| FE-10 | 图库当前图片高亮 | 中央显示的图片在左侧图库有蓝色高亮框和「当前」徽标；切换图片自动滚动到可见区域，翻页不强制回滚 | ✅（typecheck/build + Firefox headless 截图） |
+| FE-11 | 上下对照画布 | 对比页：上「模型标注（新推理）」、下「导入标注（原）」，选中项两栏同步高亮；工作台：模型/导入标注同时存在时自动同款上下对照，按 `import_id` 分组并复用同一套类别颜色 | ✅（typecheck/build + Firefox headless 合成数据截图） |
+| FE-12 | 图库切图性能 | mask 按外接框渲染（22 个标注：putImageData 9100 万→51 万像素，450ms→6ms）；悬停预取、先换底图 | ✅（Firefox headless 实测 105ms 内显示 22 个标注） |
+| FE-13 | 任意图片直接编辑 | 工作台「编辑当前图」/「编辑此图」进入 `?image=` 直接编辑；不创建复核项；保存后停留，完成后回工作台 | ✅（Firefox headless：无 pending 的 000439.png 进入直接编辑模式并显示「完成编辑」） |
+| FE-14 | 导出提示与加载优化 | 导出提示去掉 `dry_run/tiling/嵌套`；标注/对比 JSON 支持 gzip；对比详情裁剪未引用 mask 并先显示底图；标注失败可重试 | ✅（`Accept-Encoding: gzip` 实测 47KB→11.7KB；mask 裁剪单测通过；typecheck/build） |
 
 **结论**：v0.2 核心链路（导入 → 对比 → 逐实例决策 → 复核收尾 → 导出 → 删除批次）
 已被自动化覆盖并通过；v0.2 的 39 项 + 回归评测的 22 项单测全部通过，导入对比冒烟 29/29，前端检查通过，
@@ -377,10 +433,12 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | 改动 | 至少跑 |
 |---|---|
 | Agent 工具/提示词 | `smoke_agent.py` + `smoke_tools.py` |
+| Agent 回答/确认卡片/预热 | `npm run typecheck` + `npm run build` + `smoke_agent.py`；`POST /api/agent/warmup` + `POST /vision/warmup` 手工验证 |
 | worker / SAM3 | `smoke_sam3.sh` + `e2e_test.py`（小样本） |
 | 视觉工具 | `smoke_vision.py` + `test_vision.py` |
 | 导出器 | `pytest tests/test_exporters.py tests/test_split.py` |
-| 前端画布/交互 | `npm run typecheck` + `npm run build` + 手动冒烟 |
+| 前端画布/交互 | `npm run typecheck` + `npm run build` + `smoke_frontend.py` + 手动冒烟 |
+| 启动脚本/端口 | `./scripts/start_all.sh status` + 确认 5173 监听进程 cwd 为当前工作区 |
 | 部署/网络 | `/health`、`/api/config`、WebSocket、一张自动标注 |
 | 数据模型 | `pytest tests/test_quality.py tests/test_rle.py` + e2e |
 | 索引/目录浏览 | `pytest tests/test_sandbox.py` + 在一个 1000+ 图目录上测 `/api/browse` 与建项目耗时 |

@@ -362,6 +362,9 @@ export const api = {
 
   // ---------------- Agent ----------------
   agentHealth: () => request<{ available: boolean; model?: string; error?: string }>('/api/agent/health'),
+  /** 后台预热 SAM3 / VLM / Mem0；立即返回，不阻塞界面。 */
+  warmupAgent: () =>
+    post<{ started: boolean; running: boolean; detail?: string }>('/api/agent/warmup', {}),
   createSession: (projectId: string, title = '') =>
     post<{ session: AgentSession }>(`/api/projects/${projectId}/agent/sessions`, { title }),
   listSessions: (projectId: string) =>

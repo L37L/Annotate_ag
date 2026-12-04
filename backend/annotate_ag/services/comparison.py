@@ -403,6 +403,34 @@ def _live_annotations(image_id: int) -> dict[int, dict[str, Any]]:
     return {int(a["id"]): a for a in repo.list_annotations(image_id, include_deleted=True)}
 
 
+def _compact_masks(
+    masks: Sequence[dict], used: set[int],
+) -> tuple[list[dict], dict[int, int]]:
+    """只保留当前差异实际引用的 mask，并返回旧下标 -> 新下标映射。
+
+    详情是只读展示，裁剪不影响决策接口（那里仍读完整 mask 文件）。
+    """
+    remap: dict[int, int] = {}
+    kept: list[dict] = []
+    for old in sorted(used):
+        if 0 <= old < len(masks):
+            remap[old] = len(kept)
+            kept.append(masks[old])
+    return kept, remap
+
+
+def _remap_item_masks(items: Sequence[dict[str, Any]], side: str,
+                      remap: dict[int, int]) -> None:
+    for item in items:
+        obj = item.get(side)
+        if not obj:
+            continue
+        old = obj.get("mask_index")
+        if old is None:
+            continue
+        obj["mask_index"] = remap.get(int(old))
+
+
 def image_detail(comparison_id: str, image_id: int) -> dict[str, Any]:
     comparison_store.reset_stuck_items(comparison_id)
     comp = comparison_store.get_comparison(comparison_id)
@@ -478,6 +506,23 @@ def image_detail(comparison_id: str, image_id: int) -> dict[str, Any]:
         0 if i["state"] in ("pending", "adopting") else 1,
         _DIFF_ORDER.get(i["diff_type"], 9), i["item_id"],
     ))
+
+    # 详情只返回当前差异用到的 mask。项目 mask 文件和候选 mask 文件里
+    # 可能还留着历史标注/未参与本次对比的条目，全量返回会让响应从
+    # 几十 KB 膨胀到几 MB。
+    baseline_used = {
+        int(it["baseline"]["mask_index"]) for it in out_items
+        if it["baseline"] and it["baseline"].get("mask_index") is not None
+    }
+    candidate_used = {
+        int(it["candidate"]["mask_index"]) for it in out_items
+        if it["candidate"] and it["candidate"].get("mask_index") is not None
+    }
+    baseline_masks, baseline_remap = _compact_masks(baseline_masks, baseline_used)
+    candidate_masks, candidate_remap = _compact_masks(candidate_masks, candidate_used)
+    _remap_item_masks(out_items, "baseline", baseline_remap)
+    _remap_item_masks(out_items, "candidate", candidate_remap)
+
     pending = sum(1 for i in out_items if i["state"] in ("pending", "adopting"))
     return {
         "comparison": comp,

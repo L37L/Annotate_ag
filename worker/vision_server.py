@@ -9,6 +9,7 @@
 
 端点：
     GET  /health
+    POST /warmup        主动加载 VLM（API 启动 / 打开 Agent 面板时预热）
     POST /score         {image_path|image_b64, box?, texts[], instruction?}
     POST /score_batch   {items:[{image_path|image_b64, box?, texts[]}], instruction?}
     POST /describe      {image_path|image_b64, box?, question?, max_new_tokens?}
@@ -540,6 +541,27 @@ def health() -> dict:
             "model": str(_cfg.get("vision.vlm.model", "")),
             "idle_seconds": int(_cfg.get("vision.vlm.idle_unload_seconds", 600)),
         },
+    }
+
+
+@app.post("/warmup")
+def warmup() -> dict:
+    """主动加载 VLM。API 启动/打开 Agent 面板时调用，避免首次 inspect 等 1 分钟。"""
+    global _VLM_LAST_ACTIVE
+    if not bool(_cfg.get("vision.vlm.enabled", True)):
+        return {"ok": True, "skipped": "vision.vlm.enabled=false"}
+    t0 = time.time()
+    try:
+        _ensure_vlm()
+    except Exception as exc:  # noqa: BLE001 - 显存不足等按 503 返回
+        raise HTTPException(
+            status_code=503, detail=f"VLM 预热失败：{exc}",
+        ) from exc
+    _VLM_LAST_ACTIVE = time.time()
+    return {
+        "ok": True,
+        "seconds": round(time.time() - t0, 2),
+        "device": _VLM_DEVICE or None,
     }
 
 

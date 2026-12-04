@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 
@@ -318,6 +320,38 @@ def test_recompute_keeps_candidates_and_rebuilds_items(tmp_project_db):
     items = comparison_store.list_items(comp["id"], image_id)
     assert len(items) == 1 and items[0]["diff_type"] == "modified"
     assert items[0]["state"] == "pending"
+
+
+def test_image_detail_returns_only_referenced_masks(tmp_project_db):
+    """详情只回传当前差异用到的 mask，并把 mask_index 重映射到紧凑数组。"""
+    project_id, image_id, water, task, comp = _setup(tmp_project_db)
+    masks = [
+        {"size": [120, 200], "counts": [10, 5, 100]},
+        {"size": [120, 200], "counts": [0, 20, 50]},
+        {"size": [120, 200], "counts": [1, 30, 80]},
+    ]
+    # baseline 用下标 2；候选也用下标 2，两个文件里都还有未引用的 0/1
+    repo.write_masks(project_id, image_id, masks)
+    base_id = repo.add_annotation(
+        image_id, water["id"], [10, 10, 90, 50],
+        polygon=_rect(10, 10, 90, 50), mask_index=2, source="imported",
+    )
+    candidate_id = comparison_store.add_candidates(comp["id"], image_id, [{
+        "class_id": water["id"], "bbox": [10, 10, 90, 50],
+        "polygon": _rect(10, 10, 90, 50), "mask_index": 2,
+        "area": 3200.0, "score": 0.9,
+    }])[0]
+    _item(comp["id"], image_id, "modified", base_id, candidate_id)
+
+    cand_path = storage.comparison_mask_file(project_id, comp["id"], image_id)
+    cand_path.parent.mkdir(parents=True, exist_ok=True)
+    cand_path.write_text(json.dumps(masks), encoding="utf-8")
+
+    detail = comparison.image_detail(comp["id"], image_id)
+    assert detail["baseline_masks"] == [masks[2]]
+    assert detail["candidate_masks"] == [masks[2]]
+    assert detail["items"][0]["baseline"]["mask_index"] == 0
+    assert detail["items"][0]["candidate"]["mask_index"] == 0
 
 
 def test_cancel_retry_and_delete_guards(tmp_project_db):

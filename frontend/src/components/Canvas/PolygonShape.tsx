@@ -61,7 +61,7 @@ export default function PolygonShape({
         // 透明填充让多边形内部也能被点中；不选中时几乎不可见
         fill={selected && !drawing ? `${color}33` : 'rgba(0,0,0,0.001)'}
         onMouseDown={(e) => {
-          if (drawing) return
+          if (drawing || e.evt.button !== 0) return
           e.cancelBubble = true
           const additive = e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey
           if (additive) {
@@ -133,7 +133,7 @@ export default function PolygonShape({
             text={`${poly.length} 点 · 面积 ${area.toFixed(0)}px²`}
             fontSize={12 / scale}
             padding={4 / scale}
-            fill="#0b0b0e"
+            fill="#0f172a"
           />
         </Label>
       )}

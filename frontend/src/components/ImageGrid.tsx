@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { ImageRow } from '../api/types'
 import { statusMeta } from '../utils/format'
+import { prefetchImage } from '../utils/imageCache'
 
 const CELL_W = 164
 const CELL_H = 150
@@ -60,6 +61,24 @@ export default function ImageGrid({
   })
 
   const items = virtualizer.getVirtualItems()
+
+  // 中央显示的图片如果滚动出了视口，图库要自动跟过去，否则用户看不到
+  // 「当前是哪一张」的高亮框。列数/加载页变化时也重新定位一次。
+  const lastActiveRef = useRef<{ id: number; columns: number } | null>(null)
+  useEffect(() => {
+    if (currentId == null) {
+      lastActiveRef.current = null
+      return
+    }
+    const last = lastActiveRef.current
+    // 只在切换图片（或列数变化）时定位；翻页加载更多不能把正在浏览的
+    // 用户强行拽回当前图片。
+    if (last?.id === currentId && last.columns === columns) return
+    const index = images.findIndex((img) => img.id === currentId)
+    if (index < 0) return
+    lastActiveRef.current = { id: currentId, columns }
+    virtualizer.scrollToIndex(Math.floor(index / columns), { align: 'auto' })
+  }, [columns, currentId, images, virtualizer])
 
   // 滚到底部时请求下一页
   useEffect(() => {
@@ -126,13 +145,32 @@ function GridCell({
 }) {
   const [loaded, setLoaded] = useState(false)
   const meta = statusMeta(image.status)
+  // 悬停 120ms 后再预取原图：用户点开前图片已经在下载/解码，
+  // 快速划过整屏时又不会把带宽和 LRU 缓存冲掉。
+  const prefetchTimer = useRef<number | null>(null)
+  const cancelPrefetch = () => {
+    if (prefetchTimer.current != null) {
+      window.clearTimeout(prefetchTimer.current)
+      prefetchTimer.current = null
+    }
+  }
+  useEffect(() => cancelPrefetch, [])
 
   return (
     <button
       type="button"
       className={`grid-cell${active ? ' active' : ''}`}
       onClick={() => onPick(image.id)}
+      onPointerEnter={() => {
+        cancelPrefetch()
+        prefetchTimer.current = window.setTimeout(() => {
+          prefetchTimer.current = null
+          prefetchImage(api.imageFileUrl(image.id))
+        }, 120)
+      }}
+      onPointerLeave={cancelPrefetch}
       title={image.rel_path}
+      aria-current={active ? 'true' : undefined}
     >
       <div className={`grid-thumb${loaded ? ' loaded' : ''}`}>
         {!loaded && <div className="thumb-skeleton" />}
@@ -144,6 +182,11 @@ function GridCell({
           onLoad={() => setLoaded(true)}
           onError={() => setLoaded(true)}
         />
+        {active && (
+          <span className="badge-current" aria-hidden="true">
+            当前
+          </span>
+        )}
         {image.review_score > 0.4 && (
           <span className="badge-review" title={`复核分 ${image.review_score.toFixed(2)}`}>
             复核

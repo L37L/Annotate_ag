@@ -69,6 +69,8 @@ export default function BoxShape({
         fill="rgba(0,0,0,0.001)"
         onWheel={handleWheelGuard}
         onMouseDown={(e) => {
+          // 只处理左键；中键让事件冒泡到画布做平移
+          if (e.evt.button !== 0) return
           e.cancelBubble = true
           const additive = e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey
           if (additive) {
@@ -142,7 +144,7 @@ export default function BoxShape({
             text={`${w.toFixed(0)}×${h.toFixed(0)}  ${(annotation.score * 100).toFixed(0)}%`}
             fontSize={12 / scale}
             padding={4 / scale}
-            fill="#0b0b0e"
+            fill="#0f172a"
           />
         </Label>
       )}

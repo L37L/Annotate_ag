@@ -41,7 +41,14 @@ interface EditorState {
 
   // ---- 生命周期 ----
   setProject: (projectId: string) => void
-  loadImage: (imageId: number) => Promise<void>
+  /**
+   * 加载图片标注。
+   *
+   * 传入图库里的 `imageRow` 时，先立刻把底图元信息切过去（画布马上开始
+   * 下载/显示新图），再等 annotations 返回；不传时保持旧行为（等接口回来
+   * 才换图，供保存后 reload 使用）。
+   */
+  loadImage: (imageId: number, imageRow?: ImageRow) => Promise<void>
   reload: () => Promise<void>
   setClasses: (classes: ClassLabel[]) => void
 
@@ -128,9 +135,27 @@ export const useEditor = create<EditorState>((set, get) => ({
           : (classes[0]?.id ?? null),
     })),
 
-  loadImage: async (imageId) => {
+  loadImage: async (imageId, imageRow) => {
     const token = ++loadToken
-    set({ loading: true, error: '' })
+    // 图库已知这张图的尺寸/路径：先把底图切过去，画布不必等 annotations
+    // 接口返回才开始下载/解码。旧标注同时清空，避免叠在新图上。
+    set({
+      loading: true,
+      error: '',
+      ...(imageRow
+        ? {
+            imageId,
+            image: imageRow,
+            annotations: [],
+            masks: [],
+            selected: [],
+            dirty: false,
+            past: [],
+            future: [],
+            transientSnapshot: null,
+          }
+        : {}),
+    })
     try {
       const data = await api.getAnnotations(imageId)
       // 快速切图/复核队列连续切换时，旧请求可能后返回；只接受最新一次

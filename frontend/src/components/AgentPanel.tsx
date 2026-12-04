@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 
 import { ApiError, api, errorText } from '../api/client'
 import type {
@@ -31,7 +33,7 @@ interface RestoredSession {
  * 按项目缓存“恢复哪个会话”。
  *
  * 之前每次挂载面板都无条件 `createSession`，于是：
- *   - 切到「标注」再切回来，对话全没了（新建了一个空会话）；
+ *   - 切到复核页再切回来，对话全没了（新建了一个空会话）；
  *   - React StrictMode 开发模式下 effect 跑两次，还会多建一条空记录。
  * 现在先列出现有会话，复用最近一个真正说过话的；Promise 缓存同时挡住
  * StrictMode 的双重初始化。
@@ -156,6 +158,7 @@ export default function AgentPanel({
   const [taskDismissed, setTaskDismissed] = useState(false)
 
   const listRef = useRef<HTMLDivElement | null>(null)
+  const stickToBottomRef = useRef(true)
   const answeredRef = useRef<Set<string>>(new Set())
   const answeredSessionRef = useRef<string>('')
   // Workspace 传的是内联函数，直接放进 effect 依赖会每帧重启轮询；
@@ -204,6 +207,9 @@ export default function AgentPanel({
         setHealthNote(h.available ? '' : (h.error ?? '未配置模型 API key'))
         // 不可用时不要建会话，否则每挂载一次就多一条空记录
         if (!h.available) return
+        // 首次会话的大头是 SAM3/VLM 冷加载。打开面板就先在后台预热，
+        // 用户读需求、敲字的时间足够把权重搬进显存；失败也不影响对话。
+        void api.warmupAgent().catch(() => {})
       } catch (e) {
         if (!cancelled) {
           setAvailable(false)
@@ -243,6 +249,36 @@ export default function AgentPanel({
     )
     return () => window.clearInterval(timer)
   }, [busy])
+
+  // 一轮 Agent 可能跑几分钟。工具结果是一步步落库的，处理期间定时回读，
+  // 让「正在执行 probe_prompt」这类进度可见，而不是一个静止的计时器。
+  useEffect(() => {
+    if (!busy || !session) return
+    let cancelled = false
+    const tick = async () => {
+      try {
+        const data = await api.getSession(session.id)
+        if (!cancelled) {
+          setMessages((prev) => {
+            const last = data.messages[data.messages.length - 1]
+            const prevLast = prev[prev.length - 1]
+            if (prev.length === data.messages.length && last?.id === prevLast?.id) {
+              return prev
+            }
+            return data.messages
+          })
+        }
+      } catch {
+        /* 处理中的瞬时读取失败忽略，下一次再试 */
+      }
+    }
+    const timer = window.setInterval(() => void tick(), 2000)
+    void tick()
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [busy, session])
 
   useEffect(() => {
     setPendingCollapsed(false)
@@ -313,8 +349,15 @@ export default function AgentPanel({
 
   useEffect(() => {
     const el = listRef.current
-    if (el) el.scrollTop = el.scrollHeight
+    // 用户往上翻看历史时，不要被每 2 秒的进度轮询强行拽回底部。
+    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight
   }, [messages, pending])
+
+  const onChatScroll = () => {
+    const el = listRef.current
+    if (!el) return
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+  }
 
   const send = async (textArg?: string) => {
     const text = (textArg ?? input).trim()
@@ -328,6 +371,7 @@ export default function AgentPanel({
     setError('')
     if (textArg === undefined) setInput('')
     // 乐观显示用户消息，不等服务端返回（一轮工具调用可能跑几十秒）
+    stickToBottomRef.current = true
     setMessages((prev) => [
       ...prev,
       {
@@ -456,6 +500,22 @@ export default function AgentPanel({
   // 工具消息不再按长度丢弃：探测统计里带着拼图 URL，正是用户要看的
   const visible = useMemo(() => messages.filter((m) => m.role !== 'system'), [messages])
 
+  // 处理中显示当前步骤：最新一条 assistant 的工具调用或刚返回的工具结果。
+  const lastStep = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i]
+      if (m.role === 'assistant' && m.tool_calls_json?.length) {
+        const names = (m.tool_calls_json as { function?: { name?: string } }[])
+          .map((tc) => tc.function?.name)
+          .filter(Boolean)
+        if (names.length) return `正在执行 ${names.join('、')}`
+      }
+      if (m.role === 'tool') return m.name ? `已完成 ${m.name}` : '工具已返回结果'
+      if (m.role === 'user') break
+    }
+    return ''
+  }, [messages])
+
   if (available === false) {
     return (
       <div className="agent-panel">
@@ -480,7 +540,7 @@ export default function AgentPanel({
         <span className="muted small">用一句话描述要标注什么</span>
       </div>
 
-      <div className="chat-list" ref={listRef}>
+      <div className="chat-list" ref={listRef} onScroll={onChatScroll}>
         {visible.length === 0 && (
           <div className="chat-hint">
             <p>可以直接说：</p>
@@ -500,6 +560,7 @@ export default function AgentPanel({
               <span>
                 Agent 正在处理…
                 {elapsed > 0 && <span className="muted"> {elapsed}s</span>}
+                {lastStep && <span className="chat-busy-step"> · {lastStep}</span>}
               </span>
               <button
                 type="button"
@@ -513,8 +574,8 @@ export default function AgentPanel({
             </div>
             {elapsed >= 15 && (
               <div className="muted small">
-                首次探测需要加载 SAM3 并逐张推理，通常 1~3 分钟（分块放大更久）。
-                可以切到「标注」页继续工作，处理和对话都不会中断。
+                首次探测要加载 SAM3 并逐张推理，冷启动通常 1~2 分钟（后台会提前预热；
+                分块放大更久）。处理期间可以继续看图库或打开复核页，对话不会中断。
               </div>
             )}
           </div>
@@ -595,9 +656,13 @@ export default function AgentPanel({
           placeholder="描述你的标注需求…（Enter 发送，Shift+Enter 换行）"
           value={input}
           disabled={busy || !session}
+          onFocus={() => {
+            // 面板可能开了很久，VLM 已按空闲策略卸载；开始输入时再预热一次。
+            if (available) void api.warmupAgent().catch(() => {})
+          }}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault()
               void send()
             }
@@ -634,6 +699,37 @@ function renderWithLinks(text: string) {
   )
 }
 
+/** Agent 回答按 Markdown 渲染：标题、列表、表格、加粗、段落间距。 */
+function AgentMarkdown({ text }: { text: string }) {
+  return (
+    <div className="chat-md">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          a: ({ href, children }) => (
+            <a href={href} target="_blank" rel="noreferrer">
+              {children}
+            </a>
+          ),
+          table: ({ children }) => (
+            <div className="chat-md-table-wrap">
+              <table>{children}</table>
+            </div>
+          ),
+        }}
+      >
+        {text}
+      </ReactMarkdown>
+    </div>
+  )
+}
+
+function toolCallNames(message: AgentMessage): string[] {
+  return ((message.tool_calls_json ?? []) as { function?: { name?: string } }[])
+    .map((tc) => tc.function?.name)
+    .filter((name): name is string => Boolean(name))
+}
+
 function ChatBubble({
   message,
   onOpenSheet,
@@ -665,6 +761,7 @@ function ChatBubble({
         <details className="chat-tool">
           <summary>
             工具结果
+            {message.name ? ` · ${message.name}` : ''}
             {typeof data?.prompt === 'string' ? ` · ${data.prompt}` : ''}
           </summary>
           <pre>{message.content.slice(0, 4000)}</pre>
@@ -672,18 +769,38 @@ function ChatBubble({
       </div>
     )
   }
+
+  const content = (message.content ?? '').trim()
+  const names = toolCallNames(message)
+
+  // 工具调用轮次的 assistant 消息经常没有文字。它只是执行轨迹，不是回答，
+  // 不该占一个「（无文字）」气泡；渲染成一行紧凑的工具调用即可。
+  if (!content) {
+    if (names.length === 0) return null
+    return (
+      <div className="chat-tool-calls">
+        <span className="chat-tool-calls-label">调用工具</span>
+        {names.map((name, i) => (
+          <span key={`${name}-${i}`} className="chip">
+            {name}
+          </span>
+        ))}
+      </div>
+    )
+  }
+
   return (
     <div className={`chat-bubble ${message.role}`}>
-      {message.content ? (
-        renderWithLinks(cleanSheetUrls(message.content))
+      {message.role === 'assistant' ? (
+        <AgentMarkdown text={cleanSheetUrls(content)} />
       ) : (
-        <em className="muted">（无文字）</em>
+        renderWithLinks(cleanSheetUrls(content))
       )}
-      {message.tool_calls_json && (message.tool_calls_json as unknown[]).length > 0 && (
+      {names.length > 0 && (
         <div className="chat-tools-used">
-          {((message.tool_calls_json as { function?: { name?: string } }[]) ?? []).map((tc, i) => (
-            <span key={i} className="chip">
-              {tc.function?.name ?? '工具'}
+          {names.map((name, i) => (
+            <span key={`${name}-${i}`} className="chip">
+              {name}
             </span>
           ))}
         </div>
@@ -1030,6 +1147,84 @@ function CollapseButton({
   )
 }
 
+/**
+ * 提问卡片：固定选项 + 永远可用的「其他」自由回答。
+ *
+ * 固定选项来自 probe 的阈值档位等，但用户经常有别的想法（改提示词、换类别、
+ * 只跑某几张图）。没有自由输入时，用户只能先选一个再补一条消息。
+ */
+function AskHumanCard({
+  pending,
+  busy,
+  collapsed,
+  onToggle,
+  onConfirm,
+  onOpenSheet,
+}: {
+  pending: AgentPending
+  busy: boolean
+  collapsed: boolean
+  onToggle: () => void
+  onConfirm: (body: { approved?: boolean; spec?: Record<string, unknown>; answer?: string }) => void
+  onOpenSheet?: (url: string) => void
+}) {
+  const [showOther, setShowOther] = useState(false)
+  useEffect(() => setShowOther(false), [pending.tool_call_id])
+  const options = pending.options ?? []
+  return (
+    <div className="pending-card">
+      <div className="pending-head">
+        <span>Agent 想确认一件事</span>
+        <CollapseButton collapsed={collapsed} onToggle={onToggle} />
+      </div>
+      {!collapsed && (
+        <>
+          <p className="pending-q">{cleanSheetUrls(pending.question ?? '')}</p>
+          {options.length > 0 && (
+            <div className="option-row">
+              {options.map((opt) => (
+                <button
+                  type="button"
+                  key={opt}
+                  className="btn-ghost"
+                  disabled={busy}
+                  onClick={() => onConfirm({ answer: opt })}
+                >
+                  {opt}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="btn-ghost option-other"
+                disabled={busy}
+                onClick={() => setShowOther((v) => !v)}
+              >
+                {showOther ? '收起其他回答' : '其他（自己填写）'}
+              </button>
+            </div>
+          )}
+          {(options.length === 0 || showOther) && (
+            <FeedbackInput
+              disabled={busy}
+              placeholder={options.length ? '输入你自己的回答…' : '输入回答…'}
+              submitLabel="回答"
+              onSubmit={(a) => onConfirm({ answer: a })}
+            />
+          )}
+          {pending.probe_sheet_url && (
+            <ProbeSheet
+              url={pending.probe_sheet_url}
+              stats={pending.probe_stats}
+              title="探测拼图（请核查框住的是不是目标）"
+              onOpen={onOpenSheet}
+            />
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
 function PendingCard({
   pending,
   busy,
@@ -1047,42 +1242,14 @@ function PendingCard({
 }) {
   if (pending.action === 'ask_human' || pending.awaiting_human) {
     return (
-      <div className="pending-card">
-        <div className="pending-head">
-          <span>Agent 想确认一件事</span>
-          <CollapseButton collapsed={collapsed} onToggle={onToggle} />
-        </div>
-        {!collapsed && (
-          <>
-            <p className="pending-q">{cleanSheetUrls(pending.question ?? '')}</p>
-            {pending.options && pending.options.length > 0 ? (
-              <div className="option-row">
-                {pending.options.map((opt) => (
-                  <button
-                    type="button"
-                    key={opt}
-                    className="btn-ghost"
-                    disabled={busy}
-                    onClick={() => onConfirm({ answer: opt })}
-                  >
-                    {opt}
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <FreeAnswer disabled={busy} onAnswer={(a) => onConfirm({ answer: a })} />
-            )}
-            {pending.probe_sheet_url && (
-              <ProbeSheet
-                url={pending.probe_sheet_url}
-                stats={pending.probe_stats}
-                title="探测拼图（请核查框住的是不是目标）"
-                onOpen={onOpenSheet}
-              />
-            )}
-          </>
-        )}
-      </div>
+      <AskHumanCard
+        pending={pending}
+        busy={busy}
+        collapsed={collapsed}
+        onToggle={onToggle}
+        onConfirm={onConfirm}
+        onOpenSheet={onOpenSheet}
+      />
     )
   }
 
@@ -1118,7 +1285,15 @@ function PendingCard({
         <CollapseButton collapsed={collapsed} onToggle={onToggle} />
       </div>
       {!collapsed && (
-        <pre className="small">{JSON.stringify(pending, null, 2).slice(0, 1200)}</pre>
+        <>
+          <pre className="small">{JSON.stringify(pending, null, 2).slice(0, 1200)}</pre>
+          <FeedbackInput
+            disabled={busy}
+            placeholder="不执行这个动作，直接告诉 Agent 你的想法…"
+            submitLabel="回复"
+            onSubmit={(a) => onConfirm({ approved: false, answer: a })}
+          />
+        </>
       )}
     </div>
   )
@@ -1142,8 +1317,10 @@ function DeleteCard({
   busy: boolean
   collapsed: boolean
   onToggle: () => void
-  onConfirm: (body: { approved?: boolean }) => void
+  onConfirm: (body: { approved?: boolean; answer?: string }) => void
 }) {
+  const [showOther, setShowOther] = useState(false)
+  useEffect(() => setShowOther(false), [pending.tool_call_id])
   const items = pending.annotations ?? []
   const total = pending.count ?? items.length
   return (
@@ -1183,7 +1360,23 @@ function DeleteCard({
             >
               取消
             </button>
+            <button
+              type="button"
+              className="btn-ghost option-other"
+              disabled={busy}
+              onClick={() => setShowOther((v) => !v)}
+            >
+              {showOther ? '收起其他意见' : '其他（自己填写）'}
+            </button>
           </div>
+          {showOther && (
+            <FeedbackInput
+              disabled={busy}
+              placeholder="不删除，先告诉 Agent 要改什么…"
+              submitLabel="提交意见"
+              onSubmit={(a) => onConfirm({ approved: false, answer: a })}
+            />
+          )}
           <p className="small">
             软删除（可恢复）。请先确认这些标注确实不是目标——视觉判断可能出错。
           </p>
@@ -1193,18 +1386,42 @@ function DeleteCard({
   )
 }
 
-function FreeAnswer({ disabled, onAnswer }: { disabled: boolean; onAnswer: (a: string) => void }) {
+/** 确认卡片底部的自由输入：Enter 发送，Shift+Enter 换行。 */
+function FeedbackInput({
+  disabled,
+  placeholder,
+  submitLabel = '发送',
+  onSubmit,
+}: {
+  disabled: boolean
+  placeholder: string
+  submitLabel?: string
+  onSubmit: (value: string) => void
+}) {
   const [val, setVal] = useState('')
+  const submit = () => {
+    const text = val.trim()
+    if (!text) return
+    setVal('')
+    onSubmit(text)
+  }
   return (
     <div className="free-answer">
-      <input
+      <textarea
+        rows={2}
         value={val}
-        placeholder="输入回答…"
+        placeholder={placeholder}
+        disabled={disabled}
         onChange={(e) => setVal(e.target.value)}
-        onKeyDown={(e) => e.key === 'Enter' && val.trim() && onAnswer(val.trim())}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault()
+            submit()
+          }
+        }}
       />
-      <button type="button" disabled={disabled || !val.trim()} onClick={() => onAnswer(val.trim())}>
-        回答
+      <button type="button" disabled={disabled || !val.trim()} onClick={submit}>
+        {submitLabel}
       </button>
     </div>
   )
@@ -1232,9 +1449,11 @@ function PlanCard({
   busy: boolean
   collapsed: boolean
   onToggle: () => void
-  onConfirm: (body: { approved?: boolean; spec?: Record<string, unknown> }) => void
+  onConfirm: (body: { approved?: boolean; spec?: Record<string, unknown>; answer?: string }) => void
   onOpenSheet?: (url: string) => void
 }) {
+  const [showOther, setShowOther] = useState(false)
+  useEffect(() => setShowOther(false), [pending.tool_call_id])
   const spec = (pending.spec ?? {}) as {
     images?: { source?: string; limit?: number }
     classes?: { name: string; name_en: string; synonyms_en?: string[] }[]
@@ -1457,7 +1676,23 @@ function PlanCard({
         <button type="button" className="btn-ghost" disabled={busy} onClick={() => onConfirm({ approved: false })}>
           取消
         </button>
+        <button
+          type="button"
+          className="btn-ghost option-other"
+          disabled={busy}
+          onClick={() => setShowOther((v) => !v)}
+        >
+          {showOther ? '收起其他意见' : '其他（自己填写）'}
+        </button>
       </div>
+      {showOther && (
+        <FeedbackInput
+          disabled={busy}
+          placeholder="先不开始任务，告诉 Agent 要改什么（提示词、阈值、张数…）"
+          submitLabel="提交意见"
+          onSubmit={(a) => onConfirm({ approved: false, spec: buildSpec(), answer: a })}
+        />
+      )}
         </>
       )}
     </div>

@@ -18,9 +18,16 @@ import {
   loadImage,
   peekCachedImage,
 } from '../../utils/imageCache'
-import { maskToCanvas } from '../../utils/rle'
+import { maskToCanvas, type MaskCanvas } from '../../utils/rle'
 import BoxShape from './BoxShape'
 import PolygonShape from './PolygonShape'
+import {
+  fitView,
+  isZoomWheel,
+  nextZoomScale,
+  wheelPanDelta,
+  zoomAtPoint,
+} from './viewport'
 
 type ImageStatus = 'idle' | 'loading' | 'loaded' | 'error'
 
@@ -50,7 +57,9 @@ interface SamResult {
   maskIndexBase: number
 }
 
-const SAM_COLOR = '#f472b6'
+const SAM_COLOR = '#ec4899'
+/** 浅色画布上的草稿色；原来的青色在白底上几乎看不清。 */
+const DRAFT_COLOR = '#2563eb'
 
 /**
  * 加载当前图片，并暴露加载状态。
@@ -158,12 +167,12 @@ function useMaskCanvases(
   masks: Rle[],
   annotations: EditAnnotation[],
   colorOf: (classId: number) => string,
-): { canvas: HTMLCanvasElement; uid: string }[] {
-  const [rendered, setRendered] = useState<{ canvas: HTMLCanvasElement; uid: string }[]>([])
-  // mask 解码 + 建 canvas 是最贵的一步：2K 图单条就 ~8MB 的 ImageData。
-  // 按 (maskIndex, color) 复用，新增/删除一条标注时不必把所有 mask 重新分配一遍
-  // ——那会造成内存短时间翻倍，大图多标注时浏览器标签页直接崩掉。
-  const cacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map())
+): (MaskCanvas & { uid: string })[] {
+  const [rendered, setRendered] = useState<(MaskCanvas & { uid: string })[]>([])
+  // mask 解码 + 建 canvas 是最贵的一步：2K 图单条整图 canvas 就 ~8MB ImageData。
+  // 现在 maskToCanvas 只分配外接框大小，并按 (maskIndex, color) 复用：
+  // 新增/删除一条标注时不必把所有 mask 重新分配一遍。
+  const cacheRef = useRef<Map<string, MaskCanvas>>(new Map())
   const masksRef = useRef<Rle[] | null>(null)
 
   // 只有 mask 内容或颜色真正变化时才重算。
@@ -183,7 +192,7 @@ function useMaskCanvases(
     }
     const cache = cacheRef.current
     const alive = new Set<string>()
-    const out: { canvas: HTMLCanvasElement; uid: string }[] = []
+    const out: (MaskCanvas & { uid: string })[] = []
 
     for (const a of annotations) {
       if (a.maskIndex < 0 || a.maskIndex >= masks.length) continue
@@ -199,7 +208,7 @@ function useMaskCanvases(
           continue
         }
       }
-      out.push({ canvas, uid: a.uid })
+      out.push({ ...canvas, uid: a.uid })
     }
 
     // 丢弃已经不再引用的 canvas，避免内存随编辑操作持续增长
@@ -214,7 +223,11 @@ function useMaskCanvases(
   return rendered
 }
 
-export default function AnnotationCanvas({ readOnly = false }: { readOnly?: boolean } = {}) {
+export default function AnnotationCanvas({
+  readOnly = false,
+  showLegend = false,
+  onSaved,
+}: { readOnly?: boolean; showLegend?: boolean; onSaved?: () => void } = {}) {
   const stageRef = useRef<Konva.Stage | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
 
@@ -225,6 +238,9 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
   const selected = useEditor((s) => s.selected)
   const tool = useEditor((s) => s.tool)
   const activeClassId = useEditor((s) => s.activeClassId)
+  const annotationLoading = useEditor((s) => s.loading)
+  const annotationError = useEditor((s) => s.error)
+  const reloadAnnotations = useEditor((s) => s.reload)
   const {
     select,
     clearSelection,
@@ -260,6 +276,14 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
   // 统一由 Stage/窗口级指针事件计算几何，避免节点位置和 React 坐标互相打架。
   const dragRef = useRef<DragState | null>(null)
   const [gestureActive, setGestureActive] = useState(false)
+  // 中键拖动平移：形状只响应左键，中键事件交给画布。
+  const panRef = useRef<{
+    clientX: number
+    clientY: number
+    x: number
+    y: number
+  } | null>(null)
+  const [panning, setPanning] = useState(false)
 
   // ⚠️ draftPoly 的同步镜像。Konva 的 mousedown 状态更新到 dblclick 之间
   // 不保证已经 re-render；finishPolygon 如果读 state 闭包，可能少最后两个点，
@@ -286,6 +310,26 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
     [classes],
   )
 
+  // 当前图片实际出现的类别；工作台只读预览用它做颜色说明。
+  const legend = useMemo(() => {
+    if (!showLegend || annotations.length === 0) return []
+    const counts = new Map<number, number>()
+    for (const a of annotations) {
+      counts.set(a.classId, (counts.get(a.classId) ?? 0) + 1)
+    }
+    const known = new Set(classes.map((c) => c.id))
+    const items = classes
+      .filter((c) => counts.has(c.id))
+      .map((c) => ({ id: c.id, name: c.name, color: c.color, count: counts.get(c.id) ?? 0 }))
+    // 类别被删除后仍可能有历史标注，别让它们从说明里消失
+    for (const [id, count] of counts) {
+      if (!known.has(id)) {
+        items.push({ id, name: `类别 ${id}`, color: colorOf(id), count })
+      }
+    }
+    return items
+  }, [annotations, classes, colorOf, showLegend])
+
   const maskCanvases = useMaskCanvases(masks, annotations, colorOf)
 
   // SAM 预览 mask：返回的 mask 是本次新增的那一段，detection.mask_index 是绝对下标
@@ -306,20 +350,13 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
   const fit = useCallback(() => {
     const el = containerRef.current
     if (!el || !image) return
-    const pad = 24
-    const sx = (el.clientWidth - pad * 2) / image.width
-    const sy = (el.clientHeight - pad * 2) / image.height
-    // 不放大超过 1:1：小图放大后像素块很难看，且没有信息增益
-    const s = Math.min(sx, sy, 1)
     // 布局尚未完成时 clientWidth 可能是 0，此时算出 0/负数缩放会让
     // `strokeWidth={2/scale}` 变成 Infinity，Konva 会直接抛错。
-    if (!Number.isFinite(s) || s <= 0) return
+    const next = fitView(el.clientWidth, el.clientHeight, image.width, image.height)
+    if (!next) return
     hasZoomed.current = false
-    setScale(s)
-    setPos({
-      x: (el.clientWidth - image.width * s) / 2,
-      y: (el.clientHeight - image.height * s) / 2,
-    })
+    setScale(next.scale)
+    setPos({ x: next.x, y: next.y })
   }, [image])
 
   useEffect(() => {
@@ -358,6 +395,8 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
     samSeqRef.current += 1
     dragRef.current = null
     setGestureActive(false)
+    panRef.current = null
+    setPanning(false)
   }, [image?.id, tool])
 
   /** 调用 worker 的点/框提示分割。每次点击重算，worker 侧有特征缓存。 */
@@ -463,10 +502,15 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
       const target = e.target as HTMLElement | null
       // 正在输入框里打字时不要抢快捷键
       if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return
-      // 只读预览不抢编辑快捷键
-      if (readOnly) return
       // 弹窗/拼图查看器打开时，画布快捷键让位
       if (document.querySelector('.modal-backdrop, .sheet-viewer')) return
+      // 只读预览也允许适应窗口；其它编辑快捷键在下面直接返回
+      if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault()
+        fit()
+        return
+      }
+      if (readOnly) return
 
       // 空格按住 = 临时平移；不要拦截按钮上的空格（那是键盘激活按钮）
       if (e.code === 'Space' && target?.tagName !== 'BUTTON') {
@@ -478,7 +522,9 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
       const mod = e.ctrlKey || e.metaKey
       if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault()
-        void useEditor.getState().save()
+        void useEditor.getState().save().then((ok) => {
+          if (ok) onSaved?.()
+        })
       } else if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault()
         if (e.shiftKey) redo()
@@ -526,13 +572,12 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
         setTool(e.shiftKey ? 'prompt_box' : 'box')
       } else if (e.key === 'g' || e.key === 'G') setTool('polygon')
       else if (e.key === 's' || e.key === 'S') setTool('point')
-      else if (e.key === 'f' || e.key === 'F') fit()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [
-    adoptSam, clearSelection, deleteSelected, finishPolygon, fit, readOnly, redo,
-    runRefine, samPoints, samResult, setTool, tool, undo,
+    adoptSam, clearSelection, deleteSelected, finishPolygon, fit, onSaved, readOnly,
+    redo, runRefine, samPoints, samResult, setTool, tool, undo,
   ])
 
   // 松开空格 / 窗口失焦时结束平移，避免“卡在平移模式”
@@ -622,6 +667,9 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
       extra: { handle?: string; vertexIndex?: number } = {},
     ) => {
       if (tool !== 'select' || !image) return
+      // 只响应左键；中键留给画布平移，右键不参与形状拖动
+      const native = e.evt as MouseEvent
+      if (typeof native.button === 'number' && native.button !== 0) return
       const p = eventToImage(e)
       const state = useEditor.getState()
       const ann = state.annotations.find((a) => a.uid === uid)
@@ -669,6 +717,16 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
   // 形状拖动/缩放的全局指针监听：指针移出画布或移出小圆点也能继续。
   useEffect(() => {
     const onMove = (ev: PointerEvent) => {
+      const pan = panRef.current
+      if (pan) {
+        ev.preventDefault()
+        hasZoomed.current = true
+        setPos({
+          x: pan.x + (ev.clientX - pan.clientX),
+          y: pan.y + (ev.clientY - pan.clientY),
+        })
+        return
+      }
       const drag = dragRef.current
       if (!drag) return
       const p = clientToImage(ev.clientX, ev.clientY)
@@ -736,6 +794,11 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
     }
 
     const onUp = () => {
+      if (panRef.current) {
+        panRef.current = null
+        setPanning(false)
+        return
+      }
       if (!dragRef.current) return
       dragRef.current = null
       setGestureActive(false)
@@ -752,31 +815,44 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
     }
   }, [clampDeltaToBox, clientToImage])
 
-  // ---- 滚轮缩放 ----
+  // ---- 滚轮：Ctrl/Cmd 缩放；普通滚轮上下平移；Shift+滚轮左右平移 ----
   const onWheel = (e: Konva.KonvaEventObject<WheelEvent>) => {
     e.evt.preventDefault()
     const stage = stageRef.current
     if (!stage) return
-    const oldScale = stage.scaleX()
-    const pointer = stage.getPointerPosition()
-    if (!pointer) return
-
     hasZoomed.current = true
-    const direction = e.evt.deltaY > 0 ? -1 : 1
-    const next = Math.max(0.05, Math.min(20, oldScale * (direction > 0 ? 1.08 : 0.926)))
-    const mousePointTo = {
-      x: (pointer.x - stage.x()) / oldScale,
-      y: (pointer.y - stage.y()) / oldScale,
+
+    if (isZoomWheel(e.evt)) {
+      const pointer = stage.getPointerPosition()
+      if (!pointer) return
+      const oldScale = stage.scaleX()
+      const next = nextZoomScale(oldScale, e.evt.deltaY)
+      const nextPos = zoomAtPoint(pointer, oldScale, next, { x: stage.x(), y: stage.y() })
+      setScale(next)
+      setPos(nextPos)
+      return
     }
-    setScale(next)
-    setPos({
-      x: pointer.x - mousePointTo.x * next,
-      y: pointer.y - mousePointTo.y * next,
-    })
+
+    const delta = wheelPanDelta(e.evt)
+    setPos((p) => ({ x: p.x + delta.x, y: p.y + delta.y }))
   }
 
   // ---- 空白处按下 ----
   const onStageMouseDown = (e: Konva.KonvaEventObject<MouseEvent>) => {
+    // 中键在任何模式下都是平移；形状自身只处理左键，事件会冒泡到这里
+    if (e.evt.button === 1 && imageStatus === 'loaded') {
+      e.evt.preventDefault()
+      const stage = stageRef.current
+      if (!stage) return
+      panRef.current = {
+        clientX: e.evt.clientX,
+        clientY: e.evt.clientY,
+        x: stage.x(),
+        y: stage.y(),
+      }
+      setPanning(true)
+      return
+    }
     if (readOnly) return
     if (imageStatus !== 'loaded') return
     // 形状拖动/缩放手势进行中，不要再开始画框或平移
@@ -816,6 +892,7 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
   }
 
   const onStageMouseMove = () => {
+    if (panRef.current) return
     if ((tool !== 'box' && tool !== 'prompt_box') || !draftStart) return
     const p = toImageCoords()
     if (!p) return
@@ -829,6 +906,7 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
   }
 
   const onStageMouseUp = () => {
+    if (panRef.current) return
     if (dragRef.current) return
     if ((tool !== 'box' && tool !== 'prompt_box') || !draftBox || !draftStart) return
     const [x1, y1, x2, y2] = draftBox
@@ -857,15 +935,17 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
     setTool('select')
   }
 
-  const cursor = readOnly
-    ? 'default'
+  const cursor = panning
+    ? 'grabbing'
     : spaceDown
       ? 'grab'
-      : tool === 'box' || tool === 'polygon' || tool === 'prompt_box'
-        ? 'crosshair'
-        : tool === 'point'
-          ? 'cell'
-          : 'default'
+      : readOnly
+        ? 'grab'
+        : tool === 'box' || tool === 'polygon' || tool === 'prompt_box'
+          ? 'crosshair'
+          : tool === 'point'
+            ? 'cell'
+            : 'default'
 
   if (!image) {
     return (
@@ -897,7 +977,10 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
         onMouseUp={onStageMouseUp}
         onDblClick={tool === 'polygon' ? finishPolygon : undefined}
         onDragEnd={(e) => {
-          if (e.target === stageRef.current) setPos({ x: e.target.x(), y: e.target.y() })
+          if (e.target === stageRef.current) {
+            hasZoomed.current = true
+            setPos({ x: e.target.x(), y: e.target.y() })
+          }
         }}
         style={{ cursor }}
       >
@@ -907,7 +990,7 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
             y={0}
             width={image.width}
             height={image.height}
-            fill="#0b0b0e"
+            fill="#ffffff"
           />
           {img && (
             <KonvaImage
@@ -929,10 +1012,10 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
               <KonvaImage
                 key={m.uid}
                 image={m.canvas}
-                x={0}
-                y={0}
-                width={image.width}
-                height={image.height}
+                x={m.x}
+                y={m.y}
+                width={m.width}
+                height={m.height}
                 opacity={selected.includes(m.uid) ? 0.85 : 0.55}
               />
             ))}
@@ -977,7 +1060,7 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
               y={draftBox[1]}
               width={draftBox[2] - draftBox[0]}
               height={draftBox[3] - draftBox[1]}
-              stroke="#22d3ee"
+              stroke={DRAFT_COLOR}
               dash={[8 / scale, 5 / scale]}
               strokeWidth={2 / scale}
               listening={false}
@@ -989,7 +1072,7 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
             <Group listening={false}>
               <Line
                 points={draftPoly.flat()}
-                stroke="#22d3ee"
+                stroke={DRAFT_COLOR}
                 strokeWidth={2 / scale}
                 dash={[10 / scale, 6 / scale]}
               />
@@ -1000,7 +1083,7 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
                   y={p[1] - 3 / scale}
                   width={6 / scale}
                   height={6 / scale}
-                  fill="#22d3ee"
+                  fill={DRAFT_COLOR}
                 />
               ))}
             </Group>
@@ -1012,15 +1095,15 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
             这样继续点击可以追加正/负样本点。 */}
         {imageStatus === 'loaded' && (samPoints.length > 0 || samResult) && (
           <Layer listening={false}>
-            {samCanvases.map((canvas, i) =>
-              canvas ? (
+            {samCanvases.map((mask, i) =>
+              mask ? (
                 <KonvaImage
                   key={`sam-mask-${i}`}
-                  image={canvas}
-                  x={0}
-                  y={0}
-                  width={image.width}
-                  height={image.height}
+                  image={mask.canvas}
+                  x={mask.x}
+                  y={mask.y}
+                  width={mask.width}
+                  height={mask.height}
                   opacity={0.42}
                 />
               ) : null,
@@ -1099,6 +1182,13 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
         <span>{`${image.width}×${image.height}`}</span>
         <span>{`缩放 ${(scale * 100).toFixed(0)}%`}</span>
         <span>{`${annotations.length} 个标注`}</span>
+        {!readOnly && annotationLoading && <span className="hint">标注加载中…</span>}
+        {!readOnly && annotationError && (
+          <>
+            <span className="err small" title={annotationError}>标注加载失败</span>
+            <button type="button" onClick={() => void reloadAnnotations()}>重试</button>
+          </>
+        )}
         {tool === 'polygon' && (
           <span className="hint">
             点击加点，双击 / Enter 闭合
@@ -1120,7 +1210,7 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
         {(tool === 'point' || tool === 'polygon') && (
           <span className="muted">Backspace 撤销上一个点</span>
         )}
-        <span className="muted">空格拖动平移</span>
+        <span className="muted">Ctrl+滚轮缩放 · 滚轮上下移动 · Shift+滚轮左右移动 · 空格/中键拖动</span>
         {samBusy && (
           <span className="hint">
             <span
@@ -1152,6 +1242,24 @@ export default function AnnotationCanvas({ readOnly = false }: { readOnly?: bool
           适应窗口 (F)
         </button>
       </div>
+
+      {legend.length > 0 && (
+        <div className="canvas-legend" aria-label="当前图片标注颜色说明">
+          <div className="canvas-legend-head">
+            标注颜色
+            <span>{legend.length} 类</span>
+          </div>
+          <ul>
+            {legend.map((item) => (
+              <li key={item.id}>
+                <span className="canvas-legend-swatch" style={{ background: item.color }} />
+                <span className="canvas-legend-name" title={item.name}>{item.name}</span>
+                <span className="canvas-legend-count">{item.count}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   )
 }

@@ -25,6 +25,20 @@ if [ -f "$ROOT/.env" ]; then
   set +a
 fi
 
+# 与 user_services.sh 保持一致：存在独立 Mem0 环境时优先用它，否则 start_api
+# 会回退到不含 mem0 的 worker 环境，长期记忆会静默降级为空。
+# 主工作区没有 venv 时，兼容复用同仓库旧检出里的 .venv-mem0。
+if [ -z "${API_PY:-}" ]; then
+  for candidate in \
+    "$ROOT/.venv-mem0/bin/python" \
+    "$ROOT/../Annotate_ag/.venv-mem0/bin/python"; do
+    if [ -x "$candidate" ]; then
+      export API_PY="$candidate"
+      break
+    fi
+  done
+fi
+
 API_PORT="${API_PORT:-8010}"
 WORKER_PORT="${WORKER_PORT:-9101}"
 VISION_PORT="${VISION_PORT:-9102}"
@@ -41,6 +55,65 @@ is_running() {
   local pid
   pid="$(cat "$pidfile" 2>/dev/null || true)"
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+# ---- 端口归属判断 ----
+# 只凭 curl 判断“前端已在运行”会误把另一个工作区的旧 Vite 当成自己的，
+# 结果就是这个工作区改了代码、浏览器里却还是旧页面。这里按监听 PID 的
+# cwd / 命令行确认归属；只清理同仓库的 Vite，未知进程绝不误杀。
+port_listener_pid() {
+  local port="$1"
+  ss -lntp 2>/dev/null \
+    | grep -F "127.0.0.1:$port " \
+    | sed -n 's/.*pid=\([0-9]\+\).*/\1/p' \
+    | head -n1
+}
+
+pid_cwd() {
+  [ -n "${1:-}" ] && readlink -f "/proc/$1/cwd" 2>/dev/null || true
+}
+
+pid_cmdline() {
+  [ -n "${1:-}" ] && tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true
+}
+
+is_vite_pid() {
+  local pid="$1"
+  [ -n "$pid" ] && pid_cmdline "$pid" | grep -q "vite"
+}
+
+is_local_vite() {
+  local pid="$1"
+  is_vite_pid "$pid" || return 1
+  [ "$(pid_cwd "$pid")" = "$(readlink -f "$ROOT/frontend")" ]
+}
+
+is_repo_vite() {
+  local pid="$1"
+  is_vite_pid "$pid" || return 1
+  local cwd parent
+  cwd="$(pid_cwd "$pid")"
+  parent="$(dirname "$ROOT")"
+  [ -n "$cwd" ] || return 1
+  case "$cwd" in
+    "$(readlink -f "$ROOT/frontend")") return 0 ;;
+    "$parent"/Annotate_ag*/frontend) return 0 ;;
+  esac
+  return 1
+}
+
+stop_pid() {
+  local pid="$1" name="${2:-进程}"
+  echo "    · 停止 $name（pid $pid）"
+  kill "$pid" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.15
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "    · $name 未退出，强制结束"
+    kill -9 "$pid" 2>/dev/null || true
+  fi
 }
 
 wait_http() {
@@ -107,18 +180,54 @@ start_vision() {
 
 start_web() {
   if is_running "$WEB_PID"; then
-    echo "  · 前端已在运行（pid $(cat "$WEB_PID")）"
-    return 0
+    local existing
+    existing="$(cat "$WEB_PID")"
+    if is_local_vite "$existing" && [ "$(port_listener_pid "$WEB_PORT")" = "$existing" ]; then
+      echo "  · 前端已在运行（pid $existing）"
+      return 0
+    fi
+    # pidfile 里是一个已经退出或被复用的进程，不能拿它当依据
+    rm -f "$WEB_PID"
   fi
+
   if curl -sf --max-time 1 "http://127.0.0.1:$WEB_PORT/" >/dev/null 2>&1; then
-    echo "  · 前端已在运行（端口 $WEB_PORT，未记录 PID）"
-    return 0
+    local owner owner_cwd
+    owner="$(port_listener_pid "$WEB_PORT")"
+    owner_cwd="$(pid_cwd "$owner")"
+    if is_local_vite "$owner"; then
+      echo "  · 前端已在运行（端口 $WEB_PORT，pid $owner）"
+      echo "$owner" > "$WEB_PID"
+      return 0
+    fi
+    if is_repo_vite "$owner"; then
+      # 同一个仓库的另一个工作区（例如 practice/u1）的旧 dev server。
+      # 保留它只会让用户继续看到旧代码，所以按约定停掉并让当前工作区接管端口。
+      echo "  · 端口 $WEB_PORT 被旧前端占用：${owner_cwd:-未知目录}（pid $owner）"
+      echo "    停止旧前端，启动当前工作区前端"
+      stop_pid "$owner" "旧前端"
+      for _ in $(seq 1 20); do
+        [ -z "$(port_listener_pid "$WEB_PORT")" ] && break
+        sleep 0.15
+      done
+      if [ -n "$(port_listener_pid "$WEB_PORT")" ]; then
+        echo "  ✗ 端口 $WEB_PORT 仍被占用，无法启动当前前端"
+        return 1
+      fi
+    else
+      echo "  ✗ 端口 $WEB_PORT 被非 Vite 进程占用（pid ${owner:-未知}）"
+      [ -n "$owner" ] && echo "    $(pid_cmdline "$owner")"
+      echo "    请先停止该进程，或改用：WEB_PORT=5174 $0"
+      return 1
+    fi
   fi
+
   if [ ! -x "$ROOT/frontend/node_modules/.bin/vite" ]; then
     echo "  ✗ 找不到 frontend/node_modules，请先执行：cd frontend && npm install"
     return 1
   fi
-  nohup bash -c "cd '$ROOT/frontend' && exec '$ROOT/frontend/node_modules/.bin/vite' --host 127.0.0.1 --port $WEB_PORT" \
+  # --strictPort：端口没释放时直接失败，不再让 Vite 悄悄换端口，
+  # 否则脚本打印的 URL 和用户实际打开的页面可能不是同一个。
+  nohup bash -c "cd '$ROOT/frontend' && exec '$ROOT/frontend/node_modules/.bin/vite' --host 127.0.0.1 --port $WEB_PORT --strictPort" \
     > "$LOG/web.log" 2>&1 &
   echo $! > "$WEB_PID"
 }
@@ -164,7 +273,17 @@ status() {
     echo "  ✗ Vision   未响应 (:$VISION_PORT)"; ok=1
   fi
   if curl -sf --max-time 2 "http://127.0.0.1:$WEB_PORT/" >/dev/null 2>&1; then
-    echo "  ✓ 前端     http://127.0.0.1:$WEB_PORT"
+    local web_pid
+    web_pid="$(port_listener_pid "$WEB_PORT")"
+    if is_local_vite "$web_pid"; then
+      echo "  ✓ 前端     http://127.0.0.1:$WEB_PORT（pid $web_pid）"
+    elif [ -n "$web_pid" ]; then
+      echo "  ! 前端     http://127.0.0.1:$WEB_PORT（外部进程 pid $web_pid：$(pid_cwd "$web_pid")）"
+      ok=1
+    else
+      echo "  ! 前端     http://127.0.0.1:$WEB_PORT（未记录 PID）"
+      ok=1
+    fi
   else
     echo "  ✗ 前端     未响应 (:$WEB_PORT)"; ok=1
   fi

@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import threading
 import uuid
@@ -16,6 +17,8 @@ from typing import Any, Iterable, Sequence
 
 from .. import db
 from ..utils import rle as rle_utils
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- #
 # 每图 mask 文件锁
@@ -311,6 +314,28 @@ def image_status_counts(project_id: str) -> dict[str, int]:
         (project_id,),
     )
     return {r["status"]: r["n"] for r in rows}
+
+
+def image_coverage(project_id: str) -> dict[str, int]:
+    """项目图片进度：总数 / 已处理 / 有标注。
+
+    不能用 status 直接加总：
+    - `imported`、`empty` 都是处理过的状态，旧前端只加了 auto/manual/verified；
+    - 导入批次会给没有标签的图也写 `imported`，而 `empty` 图也可能有历史标注。
+    所以「有标注」必须从 annotation 表按 image 去重统计。
+    """
+    total = count_images(project_id)
+    unlabeled = int(db.query_scalar(
+        "SELECT COUNT(*) FROM image WHERE project_id = ? AND status = 'unlabeled'",
+        (project_id,), default=0,
+    ))
+    annotated = int(db.query_scalar(
+        "SELECT COUNT(DISTINCT a.image_id) FROM annotation a "
+        "JOIN image i ON i.id = a.image_id "
+        "WHERE i.project_id = ? AND a.deleted_at IS NULL",
+        (project_id,), default=0,
+    ))
+    return {"total": total, "processed": total - unlabeled, "annotated": annotated}
 
 
 def set_image_status(image_id: int, status: str) -> None:
@@ -771,7 +796,8 @@ def read_masks(project_id: str, image_id: int) -> list[dict]:
         return []
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except Exception as exc:  # noqa: BLE001 - 坏 mask 文件不应让整图标注接口 500
+        logger.warning("读取 mask 文件失败 %s: %s", path, exc)
         return []
 
 

@@ -10,7 +10,7 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'reac
 import { api, errorText } from '../api/client'
 import type { ClassLabel, ImageRow, Project, Task } from '../api/types'
 import AgentPanel from '../components/AgentPanel'
-import AnnotationCanvas from '../components/Canvas/AnnotationCanvas'
+import WorkspaceSplitCanvas from '../components/Canvas/WorkspaceSplitCanvas'
 import ImportDialog from '../components/ImportDialog'
 import ErrorBoundary from '../components/ErrorBoundary'
 import ImageGrid from '../components/ImageGrid'
@@ -108,6 +108,9 @@ export default function WorkspacePage() {
   const setProjectId = useEditor((s) => s.setProject)
   const setClassesInStore = useEditor((s) => s.setClasses)
   const dirty = useEditor((s) => s.dirty)
+  const editorLoading = useEditor((s) => s.loading)
+  const editorError = useEditor((s) => s.error)
+  const annotationCount = useEditor((s) => s.annotations.length)
 
   const searchTimer = useRef<number | null>(null)
 
@@ -222,8 +225,8 @@ export default function WorkspacePage() {
     setStatusFilter('')
     setSearch('')
     prefetchImage(api.imageFileUrl(focusId))
-    void loadImage(focusId)
-  }, [focusId, loadImage])
+    void loadImage(focusId, images.find((i) => i.id === focusId))
+  }, [focusId, images, loadImage])
 
   // 从复核页返回时不要保留上一页的滚动位置
   useEffect(() => {
@@ -357,7 +360,8 @@ export default function WorkspacePage() {
   // ---- 切图：自动保存当前修改，失败则不切换 ----
   const pick = useCallback(
     async (id: number) => {
-      if (id === imageId) return
+      // 同一张图加载失败后，再点一次应该是重试，而不是被提前 return 吃掉
+      if (id === imageId && !useEditor.getState().error) return
       // 先把目标图放进缓存，和「保存当前图」并行；大图切起来会明显更快
       prefetchImage(api.imageFileUrl(id))
       if (dirty) {
@@ -369,10 +373,17 @@ export default function WorkspacePage() {
         }
       }
       setViewerUrl(null)
-      await loadImage(id)
+      // 带上图库行：store 会立刻切换底图元信息、开始下载新图，
+      // 不必等 annotations 接口回来才换图。
+      await loadImage(id, images.find((i) => i.id === id))
     },
-    [dirty, imageId, loadImage],
+    [dirty, imageId, images, loadImage],
   )
+
+  const retryAnnotations = useCallback(() => {
+    if (imageId == null) return
+    void loadImage(imageId, images.find((i) => i.id === imageId))
+  }, [imageId, images, loadImage])
 
   // 预取当前图片前后各两张：←/→ 连续切图时基本是秒开
   useEffect(() => {
@@ -450,11 +461,9 @@ export default function WorkspacePage() {
             className="btn-primary"
             to={`/p/${projectId}/review${imageId ? `?image=${imageId}` : ''}`}
             onClick={guardLeave}
+            title={imageId ? '直接编辑当前图片，不需要先在复核队列里' : '打开复核队列'}
           >
-            编辑此图
-          </Link>
-          <Link className="btn-ghost" to={`/p/${projectId}/review`} onClick={guardLeave}>
-            复核队列{reviewCount > 0 ? ` (${reviewCount})` : ''}
+            {imageId ? '编辑当前图' : `复核队列${reviewCount > 0 ? ` (${reviewCount})` : ''}`}
           </Link>
           <Link className="btn-ghost" to={`/p/${projectId}/export`} onClick={guardLeave}>
             导出数据集
@@ -600,8 +609,37 @@ export default function WorkspacePage() {
 
         <main className="col-center">
           <ErrorBoundary label="画布">
-            <AnnotationCanvas readOnly />
+            <WorkspaceSplitCanvas />
           </ErrorBoundary>
+          {imageId != null && (editorLoading || (editorError && annotationCount === 0)) && (
+            <div className={`canvas-status${editorError ? ' err' : ''}`} role="status">
+              {editorError ? (
+                <>
+                  <span className="ellipsis" title={editorError}>
+                    标注加载失败：{editorError}
+                  </span>
+                  <button type="button" className="btn-ghost tiny" onClick={retryAnnotations}>
+                    重试
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="spinner" />
+                  标注加载中…
+                </>
+              )}
+            </div>
+          )}
+          {imageId != null && (
+            <Link
+              className="canvas-edit-fab"
+              to={`/p/${projectId}/review?image=${imageId}`}
+              onClick={guardLeave}
+              title="直接编辑当前图片，不需要先在复核队列里"
+            >
+              编辑此图
+            </Link>
+          )}
           {viewerUrl && (
             <SheetViewer url={viewerUrl} onClose={() => setViewerUrl(null)} />
           )}

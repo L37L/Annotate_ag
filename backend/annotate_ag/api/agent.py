@@ -64,6 +64,19 @@ def get_session(session_id: str) -> dict:
     }
 
 
+@router.post("/agent/warmup")
+def agent_warmup() -> dict:
+    """后台预热 SAM3 / VLM / Mem0。
+
+    前端打开 Agent 面板时调用；接口立即返回，加载进度写日志，不阻塞对话。
+    重复调用是安全的：同一时刻只跑一个预热线程。
+    """
+    from ..services.warmup import warm_async, warm_status
+
+    warm_async()
+    return {"ok": True, **warm_status()}
+
+
 @router.get("/agent/health")
 def agent_health() -> dict:
     """Agent 依赖的外部服务状态，前端启动时探一次。

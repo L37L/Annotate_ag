@@ -142,6 +142,10 @@ verify:
 # 这些是全局保守默认值；每个任务的 confidence/tiling 由该任务自己的
 # probe 统计决定。要调整默认值，请用与 regression_v1 不重叠的校准集。
 agent:
+  # API 启动时后台预热 SAM3 / VLM / Mem0，避免首次会话把 1~2 分钟花在
+  # 模型冷加载上。共享 GPU 上不希望常驻显存时设为 false；前端打开 Agent
+  # 面板仍会触发一次后台预热（/api/agent/warmup）。
+  warmup_on_startup: true
   plan_policy:
     min_zero_gain: 0.10          # tiling 至少要把零检出率改善这么多
     max_det_inflation: 2.0       # tiling 后检出数最多膨胀的倍数

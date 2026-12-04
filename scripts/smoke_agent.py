@@ -215,6 +215,30 @@ def main() -> int:
         check("返回了取消说明", "取消" in r2.reply or not r2.paused, r2.reply[:40])
 
         # ------------------------------------------------------------ #
+        print("\n[7b] 计划卡片「其他」→ 不建任务，意见回灌模型")
+        sid = repo.create_session(pid, "其他意见")["id"]
+        p = ScriptedProvider([
+            tool_call("folder_stats", {"path": args.folder}, "c1"),
+            tool_call("create_task",
+                      {"prompt": "person", "class_name": "行人", "limit": 2}, "c2"),
+        ])
+        AgentLoop(sid, provider=p).send("标两张")
+        n_before = len(repo.list_tasks(pid, limit=999))
+        feedback = "阈值太高了，改到 0.50 再探测一次"
+        p2 = ScriptedProvider([text("好的，我按 0.50 重新探测。")])
+        r2 = AgentLoop(sid, provider=p2).confirm(approved=False, answer=feedback)
+        n_after = len(repo.list_tasks(pid, limit=999))
+        check("自由意见不建任务", n_after == n_before, f"{n_before} -> {n_after}")
+        seen = messages_of(0, p2)
+        tm = tool_messages(seen)
+        check("自由意见进入工具结果",
+              any("user_feedback" in m.get("content", "") for m in tm),
+              tm[0].get("content", "")[:80] if tm else "无")
+        check("自由意见作为用户消息回灌",
+              any(m.get("role") == "user" and feedback in m.get("content", "")
+                  for m in seen))
+
+        # ------------------------------------------------------------ #
         print("\n[8] ask_human 挂起 → 作答 → 继续")
         sid = repo.create_session(pid, "提问流程")["id"]
         p = ScriptedProvider([

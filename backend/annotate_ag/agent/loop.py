@@ -29,7 +29,7 @@ from ..services.memory import (
     BaseMemory,
     MemoryItem,
     format_memory_context,
-    get_memory,
+    get_memory_if_ready,
     memory_user_id,
 )
 from .llm import LLMError, LLMProvider, get_provider
@@ -152,14 +152,33 @@ class AgentLoop:
         if not action and pending.get("awaiting_human"):
             action = "ask_human"
 
-        if action == "create_task":
+        feedback = (answer or "").strip()
+
+        # 确认卡片上的「其他」：用户没有点确认，而是补充了自己的意见。
+        # 这不能当成批准执行（否则会在用户想改参数时直接建任务/删除），
+        # 把意见回灌给模型，让它调整方案后重新出卡片。
+        if feedback and action != "ask_human":
+            result = {
+                "ok": True,
+                "cancelled": True,
+                "user_feedback": feedback,
+                "note": (
+                    "用户没有确认这个动作，而是提出了补充意见。"
+                    "请按意见调整方案（必要时重新 probe）；"
+                    "如果要建任务或删除，必须重新生成确认卡片，不要声称已经执行。"
+                ),
+            }
+            # 卡片上改过的提示词/阈值/张数也一并交给模型，避免用户改完再放弃。
+            if spec:
+                result["user_spec"] = spec
+        elif action == "create_task":
             result = self._resolve_create_task(
                 approved, spec or pending.get("spec") or {}, pending,
             )
         elif action == "delete_annotations":
             result = self._resolve_delete_annotations(approved, pending)
         elif action == "ask_human":
-            result = {"ok": True, "answer": answer or ("用户未作答" if not answer else answer)}
+            result = {"ok": True, "answer": answer or "用户未作答"}
         else:
             result = {"ok": False, "error": f"未知的待确认动作：{action!r}"}
 
@@ -168,6 +187,10 @@ class AgentLoop:
         repo.append_message(self.session_id, "tool",
                             content=json.dumps(result, ensure_ascii=False),
                             tool_call_id=call_id, name=action or "confirm")
+        # 自由回答/意见也在界面上显示成用户消息，刷新后不会丢；
+        # 放在 tool 消息之后，保持 OpenAI 工具调用链完整。
+        if feedback:
+            repo.append_message(self.session_id, "user", feedback)
         repo.update_session(self.session_id, state="active", pending=None)
         clear_cancel(self.session_id)
 
@@ -209,9 +232,14 @@ class AgentLoop:
     def _memory_user_id(self) -> str:
         return memory_user_id(self.project_id)
 
-    def _memory_backend(self) -> BaseMemory:
+    def _memory_backend(self) -> BaseMemory | None:
+        """只取已经初始化好的记忆后端；预热未完成时返回 None。
+
+        以前这里直接 ``get_memory()``，会在首次消息上阻塞 ~30 秒等 Mem0
+        加载 embedding——这是「第一次 Agent 会话特别慢」的隐藏原因之一。
+        """
         if self.memory is None:
-            self.memory = get_memory()
+            self.memory = get_memory_if_ready()
         return self.memory
 
     def _recall(self, query: str) -> list[MemoryItem]:
@@ -220,7 +248,7 @@ class AgentLoop:
             return []
         try:
             memory = self._memory_backend()
-            if not memory.available:
+            if memory is None or not memory.available:
                 return []
             limit = int(get_config().get("memory.top_k", 5))
             return memory.search(query, user_id=self._memory_user_id, limit=limit)
@@ -236,7 +264,7 @@ class AgentLoop:
             return
         try:
             memory = self._memory_backend()
-            if not memory.available:
+            if memory is None or not memory.available:
                 return
         except Exception:  # noqa: BLE001
             return

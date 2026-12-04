@@ -79,19 +79,28 @@ export default function ExportPage() {
     setError('')
     setQualityNote('')
     try {
-      // 导出前自动做一次重复/嵌套检查；检查失败不阻断导出。
+      // 导出前自动做一次重复标注检查；检查失败不阻断导出。
       try {
         const q = await api.analyzeAnnotations(projectId, { limit_images: 500 })
         if (q.duplicate_groups > 0) {
           const ok = window.confirm(
-            `导出前抽样检查发现 ${q.duplicate_groups} 组重复/嵌套标注，` +
-              `约 ${q.removable} 条可清理。\n\n` +
-              '建议先回复核队列确认。仍然继续导出吗？',
+            `导出前检查发现 ${q.duplicate_groups} 组重复标注，` +
+              `约 ${q.removable} 条可以清理。\n\n` +
+              '建议先在「检查重复标注」里预览并处理，再导出。仍然继续导出吗？',
           )
           if (!ok) return
+        }
+        const hasIssues =
+          q.duplicate_groups > 0 ||
+          q.quality.border_touching > 0 ||
+          q.quality.tiny > 0 ||
+          q.quality.low_confidence > 0
+        if (hasIssues) {
           setQualityNote(
-            `导出前检查：${q.duplicate_groups} 组重复/嵌套，约 ${q.removable} 条可清理。` +
-              `（${q.recommendation}）`,
+            q.duplicate_groups > 0
+              ? `导出前检查：${q.duplicate_groups} 组重复标注，` +
+                  `约 ${q.removable} 条可以清理。${q.recommendation}`
+              : `导出前检查：${q.recommendation}`,
           )
         }
       } catch {

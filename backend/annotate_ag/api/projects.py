@@ -236,6 +236,7 @@ def list_projects() -> dict:
     projects = repo.list_projects()
     for p in projects:
         p["image_counts"] = repo.image_status_counts(p["id"])
+        p["coverage"] = repo.image_coverage(p["id"])
         p["classes"] = repo.list_classes(p["id"])
     return {"projects": projects}
 
@@ -291,6 +292,7 @@ def get_project(project_id: str) -> dict:
         raise HTTPException(status_code=404, detail="项目不存在")
     p["classes"] = repo.list_classes(project_id)
     p["image_counts"] = repo.image_status_counts(project_id)
+    p["coverage"] = repo.image_coverage(project_id)
     p["review_counts"] = repo.review_counts(project_id)
     return {"project": p}
 

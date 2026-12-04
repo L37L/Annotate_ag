@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..schemas import TaskSpec
 from ..services import comparison, comparison_store, repository as repo
 from ..services.tasks import TaskError
+from .http import gzip_json_response
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -97,12 +98,14 @@ def list_images(comparison_id: str, only_pending: bool = False,
 
 
 @router.get("/comparisons/{comparison_id}/images/{image_id}")
-def image_detail(comparison_id: str, image_id: int) -> dict:
+def image_detail(comparison_id: str, image_id: int, request: Request):
     try:
-        return comparison.image_detail(comparison_id, image_id)
+        payload = comparison.image_detail(comparison_id, image_id)
     except Exception as exc:  # noqa: BLE001
         _raise(exc)
         raise  # unreachable
+    # mask RLE 很大，按 Accept-Encoding 压缩；图片本身不走这里
+    return gzip_json_response(request, payload)
 
 
 @router.post("/comparisons/{comparison_id}/items/{item_id}/resolve")

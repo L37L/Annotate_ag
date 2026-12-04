@@ -33,6 +33,8 @@ export interface Project {
   updated_at: number
   classes?: ClassLabel[]
   image_counts?: Record<string, number>
+  /** 项目进度：total / processed（非 unlabeled）/ annotated（至少一条有效标注） */
+  coverage?: { total: number; processed: number; annotated: number }
   review_counts?: Record<string, number>
 }
 

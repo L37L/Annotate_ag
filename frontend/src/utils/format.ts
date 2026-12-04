@@ -26,8 +26,8 @@ export function formatTime(ts: number | null | undefined): string {
 
 /** 按类别名给一个稳定的颜色（同名永远同色，便于在网格里辨认）。 */
 const PALETTE = [
-  '#22d3ee', '#f97316', '#a78bfa', '#4ade80', '#f472b6',
-  '#facc15', '#38bdf8', '#fb7185', '#34d399', '#c084fc',
+  '#0891b2', '#ea580c', '#7c3aed', '#16a34a', '#db2777',
+  '#ca8a04', '#0284c7', '#e11d48', '#059669', '#9333ea',
 ]
 
 export function colorForName(name: string): string {
@@ -38,13 +38,13 @@ export function colorForName(name: string): string {
 
 /** 状态徽标的中文名与颜色。 */
 export const STATUS_META: Record<string, { label: string; color: string }> = {
-  unlabeled: { label: '未标注', color: '#6b7280' },
-  auto: { label: '自动', color: '#38bdf8' },
-  manual: { label: '已改', color: '#a78bfa' },
-  verified: { label: '已确认', color: '#4ade80' },
-  needs_review: { label: '待复核', color: '#fbbf24' },
-  empty: { label: '无检出', color: '#52525b' },
-  imported: { label: '导入', color: '#22d3ee' },
+  unlabeled: { label: '未标注', color: '#64748b' },
+  auto: { label: '自动', color: '#0284c7' },
+  manual: { label: '已改', color: '#7c3aed' },
+  verified: { label: '已确认', color: '#16a34a' },
+  needs_review: { label: '待复核', color: '#d97706' },
+  empty: { label: '无检出', color: '#475569' },
+  imported: { label: '导入', color: '#0891b2' },
 }
 
 export function statusMeta(status: string): { label: string; color: string } {

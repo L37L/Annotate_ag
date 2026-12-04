@@ -40,40 +40,135 @@ export function decodeRleMask(rle: Rle): DecodedMask {
   return { width, height, data }
 }
 
+/** 裁剪后的 mask canvas：绘制到画布的 (x, y)，尺寸为 width×height。 */
+export interface MaskCanvas {
+  canvas: HTMLCanvasElement
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/** mask 外接框（half-open：x1/y1 不含），无像素时返回 null。 */
+function maskBounds(rle: Rle): [number, number, number, number] | null {
+  const [height, width] = rle.size
+  if (!(width > 0) || !(height > 0)) return null
+  const total = width * height
+  let pos = 0
+  let value = 0
+  let minX = width
+  let minY = height
+  let maxX = -1
+  let maxY = -1
+
+  for (const run of rle.counts) {
+    const len = Math.max(0, Math.min(run, total - pos))
+    if (value === 1 && len > 0) {
+      const end = pos + len
+      let cur = pos
+      // 按列遍历（Fortran 序），只迭代 run 覆盖到的列，不逐像素算除法。
+      while (cur < end) {
+        const x = Math.floor(cur / height)
+        const y0 = cur - x * height
+        const y1 = Math.min(end - x * height, height)
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y0 < minY) minY = y0
+        if (y1 - 1 > maxY) maxY = y1 - 1
+        cur = x * height + y1
+      }
+    }
+    pos += run
+    value ^= 1
+    if (pos >= total) break
+  }
+
+  return maxX >= 0 ? [minX, minY, maxX + 1, maxY + 1] : null
+}
+
+/** mask 边缘留 1px，避免浮点缩放时轮廓被裁掉。 */
+const MASK_PADDING = 1
+
 /**
  * 把 mask 画到离屏 canvas 上，供 Konva.Image 使用。
  *
- * 直接在 Konva 里画几万个矩形是不现实的；先合成到一张 canvas 再作为图像绘制，
- * 是这类标注工具的常规做法，缩放平移都靠 Konva 处理。
+ * 只分配 mask **自身外接框** 大小的 canvas，而不是整张图：
+ * 1920×1080 图里一条 100×100 的小目标，原来要创建 8MB ImageData、
+ * 写入 200 万像素；现在只要 100×100，切图时不会再被几十条 mask 卡住。
+ * 返回值带 x/y，Konva 按原图坐标贴回去即可。
  */
 export function maskToCanvas(
   rle: Rle,
   color: string,
   alpha = 0.38,
-): HTMLCanvasElement {
-  const { width, height, data } = decodeRleMask(rle)
+): MaskCanvas {
+  const [height, width] = rle.size
+  const bounds = maskBounds(rle)
+  if (!bounds) {
+    const empty = document.createElement('canvas')
+    empty.width = 1
+    empty.height = 1
+    return { canvas: empty, x: 0, y: 0, width: 0, height: 0 }
+  }
+
+  const [x0, y0, x1, y1] = [
+    Math.max(0, bounds[0] - MASK_PADDING),
+    Math.max(0, bounds[1] - MASK_PADDING),
+    Math.min(width, bounds[2] + MASK_PADDING),
+    Math.min(height, bounds[3] + MASK_PADDING),
+  ]
+  const cropW = x1 - x0
+  const cropH = y1 - y0
   const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
+  canvas.width = cropW
+  canvas.height = cropH
 
   const ctx = canvas.getContext('2d')
-  if (!ctx) return canvas
+  if (!ctx) return { canvas, x: x0, y: y0, width: cropW, height: cropH }
 
   const rgb = hexToRgb(color)
-  const img = ctx.createImageData(width, height)
+  const img = ctx.createImageData(cropW, cropH)
   const px = img.data
+  const a = Math.round(alpha * 255)
+  const total = width * height
 
-  for (let i = 0; i < data.length; i++) {
-    if (data[i] === 1) {
-      const o = i * 4
-      px[o] = rgb[0]
-      px[o + 1] = rgb[1]
-      px[o + 2] = rgb[2]
-      px[o + 3] = Math.round(alpha * 255)
+  let pos = 0
+  let value = 0
+  for (const run of rle.counts) {
+    const len = Math.max(0, Math.min(run, total - pos))
+    if (value === 1 && len > 0) {
+      const end = pos + len
+      let cur = pos
+      // 同样按列遍历；只写外接框内的行，外接框外的像素完全不碰。
+      while (cur < end) {
+        const x = Math.floor(cur / height)
+        const yStart = cur - x * height
+        const yEnd = Math.min(end - x * height, height)
+        if (x >= x0 && x < x1) {
+          const yy0 = Math.max(yStart, y0)
+          const yy1 = Math.min(yEnd, y1)
+          if (yy0 < yy1) {
+            let o = ((yy0 - y0) * cropW + (x - x0)) * 4
+            const stride = cropW * 4
+            for (let yy = yy0; yy < yy1; yy++) {
+              px[o] = rgb[0]
+              px[o + 1] = rgb[1]
+              px[o + 2] = rgb[2]
+              px[o + 3] = a
+              o += stride
+            }
+          }
+        }
+        cur = x * height + yEnd
+      }
     }
+    pos += run
+    value ^= 1
+    if (pos >= total) break
   }
+
   ctx.putImageData(img, 0, 0)
-  return canvas
+  return { canvas, x: x0, y: y0, width: cropW, height: cropH }
 }
 
 export function hexToRgb(hex: string): [number, number, number] {

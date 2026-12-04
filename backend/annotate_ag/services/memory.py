@@ -352,6 +352,16 @@ def get_memory(cfg: Config | None = None) -> BaseMemory:
         return _MEMORY
 
 
+def get_memory_if_ready() -> BaseMemory | None:
+    """不等待初始化：预热线程还在构建 Mem0 时返回 None。
+
+    ``build_memory`` 要加载本地 embedding，首次约 30 秒，并且 ``get_memory``
+    会一直持锁。首条消息不应为此排队——拿不到就跳过本轮记忆，预热完成后
+    后续轮次自然恢复。
+    """
+    return _MEMORY
+
+
 def reset_memory_singleton() -> None:
     """测试用：下次 get_memory() 重新按配置构造。"""
     global _MEMORY

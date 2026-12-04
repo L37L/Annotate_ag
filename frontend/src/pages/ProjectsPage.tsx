@@ -111,9 +111,16 @@ export default function ProjectsPage() {
         <div className="project-grid">
           {projects.map((p) => {
             const counts = p.image_counts ?? {}
-            const total = Object.values(counts).reduce((a, b) => a + b, 0)
-            const annotated = (counts.auto ?? 0) + (counts.manual ?? 0) + (counts.verified ?? 0)
-            const pct = total ? Math.round((annotated / total) * 100) : 0
+            const total = p.coverage?.total
+              ?? Object.values(counts).reduce((a, b) => a + b, 0)
+            // 已处理 = 不是 unlabeled（empty/imported 都是跑过或导入过的状态）；
+            // 有标注从 annotation 表统计，不能用 status 加总代替。
+            const processed = p.coverage?.processed
+              ?? Math.max(0, total - (counts.unlabeled ?? 0))
+            const annotated = p.coverage?.annotated
+              ?? (counts.auto ?? 0) + (counts.manual ?? 0) + (counts.verified ?? 0)
+                + (counts.imported ?? 0)
+            const pct = total ? Math.round((processed / total) * 100) : 0
             const busy = busyId === p.id
             return (
               <div
@@ -138,7 +145,8 @@ export default function ProjectsPage() {
                     <div className="progress-fill" style={{ width: `${pct}%` }} />
                   </div>
                   <span className="small">
-                    {annotated}/{total} 张已标注（{pct}%）
+                    {processed}/{total} 张已处理（{pct}%）
+                    {annotated > 0 && ` · 有标注 ${annotated} 张`}
                   </span>
                 </div>
                 <div className="class-chips">

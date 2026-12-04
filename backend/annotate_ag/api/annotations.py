@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..services import repository as repo
+from .http import gzip_json_response
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -55,11 +56,12 @@ class PatchIn(BaseModel):
 
 
 @router.get("/images/{image_id}/annotations")
-def get_annotations(image_id: int) -> dict:
+def get_annotations(image_id: int, request: Request):
     """取一张图的所有标注。
 
     同时把 mask 的 RLE 一并返回：前端拿到后可以在 JS 里直接解码绘制，
     比每张 mask 单独请求一张 PNG 少很多往返。未压缩 RLE 解码只要几十行 JS。
+    RLE JSON 体积大但重复模式多，这里按 Accept-Encoding 做 gzip。
     """
     img = repo.get_image(image_id)
     if img is None:
@@ -75,14 +77,14 @@ def get_annotations(image_id: int) -> dict:
         a["class_name"] = c["name"] if c else "?"
         a["color"] = c["color"] if c else "#888888"
 
-    return {
+    return gzip_json_response(request, {
         "image": img,
         "annotations": anns,
         "masks": masks,
         "classes": list(classes.values()),
         # 保存时带回，用于检测「打开之后被任务/其他操作改过」
         "fingerprint": repo.annotations_fingerprint(image_id),
-    }
+    })
 
 
 @router.put("/images/{image_id}/annotations")

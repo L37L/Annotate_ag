@@ -12,6 +12,7 @@ import AnnotationCanvas from '../components/Canvas/AnnotationCanvas'
 import CompareCanvas from '../components/Canvas/CompareCanvas'
 import AnnotationList from '../components/AnnotationList'
 import ClassPanel from '../components/ClassPanel'
+import EditorToolbar from '../components/EditorToolbar'
 import { useEditor } from '../store/editorStore'
 import { prefetchImage } from '../utils/imageCache'
 
@@ -32,6 +33,44 @@ const STATE_LABEL: Record<string, string> = {
   kept_both: '两者都留',
   deleted_baseline: '已删原标注',
   ignored: '已忽略',
+}
+
+const QUEUE_KEY = 'annotate.review.showQueue'
+
+type InspectorTab = 'review' | 'edit'
+
+function readShowQueue(): boolean {
+  try {
+    const stored = window.localStorage.getItem(QUEUE_KEY)
+    if (stored != null) return stored === '1'
+  } catch {
+    /* localStorage 不可用时按窗口宽度决定 */
+  }
+  return window.innerWidth >= 1600
+}
+
+function basename(path: string): string {
+  const parts = path.split(/[\\/]/)
+  return parts[parts.length - 1] || path
+}
+
+/** `reason` 里可能由后端拼了 `；VLM...`，队列和原因卡片只展示前半句。 */
+function readableReason(reason: string): string {
+  return reason.split(/；VLM/)[0].replace(/\bprobe\b\s*/g, '抽样探测').trim()
+}
+
+/** 把 VLM 证据压成一句人话；不展示原始 signal 键值。 */
+function vlmSummary(signals: Record<string, unknown> | undefined): string {
+  if (!signals) return ''
+  const verdict = signals.vlm_verdict
+  if (verdict !== 'accept' && verdict !== 'reject' && verdict !== 'uncertain') return ''
+  const label = verdict === 'accept' ? '通过' : verdict === 'reject' ? '可疑' : '不确定'
+  const confidence = Number(signals.vlm_confidence)
+  const reason = typeof signals.vlm_reason === 'string' ? signals.vlm_reason.trim() : ''
+  const conf = Number.isFinite(confidence) && confidence > 0
+    ? `（${Math.round(confidence * 100)}%）`
+    : ''
+  return `AI 抽查：${label}${conf}${reason ? ` · ${reason}` : ''}`
 }
 
 function comparisonIdOf(item: ReviewItem | null): string {
@@ -71,14 +110,11 @@ function diffActions(item: ComparisonItemView): {
 }
 
 /**
- * 复核队列。
+ * 复核 / 编辑页。
  *
- * 普通项：A 接受 / I 忽略 / F 去修改。
- * 对比项（signals.kind='comparison'）：左栏变成两组只读标注叠加，
- * 右栏逐实例选择“采用新 / 保留原 / 两者都留”。
- *
- * 对比的逐实例决策直接在接口返回值上更新局部状态，不再每次重拉整页详情和
- * 500 条复核列表；「本图全部采用新」在后端是一个事务、一次 mask 写入。
+ * 三栏布局：左边待复核队列，中间画布，右边复核信息与标注属性。
+ * 普通项可直接编辑；对比项在对比未收尾前保持只读逐实例决策。
+ * 队列切换前会自动保存当前编辑；保存失败则不切换。
  */
 export default function ReviewPage() {
   const { projectId = '' } = useParams()
@@ -88,16 +124,19 @@ export default function ReviewPage() {
   const focusImageId = Number(searchParams.get('image') || '') || null
 
   const [items, setItems] = useState<ReviewItem[]>([])
-  const [counts, setCounts] = useState<Record<string, number>>({})
   const [directItem, setDirectItem] = useState<ReviewItem | null>(null)
   const [index, setIndex] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [showQueue, setShowQueue] = useState(readShowQueue)
+  const [tab, setTab] = useState<InspectorTab>('review')
 
   const [compare, setCompare] = useState<Comparison | null>(null)
   const [detail, setDetail] = useState<ComparisonImageDetail | null>(null)
   const [compareError, setCompareError] = useState('')
   const [compareBusy, setCompareBusy] = useState(false)
+  // 详情加载失败后重试：只增加这个计数，不重建整个页面
+  const [compareReload, setCompareReload] = useState(0)
   const [selectedItem, setSelectedItem] = useState<number | null>(null)
   const [showBaseline, setShowBaseline] = useState(true)
   const [showCandidate, setShowCandidate] = useState(true)
@@ -112,7 +151,6 @@ export default function ReviewPage() {
         projectId, 'pending', 500, comparisonFilter || undefined,
       )
       setItems(data.items)
-      setCounts(data.counts ?? {})
       setIndex(0)
       setError('')
     } catch (e) {
@@ -126,7 +164,7 @@ export default function ReviewPage() {
     void load()
   }, [load])
 
-  // ?image=<id>：从工作台「编辑此图」或 Agent 结果进入。
+  // ?image=<id>：从工作台「复核 / 编辑」或 Agent 结果进入。
   // 如果该图在待复核队列里就跳到该项；否则拉图片信息，进入直接编辑模式。
   useEffect(() => {
     if (!focusImageId) {
@@ -165,12 +203,34 @@ export default function ReviewPage() {
   const current = directItem ?? items[index] ?? null
   const currentComparisonId = comparisonIdOf(current)
   const activeComparisonId = currentComparisonId || retainedComparisonId
+  const comparisonMode = Boolean(currentComparisonId)
   const loadEditorImage = useEditor((s) => s.loadImage)
   const editorClasses = useEditor((s) => s.classes)
   const editorDirty = useEditor((s) => s.dirty)
   const saveEditor = useEditor((s) => s.save)
   const setEditorClasses = useEditor((s) => s.setClasses)
   const canEdit = Boolean(current && !currentComparisonId)
+  const isComparison = Boolean(detail)
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(QUEUE_KEY, showQueue ? '1' : '0')
+    } catch {
+      /* 隐私模式忽略 */
+    }
+  }, [showQueue])
+
+  // 队列很长时，键盘/按钮切到下一项后让当前行保持在可视区域
+  useEffect(() => {
+    if (!showQueue) return
+    const row = document.querySelector<HTMLElement>('.review-queue .queue-row.active')
+    row?.scrollIntoView({ block: 'nearest' })
+  }, [current?.id, showQueue])
+
+  // 普通图片默认看编辑分页，对比项默认看复核分页；切图时重新判断。
+  useEffect(() => {
+    setTab(currentComparisonId ? 'review' : 'edit')
+  }, [current?.id, currentComparisonId])
 
   useEffect(() => {
     if (!editorDirty) return
@@ -182,8 +242,8 @@ export default function ReviewPage() {
     return () => window.removeEventListener('beforeunload', handler)
   }, [editorDirty])
 
-  // 普通复核项用 editorStore 拉 annotations + masks，再由只读 AnnotationCanvas
-  // 统一绘制；对比项走 CompareCanvas，不碰编辑 store。
+  // 普通复核项用 editorStore 拉 annotations + masks，再由 AnnotationCanvas 绘制；
+  // 对比项走 CompareCanvas，不碰编辑 store。
   useEffect(() => {
     if (!current || currentComparisonId) return
     void loadEditorImage(current.image_id)
@@ -260,7 +320,7 @@ export default function ReviewPage() {
         }
       })
     return () => { cancelled = true }
-  }, [current?.id, current?.image_id, currentComparisonId])
+  }, [current?.id, current?.image_id, currentComparisonId, compareReload])
 
   // 预取前后各一张复核图，←/→ 切换基本秒开
   useEffect(() => {
@@ -272,15 +332,58 @@ export default function ReviewPage() {
   const dropCurrentReview = useCallback(() => {
     if (!current) return
     if (current.id < 0) {
-      // 直接编辑模式没有复核项可收尾，保存后回到队列
-      setDirectItem(null)
-      if (focusImageId) nav(`/p/${projectId}/review`, { replace: true })
+      // 直接编辑模式没有复核项可收尾。保存后留在当前图，方便继续修改；
+      // 离开由顶栏「完成编辑」负责。
       return
     }
     setItems((prev) => prev.filter((i) => i.id !== current.id))
     setIndex((i) => Math.min(i, Math.max(0, items.length - 2)))
     setDetail(null)
+    // ?image=<id> 指向的就是刚保存/处理的这张图时，清掉参数；
+    // 否则 items 更新后 effect 会把它当成“不在队列里的图片”重新打开成直接编辑。
+    if (focusImageId && current.image_id === focusImageId) {
+      nav(`/p/${projectId}/review`, { replace: true })
+    }
   }, [current, items.length, focusImageId, nav, projectId])
+
+  /**
+   * 打开队列里的某一项。
+   *
+   * 先保存当前图；保存后当前 pending 项会被后端标为 fixed，
+   * 因此必须从列表移除后再按 **item id** 找目标。继续用旧下标会跳项。
+   */
+  const openItem = useCallback(async (target: ReviewItem) => {
+    if (current && target.id === current.id && !directItem) return
+
+    const wasDirty = useEditor.getState().dirty
+    if (wasDirty) {
+      const ok = await saveEditor(false)
+      if (!ok) {
+        setError(useEditor.getState().error || '保存失败，已取消切换')
+        return
+      }
+    }
+
+    const currentId = current?.id ?? null
+    let nextItems = items
+    if (wasDirty && currentId != null && currentId > 0) {
+      nextItems = items.filter((i) => i.id !== currentId)
+      setItems(nextItems)
+      setDetail(null)
+    }
+
+    const found = nextItems.findIndex((i) => i.id === target.id)
+    setIndex(found >= 0 ? found : Math.max(0, Math.min(index, nextItems.length - 1)))
+    setDirectItem(null)
+    if (focusImageId) nav(`/p/${projectId}/review`, { replace: true })
+  }, [
+    current, directItem, focusImageId, index, items, nav, projectId, saveEditor,
+  ])
+
+  const goTo = useCallback(async (nextIndex: number) => {
+    const target = items[nextIndex]
+    if (target) await openItem(target)
+  }, [items, openItem])
 
   const resolve = useCallback(
     async (state: 'accepted' | 'fixed' | 'ignored') => {
@@ -295,31 +398,12 @@ export default function ReviewPage() {
       try {
         const res = await api.resolveReview(current.id, state)
         dropCurrentReview()
-        setCounts(res.counts ?? {})
         if (res.comparison_view) setCompare(res.comparison_view)
       } catch (e) {
         setError(errorText(e))
       }
     },
     [current, dropCurrentReview, editorDirty, saveEditor],
-  )
-
-  /** 切队列前先把本图改完的标注保存；保存失败就不切，避免丢修改。 */
-  const goTo = useCallback(
-    async (next: number) => {
-      if (!current) return
-      if (editorDirty) {
-        const ok = await saveEditor(false)
-        if (!ok) {
-          setError(useEditor.getState().error || '保存失败，已取消切换')
-          return
-        }
-        // 保存后 replace_annotations 已把本项标成 fixed，从队列移除
-        dropCurrentReview()
-      }
-      setIndex(Math.max(0, Math.min(next, items.length - 1)))
-    },
-    [current, dropCurrentReview, editorDirty, items.length, saveEditor],
   )
 
   useEffect(() => {
@@ -333,23 +417,13 @@ export default function ReviewPage() {
         void goTo(index - 1)
       } else if (e.key === 'a' || e.key === 'A') void resolve('accepted')
       else if (e.key === 'i' || e.key === 'I') void resolve('ignored')
-      else if (e.key === 'f' || e.key === 'F') {
-        if (current && !currentComparisonId) {
-          setError('')
-          document.querySelector('.review-edit-panel')?.scrollIntoView({ block: 'nearest' })
-        }
-      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [
-    items.length, resolve, current, currentComparisonId, goTo, index,
-    finalizeAsk,
-  ])
+  }, [resolve, goTo, index, finalizeAsk])
 
-  const applyComparison = (comparison: Comparison, countsUpdate?: Record<string, number>) => {
+  const applyComparison = (comparison: Comparison) => {
     setCompare(comparison)
-    if (countsUpdate) setCounts(countsUpdate)
   }
 
   /** 用接口返回值更新本图剩余状态，不重新请求详情。 */
@@ -378,7 +452,7 @@ export default function ReviewPage() {
     setCompareError('')
     try {
       const resp = await api.resolveComparisonItem(cid, item.item_id, action)
-      applyComparison(resp.comparison, resp.counts)
+      applyComparison(resp.comparison)
       if (resp.pending === 0) {
         dropCurrentReview()
       } else {
@@ -405,7 +479,7 @@ export default function ReviewPage() {
     setCompareError('')
     try {
       const resp = await api.resolveComparisonImage(cid, current.image_id, action)
-      applyComparison(resp.comparison, resp.counts)
+      applyComparison(resp.comparison)
       if (resp.pending === 0) {
         dropCurrentReview()
       } else {
@@ -476,40 +550,115 @@ export default function ReviewPage() {
 
   const compareStats = detail?.comparison.stats ?? compare?.stats
   const diffItems = useMemo(() => detail?.items ?? [], [detail])
-  const isComparison = Boolean(detail)
   const comparisonClosed = compare?.state === 'closed'
+  const vlmNote = vlmSummary(current?.signals_json)
 
-  if (loading) return <div className="page empty-hint">加载中…</div>
+  if (loading) {
+    return (
+      <div className="review-page review-loading">
+        <span className="spinner" />
+        加载复核队列…
+      </div>
+    )
+  }
 
   return (
-    <div className="page">
-      <header className="page-head">
-        <div>
+    <div className="review-page">
+      <header className="review-topbar">
+        <div className="review-topbar-left">
           <Link
             to={`/p/${projectId}`}
-            className="muted"
+            className="review-back"
             onClick={(e) => {
               if (editorDirty && !window.confirm('当前图片有未保存的标注，离开会丢失。确定离开？')) {
                 e.preventDefault()
               }
             }}
           >
-            ← 返回工作台
+            ← 工作台
           </Link>
-          <h1>复核队列</h1>
-          <p className="muted small">
-            剩余 <strong>{items.length}</strong> 项 · 快捷键：A 接受 · I 忽略 · F 去修改 · ←/→ 切换
-            {comparisonFilter && <span className="chip">仅本次对比</span>}
-          </p>
+          <span className="review-title">复核 / 编辑</span>
+          <span className="chip">待复核 {items.length}</span>
+          {current && (
+            <span className="review-filename" title={current.rel_path}>
+              {basename(current.rel_path)}
+            </span>
+          )}
         </div>
-        <div className="review-head-actions">
-          <span className="chip">待复核 {counts.pending ?? items.length}</span>
-          <span className="chip">已接受 {counts.accepted ?? 0}</span>
-          <span className="chip">已修正 {counts.fixed ?? 0}</span>
-          <span className="chip">已忽略 {counts.ignored ?? 0}</span>
-          <button type="button" className="btn-ghost tiny" onClick={() => void load()}>
-            刷新
+
+        <div className="review-topbar-actions">
+          <button
+            type="button"
+            className="btn-ghost tiny"
+            onClick={() => setShowQueue((v) => !v)}
+            title={showQueue ? '收起待复核队列' : '展开待复核队列'}
+          >
+            {showQueue ? '收起队列' : '队列'}
           </button>
+          {current && current.id > 0 && (
+            <span className="queue-pos">
+              第 {index + 1} / {items.length} 项
+            </span>
+          )}
+          {canEdit && (
+            <span className={`save-state${editorDirty ? ' dirty' : ''}`}>
+              {editorDirty ? '未保存' : '已保存'}
+            </span>
+          )}
+          {current && current.id > 0 && (
+            <>
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={index === 0}
+                onClick={() => void goTo(index - 1)}
+                title="上一项（←）"
+              >
+                ←
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={index >= items.length - 1}
+                onClick={() => void goTo(index + 1)}
+                title="下一项（→）"
+              >
+                →
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => void resolve('accepted')}
+              >
+                {comparisonMode ? '全部保留原 (A)' : '接受 (A)'}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => void resolve('ignored')}
+              >
+                {comparisonMode ? '忽略本图 (I)' : '忽略 (I)'}
+              </button>
+            </>
+          )}
+          {current && current.id < 0 && (
+            <>
+              <span className="muted small">直接编辑模式 · 保存后不会离开</span>
+              <button
+                type="button"
+                className="btn-primary tiny"
+                onClick={() => {
+                  if (
+                    editorDirty
+                    && !window.confirm('当前图片有未保存的标注，离开会丢失。确定离开？')
+                  ) return
+                  nav(`/p/${projectId}`)
+                }}
+              >
+                完成编辑
+              </button>
+            </>
+          )}
         </div>
       </header>
 
@@ -550,242 +699,252 @@ export default function ReviewPage() {
         </div>
       )}
 
-      <details className="review-help">
-        <summary>复核队列是做什么的？</summary>
-        <ul>
-          <li>
-            系统会自动把「模型不太确定」的图挑进来：低置信目标、极小目标、
-            异常长宽比、零检出、概念存在性低等。每项的分数与原因都在右侧列出。
-          </li>
-          <li>
-            <strong>接受 (A)</strong>：保留自动标注，把这张图标记为「已确认」。
-            <strong>忽略 (I)</strong>：保留标注，但不再提示。
-          </li>
-          <li>
-            <strong>去修改 (F)</strong>：回到工作台直接打开这张图手工调整；
-            保存后该图的待复核项会自动标记为「已修正」。
-          </li>
-          <li>
-            对比项不一样：左侧同时显示原标注与新推理，右侧逐实例选择
-            “采用新 / 保留原 / 两者都留”，会修改标注本身。
-          </li>
-          <li>
-            点「完成对比」会收尾本次对比：未处理差异按你选择的策略处理，
-            候选数据删除，最终标注直接显示在工作台。
-          </li>
-        </ul>
-      </details>
+      {error && <div className="err review-error">{error}</div>}
 
-      {error && <div className="err">{error}</div>}
-      {compareError && <div className="err">{compareError}</div>}
+      <div className="review-body">
+        {showQueue && (
+          <aside className="review-queue">
+            <div className="review-queue-head">
+              <span>待复核</span>
+              <strong>{items.length}</strong>
+            </div>
+            <div className="review-queue-list">
+              {directItem && (
+                <button type="button" className="queue-row active">
+                  <img src={api.thumbnailUrl(directItem.image_id)} alt="" loading="lazy" />
+                  <span className="queue-text">
+                    <span className="queue-name" title={directItem.rel_path}>
+                      {basename(directItem.rel_path)}
+                    </span>
+                    <span className="queue-reason">当前图片 · 直接编辑</span>
+                  </span>
+                </button>
+              )}
+              {items.map((it, i) => (
+                <button
+                  type="button"
+                  key={it.id}
+                  className={`queue-row${current?.id === it.id ? ' active' : ''}`}
+                  onClick={() => void openItem(it)}
+                  title={`${readableReason(it.reason)} · ${it.rel_path}`}
+                >
+                  <img src={api.thumbnailUrl(it.image_id)} alt="" loading="lazy" />
+                  <span className="queue-text">
+                    <span className="queue-name">{basename(it.rel_path)}</span>
+                    <span className="queue-reason">{readableReason(it.reason) || '待复核'}</span>
+                  </span>
+                  <span className="queue-index">{i + 1}</span>
+                </button>
+              ))}
+              {items.length === 0 && !directItem && (
+                <div className="empty-hint small">队列已清空</div>
+              )}
+            </div>
+          </aside>
+        )}
 
-      {items.length === 0 && !directItem ? (
-        <div className="empty-hint">
-          队列已清空 🎉
-          {comparisonFilter && !comparisonClosed && (
-            <div className="muted small">本次对比没有待处理项；可在上方“完成对比”收尾。</div>
-          )}
-          {comparisonClosed && (
-            <div className="muted small">本次对比已完成，候选数据已清理，最终标注见工作台。</div>
-          )}
-        </div>
-      ) : (
-        <div className="review-layout">
-          <div className={`review-image${isComparison ? ' compare' : ' editor'}`}>
-            {isComparison && detail ? (
-              <CompareCanvas
-                imageUrl={api.imageFileUrl(current!.image_id)}
-                thumbUrl={api.thumbnailUrl(current!.image_id)}
-                width={current!.width}
-                height={current!.height}
-                items={diffItems}
-                selectedId={selectedItem}
-                showBaseline={showBaseline}
-                showCandidate={showCandidate}
-                baselineMasks={detail.baseline_masks}
-                candidateMasks={detail.candidate_masks}
-                stale={detail.stale}
-              />
-            ) : (
-              <div className="review-editor-shell">
-                <AnnotationCanvas readOnly={!canEdit} />
+        <main className="review-center">
+          {canEdit && <EditorToolbar onSaved={dropCurrentReview} />}
+          <div className="review-canvas-wrap">
+            {!current ? (
+              <div className="review-empty">
+                <h2>队列已清空 🎉</h2>
+                {comparisonFilter && !comparisonClosed && (
+                  <p className="muted small">本次对比没有待处理项；可在上方“完成对比”收尾。</p>
+                )}
+                {comparisonClosed && (
+                  <p className="muted small">本次对比已完成，候选数据已清理，最终标注见工作台。</p>
+                )}
               </div>
+            ) : comparisonMode ? (
+              <>
+                {/* 先显示底图：对比详情里的 mask 可能很大，不能等它回来才有画面 */}
+                <CompareCanvas
+                  imageUrl={api.imageFileUrl(current.image_id)}
+                  thumbUrl={api.thumbnailUrl(current.image_id)}
+                  width={current.width}
+                  height={current.height}
+                  items={diffItems}
+                  selectedId={selectedItem}
+                  showBaseline={showBaseline}
+                  showCandidate={showCandidate}
+                  baselineMasks={detail?.baseline_masks}
+                  candidateMasks={detail?.candidate_masks}
+                  stale={detail?.stale}
+                />
+                {!detail && !compareError && (
+                  <div className="canvas-loading">
+                    <span className="spinner" />
+                    对比标注加载中…（图片已可缩放/拖动）
+                  </div>
+                )}
+                {compareError && (
+                  <div className="canvas-loading err interactive">
+                    <span>{compareError}</span>
+                    <button
+                      type="button"
+                      className="btn-ghost tiny"
+                      onClick={() => setCompareReload((v) => v + 1)}
+                    >
+                      重试
+                    </button>
+                  </div>
+                )}
+              </>
+            ) : (
+              <AnnotationCanvas readOnly={!canEdit} onSaved={dropCurrentReview} />
+            )}
+          </div>
+        </main>
+
+        <aside className="review-inspector">
+          <div className="review-tabs">
+            <button
+              type="button"
+              className={tab === 'review' ? 'active' : ''}
+              onClick={() => setTab('review')}
+            >
+              复核
+            </button>
+            {canEdit && (
+              <button
+                type="button"
+                className={tab === 'edit' ? 'active' : ''}
+                onClick={() => setTab('edit')}
+              >
+                标注
+              </button>
             )}
           </div>
 
-          <aside className="review-side">
-            <div className="review-meta">
-              <div className="ellipsis" title={current!.rel_path}>
-                {current!.rel_path}
-              </div>
-              <div className="muted small">
-                {current!.width}×{current!.height}
-                {current!.id > 0 ? ` · 第 ${index + 1}/${items.length} 项` : ' · 直接编辑'}
-              </div>
-            </div>
-
-            <div className="review-score">
-              <div className="score-bar">
-                <div className="score-fill" style={{ width: `${Math.min(100, current!.score * 100)}%` }} />
-              </div>
-              <span className="muted small">复核分 {current!.score.toFixed(2)}</span>
-            </div>
-
-            <div className="review-reason">
-              <div className="panel-title">为什么需要复核</div>
-              <p>{current!.reason || '（未记录原因）'}</p>
-              {!isComparison && (
-                <ul className="signal-list">
-                  {Object.entries(current!.signals_json ?? {})
-                    .filter(([k, v]) => v !== 0 && v !== null && v !== '' && k !== 'reason')
-                    .map(([k, v]) => (
-                      <li key={k}>
-                        <code>{k}</code> = {String(v)}
-                      </li>
-                    ))}
-                </ul>
-              )}
-            </div>
-
-            {isComparison && detail && (
-              <div className="compare-panel">
-                <div className="compare-toolbar">
-                  <label className="inline-check">
-                    <input
-                      type="checkbox"
-                      checked={showBaseline}
-                      onChange={(e) => setShowBaseline(e.target.checked)}
-                    />
-                    原标注
-                  </label>
-                  <label className="inline-check">
-                    <input
-                      type="checkbox"
-                      checked={showCandidate}
-                      onChange={(e) => setShowCandidate(e.target.checked)}
-                    />
-                    新推理
-                  </label>
-                  <span className="muted small">待处理 {detail.pending_count}</span>
-                </div>
-                <div className="compare-bulk">
-                  <button
-                    type="button" className="btn-ghost tiny" disabled={compareBusy}
-                    onClick={() => void actAll('adopt_new')}
-                  >
-                    本图全部采用新
-                  </button>
-                  <button
-                    type="button" className="btn-ghost tiny" disabled={compareBusy}
-                    onClick={() => void actAll('keep_original')}
-                  >
-                    本图全部保留原
-                  </button>
+          <div className="review-tab-body">
+            {!current ? (
+              <div className="empty-hint small">队列已清空</div>
+            ) : tab === 'review' ? (
+              <>
+                <div className="inspector-section">
+                  <div className="panel-title">当前图片</div>
+                  <div className="review-meta-path" title={current.rel_path}>
+                    {current.rel_path}
+                  </div>
+                  <div className="muted small">
+                    {current.width}×{current.height}
+                    {current.id > 0
+                      ? ` · 第 ${index + 1}/${items.length} 项`
+                      : ' · 直接编辑'}
+                  </div>
                 </div>
 
-                <div className="diff-list">
-                  {diffItems.map((item) => {
-                    const active = selectedItem === item.item_id
-                    return (
-                      <div
-                        key={item.item_id}
-                        className={`diff-row${active ? ' active' : ''} diff-${item.diff_type}`}
-                        onClick={() => setSelectedItem(item.item_id)}
+                <div className="inspector-section">
+                  <div className="panel-title">复核原因</div>
+                  <div className="reason-card">
+                    {readableReason(current.reason) || '系统将该图标记为待复核样本'}
+                  </div>
+                  {vlmNote && <div className="vlm-note">{vlmNote}</div>}
+                </div>
+
+                {compareError && <div className="err small">{compareError}</div>}
+
+                {isComparison && detail && (
+                  <div className="compare-panel">
+                    <div className="compare-toolbar">
+                      <label className="inline-check">
+                        <input
+                          type="checkbox"
+                          checked={showBaseline}
+                          onChange={(e) => setShowBaseline(e.target.checked)}
+                        />
+                        导入标注
+                      </label>
+                      <label className="inline-check">
+                        <input
+                          type="checkbox"
+                          checked={showCandidate}
+                          onChange={(e) => setShowCandidate(e.target.checked)}
+                        />
+                        模型标注
+                      </label>
+                      <span className="muted small">待处理 {detail.pending_count}</span>
+                    </div>
+                    <div className="compare-bulk">
+                      <button
+                        type="button" className="btn-ghost tiny" disabled={compareBusy}
+                        onClick={() => void actAll('adopt_new')}
                       >
-                        <div className="diff-head">
-                          <span className={`diff-badge diff-${item.diff_type}`}>
-                            {DIFF_LABEL[item.diff_type] ?? item.diff_type}
-                          </span>
-                          <span className="muted small">
-                            IoU {item.iou.toFixed(2)} · {item.iou_kind}
-                          </span>
-                          <span className={`diff-state state-${item.state}`}>
-                            {STATE_LABEL[item.state] ?? item.state}
-                          </span>
-                        </div>
-                        <div className="diff-geom">
-                          <span>
-                            原：{item.baseline ? item.baseline.class_name : '—'}
-                            {item.baseline?.deleted ? '（已删除）' : ''}
-                            {item.baseline?.stale ? '（已改动）' : ''}
-                          </span>
-                          <span>
-                            新：{item.candidate ? item.candidate.class_name : '—'}
-                            {item.candidate ? ` · ${(item.candidate.score * 100).toFixed(0)}%` : ''}
-                          </span>
-                        </div>
-                        {diffActions(item).length > 0 && (
-                          <div className="diff-actions">
-                            {diffActions(item).map((a) => (
-                              <button
-                                key={a.action}
-                                type="button"
-                                className={a.primary ? 'btn-primary tiny' : 'btn-ghost tiny'}
-                                disabled={compareBusy}
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  void act(item, a.action)
-                                }}
-                              >
-                                {a.label}
-                              </button>
-                            ))}
+                        本图全部采用新
+                      </button>
+                      <button
+                        type="button" className="btn-ghost tiny" disabled={compareBusy}
+                        onClick={() => void actAll('keep_original')}
+                      >
+                        本图全部保留原
+                      </button>
+                    </div>
+
+                    <div className="diff-list">
+                      {diffItems.map((item) => {
+                        const active = selectedItem === item.item_id
+                        return (
+                          <div
+                            key={item.item_id}
+                            className={`diff-row${active ? ' active' : ''} diff-${item.diff_type}`}
+                            onClick={() => setSelectedItem(item.item_id)}
+                          >
+                            <div className="diff-head">
+                              <span className={`diff-badge diff-${item.diff_type}`}>
+                                {DIFF_LABEL[item.diff_type] ?? item.diff_type}
+                              </span>
+                              <span className="muted small">
+                                IoU {item.iou.toFixed(2)} · {item.iou_kind}
+                              </span>
+                              <span className={`diff-state state-${item.state}`}>
+                                {STATE_LABEL[item.state] ?? item.state}
+                              </span>
+                            </div>
+                            <div className="diff-geom">
+                              <span>
+                                原：{item.baseline ? item.baseline.class_name : '—'}
+                                {item.baseline?.deleted ? '（已删除）' : ''}
+                                {item.baseline?.stale ? '（已改动）' : ''}
+                              </span>
+                              <span>
+                                新：{item.candidate ? item.candidate.class_name : '—'}
+                                {item.candidate ? ` · ${(item.candidate.score * 100).toFixed(0)}%` : ''}
+                              </span>
+                            </div>
+                            {diffActions(item).length > 0 && (
+                              <div className="diff-actions">
+                                {diffActions(item).map((a) => (
+                                  <button
+                                    key={a.action}
+                                    type="button"
+                                    className={a.primary ? 'btn-primary tiny' : 'btn-ghost tiny'}
+                                    disabled={compareBusy}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      void act(item, a.action)
+                                    }}
+                                  >
+                                    {a.label}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            )}
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
 
-            <div className="review-actions">
-              {current!.id > 0 ? (
-                <>
-                  <button type="button" className="btn-primary" onClick={() => void resolve('accepted')}>
-                    {isComparison ? '全部保留原 (A)' : '接受 (A)'}
-                  </button>
-                  {!isComparison && canEdit && (
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      onClick={() => {
-                        document.querySelector('.review-edit-panel')
-                          ?.scrollIntoView({ block: 'nearest' })
-                      }}
-                    >
-                      编辑标注 (F)
-                    </button>
-                  )}
-                  <button type="button" className="btn-ghost" onClick={() => void resolve('ignored')}>
-                    {isComparison ? '忽略本图 (I)' : '忽略 (I)'}
-                  </button>
-                </>
-              ) : (
-                <span className="muted small">
-                  直接编辑模式：没有待复核项，保存后返回队列。
-                </span>
-              )}
-            </div>
-
-            {current!.id > 0 && (
-              <div className="review-nav">
-                <button type="button" disabled={index === 0} onClick={() => void goTo(index - 1)}>
-                  ← 上一项
-                </button>
-                <button
-                  type="button"
-                  disabled={index >= items.length - 1}
-                  onClick={() => void goTo(index + 1)}
-                >
-                  下一项 →
-                </button>
-              </div>
-            )}
-
-            {canEdit && (
-              <details className="review-edit-panel" open>
-                <summary>编辑标注（画框 / 多边形 / SAM 辅助）</summary>
+                {!comparisonMode && (
+                  <div className="inspector-section muted small">
+                    在画布上方选择工具和类别；切到「标注」分页可管理类别、查看本图标注与 AI 精修。
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="review-edit-pane">
                 <ClassPanel
                   projectId={projectId}
                   classes={editorClasses}
@@ -794,14 +953,13 @@ export default function ReviewPage() {
                       setEditorClasses(d.project.classes ?? [])
                     })
                   }}
-                  onSaved={() => dropCurrentReview()}
                 />
                 <AnnotationList classes={editorClasses} />
-              </details>
+              </div>
             )}
-          </aside>
-        </div>
-      )}
+          </div>
+        </aside>
+      </div>
 
       {finalizeAsk && (
         <div className="modal-backdrop" onClick={() => !compareBusy && setFinalizeAsk(false)}>

@@ -34,6 +34,15 @@ async def lifespan(app: FastAPI):
             "API 监听在 %s 且未启用鉴权。请只在受信网络使用，"
             "远程访问建议用 SSH 隧道而不是直接暴露端口。", host
         )
+    # 首次会话慢的主因是 SAM3/VLM 冷加载。服务刚起时就在后台把权重搬进显存，
+    # 等用户打开工作台、敲完需求，探测已经不需要再等模型加载。
+    if bool(cfg.get("agent.warmup_on_startup", True)):
+        try:
+            from .services.warmup import warm_async
+
+            warm_async()
+        except Exception:  # noqa: BLE001 - 预热失败不影响 API 启动
+            logger.warning("Agent 模型预热启动失败（忽略）", exc_info=True)
     yield
     logger.info("Annotate_ag API 关闭")
 
