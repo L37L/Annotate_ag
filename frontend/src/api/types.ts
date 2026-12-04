@@ -423,9 +423,30 @@ export type ImportFormat =
 
 export interface ImportClassRow {
   key: string
+  /** 源标注里的类别 ID（YOLO 可能是任意编号，不一定从 0 连续） */
+  source_id: number | null
+  /** 已确认的源类别名；空字符串表示只有 ID、名称未知 */
   name: string
   count: number
+  /** 名称来源：COCO 类别表 / 类别文件显式 ID / 类别文件行号 / 未知 */
+  name_source: 'coco' | 'explicit' | 'class_file' | 'none'
+  /** 名称是否可信；false 时前端必须让用户确认 */
+  name_trusted: boolean
+  /** class.txt 与 ID 对不上时，文件里的名称候选 */
+  candidates: string[]
   suggested_class_id: number | null
+  suggested_name: string
+  suggested_source: 'name' | 'history' | null
+  /** 本项目历史导入里同一个源 ID 用过什么映射 */
+  history: {
+    votes: number
+    total: number
+    conflict: boolean
+    class_id: number | null
+    name: string
+    /** 上次导入时用户确认过的源类别名 */
+    source_name: string
+  } | null
 }
 
 export interface ImportPreview {
@@ -436,6 +457,17 @@ export interface ImportPreview {
   images_without_annotations: number
   annotations: number
   classes: ImportClassRow[]
+  classes_file: {
+    path: string
+    mode: 'none' | 'explicit' | 'plain' | 'plain_1based' | 'plain_untrusted'
+    name_count: number
+    note: string
+  }
+  mapping_suggestions: {
+    matched: number
+    new: number
+    unresolved: number
+  }
   splits: Record<string, number>
   skipped: Record<string, number>
   warnings: string[]

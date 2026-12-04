@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 
 import { api, errorText } from '../api/client'
@@ -35,6 +35,12 @@ export default function ExportPage() {
   const [error, setError] = useState('')
   const [qualityNote, setQualityNote] = useState('')
   const [existing, setExisting] = useState<{ name: string; size_bytes: number; modified: number }[]>([])
+  // 同一次导出提交的幂等键：失败后原样重试时复用；改过选项就作废。
+  const exportKeyRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    exportKeyRef.current = null
+  }, [spec, outName])
 
   useEffect(() => {
     void (async () => {
@@ -106,11 +112,22 @@ export default function ExportPage() {
       } catch {
         /* 质量检查是可选提醒，失败不阻断导出 */
       }
-      const r = await api.runExport(projectId, { export: spec, output_name: outName })
+      // 服务端导出会清空并重写目标目录；带幂等键是为了让“超时后重试”
+      // 直接拿回第一次的结果，避免两个请求同时清理/写入同一目录。
+      const key = exportKeyRef.current ?? (
+        globalThis.crypto?.randomUUID?.() ??
+        `export-${Date.now()}-${Math.random().toString(16).slice(2)}`
+      )
+      exportKeyRef.current = key
+      const r = await api.runExport(
+        projectId, { export: spec, output_name: outName }, key,
+      )
+      exportKeyRef.current = null
       setResult(r)
       const e = await api.listExports()
       setExisting(e.exports)
     } catch (e) {
+      // 保留 exportKeyRef：用户原样重试时服务端能识别同一次导出
       setError(errorText(e))
     } finally {
       setBusy(false)

@@ -23,7 +23,7 @@ from typing import Any
 
 from .config import get_config
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # --------------------------------------------------------------------------- #
 # 表结构
@@ -291,6 +291,17 @@ CREATE TABLE IF NOT EXISTS agent_message (
 );
 CREATE INDEX IF NOT EXISTS idx_msg_session ON agent_message(session_id, id);
 
+-- 幂等键：确认卡片等有副作用的请求，超时重试时返回第一次的结果而不是重复执行
+CREATE TABLE IF NOT EXISTS idempotency_key (
+    key           TEXT PRIMARY KEY,
+    scope         TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'running', -- running|done
+    response_json TEXT NOT NULL DEFAULT '',
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_key(created_at);
+
 -- 事件流：前端 WebSocket 断线后可重放进度
 CREATE TABLE IF NOT EXISTS event (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -348,10 +359,17 @@ def connect(readonly: bool = False) -> Iterator[sqlite3.Connection]:
 
 
 @contextlib.contextmanager
-def transaction() -> Iterator[sqlite3.Connection]:
-    """写事务：正常提交，异常回滚。"""
+def transaction(immediate: bool = False) -> Iterator[sqlite3.Connection]:
+    """写事务：正常提交，异常回滚。
+
+    ``immediate=True`` 用 `BEGIN IMMEDIATE` 一开始就拿写锁，适合
+    「先读再写」的原子操作（例如取走待确认卡片）。默认的延迟事务在两个
+    连接同时读、再同时升级写锁时，后一个可能拿到 SQLITE_BUSY_SNAPSHOT。
+    """
     with connect() as conn:
         try:
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.commit()
         except Exception:

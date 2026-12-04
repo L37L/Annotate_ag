@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.2.6（2026-12-03）
+> 版本：0.2.7（2026-12-04）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -78,7 +78,7 @@
 | `CompareCanvas` | 对比适配层：上模型标注（新推理）、下导入标注（原标签），按 `ComparisonItemView` 生成两栏形状；虚线只标识导入侧 |
 | `WorkspaceSplitCanvas` | 工作台适配层：按 `import_id` 拆分模型 / 导入标注；两边都有时用 `SplitCanvas` 上下对照，只有导入标签时回退整图预览 |
 | `editorStore` | 当前图片的标注状态、选中项、撤销/重做 |
-| `AgentPanel` | 对话（Markdown 渲染）、工具轨迹、确认卡片（含「其他」自由输入）、任务进度、处理中进度轮询 |
+| `AgentPanel` | 对话（Markdown 渲染）、工具轨迹、确认卡片（含「其他」自由输入）、任务进度、处理中进度轮询；对话列表吸收剩余高度并滚动，卡片区 `.agent-cards` 不参与压缩、超高时整体滚动，删除明细在卡片内独立滚动 |
 | `SheetViewer` | 中央区域查看探测拼图；Ctrl+滚轮缩放、滚轮/Shift+滚轮平移、拖动、`F` 适应窗口 |
 
 ### 3.2 API（FastAPI）
@@ -217,7 +217,10 @@ SAM 交互：
 
 ```text
 导入预览 POST /api/projects/{id}/imports/preview
-  → 解析 COCO/YOLO、匹配项目图片（含负样本）、返回类别映射建议
+  → 解析 COCO/YOLO、匹配项目图片（含负样本）
+  → 校验类别文件与源 ID 的对应关系：显式 ID 精确映射；纯名称列表在
+    max(ID) >= 名称数 时不按行号猜，只返回候选
+  → 按 名称/name_en/同义词 + 本项目历史导入建议目标类别
 
 导入 POST /api/projects/{id}/imports
   → staging：annotation.deleted_at 隐藏 + RLE 写 imports/<id>/masks
@@ -359,6 +362,7 @@ baseline（仅第一次）
 | 多边形导入不生成 mask | 体积小、导入快；匹配时按需 rasterize | 匹配有少量 CPU 开销 |
 | `task.comparison_id` 分叉 | 避免 TaskSpec 注入与 worker 抢跑窗口 | 任务表多一列 |
 | 对比复用复核队列 | 不新增对比页面；Agent 发起对比任务，差异条目直接进现有复核队列 | ReviewPage 需分支渲染 |
+| 导入类别不按行号硬猜 | 源标注 ID 可能是全局编号（真实例子：`class.txt` 9 个名称，标注 ID 为 1/9/10/32）；按行号会把 boat 错标成 pontoon、把其余叫成 class_9。解析时先用实际 ID 校验名称文件，对不上就只给候选；映射建议按名称/同义词 + 本项目历史导入，并拒绝 `class_<id>` 占位名 | 用户需要为每个源 ID 确认一次；标准 YOLO 数据集仍自动匹配 |
 | 对比决策批量化 | 10~100 条差异逐条 resolve 会重复读 mask、重复统计、重复收尾；改为单事务批量后 100 条从 3.1s 降到 41ms | 单条失败需要显式回退 pending，事务内要逐条判 rowcount |
 | 完成对比删候选留记录 | 候选行 + mask 是临时推理产物；收尾时删除可释放磁盘，`comparison_item` 保留最终状态与统计供回看 | 已关闭对比不能再展开候选几何 |
 | 完成对比三选一 | 未处理差异不能静默丢；默认保留原标注最安全，也允许用户一次全部采用新推理 | 多一个弹窗 |
@@ -389,6 +393,10 @@ baseline（仅第一次）
 | 索引并发自适应 | `indexing.workers=0` 时按 CPU 自动放大并封顶 64；NTFS/FUSE 单文件延迟高，必须靠并发掩盖 | 本地机械盘可手动调回 16 |
 | 缩略图预热让路 + 批量写库 | 索引期间暂停预热；每 50 张合并一次 DB 更新 | 预热完成时间略长，但前台索引/浏览不被拖慢 |
 | 选中目录 = 当前目录 + 索引上限 | 避免“看着子目录、实际扫根目录”；后端 20 万张封顶 | 超大目录需先拆分子目录或调大 `indexing.max_images` |
+| 确认卡片原子认领 + 幂等键 | 先读 pending、干活、最后清状态，在并发/超时重试时会执行两次（最贵的是建任务）；改为 IMMEDIATE 事务原子取走 pending，并用 `idempotency_key` 重放第一次响应；`/tasks`、`/export` 也接受 `Idempotency-Key` | 会话在确认执行期间提前变为 active；进程中途崩溃时该卡片不能再重试，需要重新规划 |
+| 同一会话单轮互斥 | 一轮 Agent 可能跑几十秒，重复点发送/确认会让两个循环交错写消息历史；进程内非阻塞锁在第二个请求时直接回 409 | 多进程部署时进程内锁不够，需要换成数据库租约 |
+| job 尝试次数上限 | 租约过期无条件回收会让毒任务无限重派；达到 `job_max_attempts` 后标 failed 并收尾任务，手动重试清零 attempts | 正常的超长任务必须按时心跳，否则可能被计为一次失败尝试 |
+| 中断的 tool_call 补结果 | assistant tool_calls 与 tool 结果分两步落库；中断后补 `interrupted=true` 的 tool 消息，既让历史合法，也告诉模型“不知道成功与否” | awaiting_confirm 的 pending tool_call 是正常未闭合状态，修复时必须排除 |
 
 ---
 
@@ -401,10 +409,11 @@ baseline（仅第一次）
 | `image` | id, project_id, rel_path, abs_path, width/height, sha1, thumb_path, split, status | 图片索引 |
 | `annotation` | id, image_id, class_id, bbox, polygon_json, mask_index, score, clip_score, source, import_id, external_id, external_class, version, deleted_at | 一条标注 |
 | `task` | id, project_id, spec_json, state, total/done/failed, stats_json, comparison_id | 一次批量任务 |
-| `job` | id, task_id, image_id, state, worker_id, lease_until, result_json | 单图作业 |
+| `job` | id, task_id, image_id, state, worker_id, attempts, lease_until, result_json | 单图作业；attempts 用于尝试上限 |
 | `review_item` | id, image_id, task_id, reason, score, signals_json, state | 复核项 |
 | `agent_session` | id, project_id, task_id, state, pending_json, spec_json | 对话会话 |
 | `agent_message` | session_id, role, content, tool_calls_json, usage | 对话消息 |
+| `idempotency_key` | key, scope, status, response_json | 确认等副作用请求的幂等记录；重试返回第一次响应 |
 | `feature_cache` | cache_key, features | SAM3 特征缓存 |
 | `event` | 任务/Agent 事件 | WebSocket 推送 |
 | `label_import` | id, project_id, format, source_path, class_map_json, stats_json, state | 一次导入批次 |

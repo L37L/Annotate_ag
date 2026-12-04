@@ -63,7 +63,7 @@ CREATE TABLE task (
 """
 
 
-def test_v1_db_migrates_to_v2(tmp_path, monkeypatch):
+def test_v1_db_migrates_to_current(tmp_path, monkeypatch):
     from annotate_ag import db
 
     cfg = _Cfg(tmp_path)
@@ -99,8 +99,9 @@ def test_v1_db_migrates_to_v2(tmp_path, monkeypatch):
             "SELECT name FROM sqlite_master WHERE type='table'"
         )}
         assert {"label_import", "label_import_image", "comparison",
-                "comparison_candidate", "comparison_item"} <= tables
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+                "comparison_candidate", "comparison_item",
+                "idempotency_key"} <= tables
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
 
 
 def test_newer_db_version_is_rejected(tmp_path, monkeypatch):
@@ -109,7 +110,7 @@ def test_newer_db_version_is_rejected(tmp_path, monkeypatch):
     cfg = _Cfg(tmp_path)
     conn = sqlite3.connect(cfg.db_path)
     conn.executescript(V1_ANNOTATION)
-    conn.execute("PRAGMA user_version = 3")
+    conn.execute("PRAGMA user_version = 4")
     conn.commit()
     conn.close()
 

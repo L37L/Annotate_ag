@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { api, errorText } from '../api/client'
-import type { ClassLabel, ImportBatch, ImportPreview } from '../api/types'
+import type { ClassLabel, ImportBatch, ImportClassRow, ImportPreview } from '../api/types'
 
 interface FolderEntry {
   name: string
@@ -14,17 +14,151 @@ interface FileEntry {
   path: string
 }
 
+type MapMode = 'existing' | 'new' | 'skip'
+
+type MapState = {
+  mode: MapMode
+  classId: number | null
+  name: string
+  nameEn: string
+  /** class.txt 与标注 ID 对不上时，用户为这个源 ID 确认的名称 */
+  sourceName: string
+  /** 用户手动改过：重新预览时保留，不被建议覆盖 */
+  touched: boolean
+}
+
+const PLACEHOLDER_CLASS = /^(class|category|label|cls)[_\-\s]?\d+$/i
+const JUNK_CLASS_NAMES = new Set(['unused', 'unknown', 'none', '未使用', '忽略'])
+
 function parentDir(path: string): string | undefined {
   const clean = path.replace(/\/+$/, '')
   const idx = clean.lastIndexOf('/')
   return idx > 0 ? clean.slice(0, idx) : undefined
 }
 
-type MapState = {
-  mode: 'existing' | 'new' | 'skip'
-  classId: number | null
-  name: string
-  nameEn: string
+function basename(path: string): string {
+  const clean = path.replace(/\/+$/, '')
+  return clean.slice(clean.lastIndexOf('/') + 1) || clean
+}
+
+function normName(value: string): string {
+  return value.trim().toLowerCase().replace(/[\s_\-/]+/g, ' ')
+}
+
+function nameVariants(value: string): Set<string> {
+  const n = normName(value)
+  const out = new Set<string>()
+  if (!n) return out
+  out.add(n)
+  if (n.length > 3 && n.endsWith('s') && !n.endsWith('ss')) out.add(n.slice(0, -1))
+  return out
+}
+
+function classNameAliases(c: ClassLabel): string[] {
+  return [c.name, c.name_en, ...(c.synonyms_json ?? [])].filter(Boolean)
+}
+
+function matchesClassName(c: ClassLabel, name: string): boolean {
+  const targets = nameVariants(name)
+  if (targets.size === 0) return false
+  return classNameAliases(c).some((alias) => {
+    for (const v of nameVariants(alias)) {
+      if (targets.has(v)) return true
+    }
+    return false
+  })
+}
+
+function isJunkClass(c: ClassLabel): boolean {
+  const name = c.name.trim()
+  return (
+    PLACEHOLDER_CLASS.test(name) ||
+    JUNK_CLASS_NAMES.has(name.toLowerCase())
+  )
+}
+
+function isPlaceholderName(name: string): boolean {
+  return !name.trim() || PLACEHOLDER_CLASS.test(name.trim())
+}
+
+function formatName(fmt: string): string {
+  if (fmt === 'coco') return 'COCO'
+  if (fmt === 'yolo-segment') return 'YOLO 分割'
+  if (fmt === 'yolo-detect') return 'YOLO 检测框'
+  return fmt
+}
+
+function classesFileLabel(preview: ImportPreview): string {
+  const file = preview.classes_file
+  if (preview.format === 'coco') return '类别来自 COCO categories'
+  if (!file.path) return '没有找到类别文件'
+  if (file.mode === 'explicit') return '类别文件写明了 ID，已精确对应'
+  if (file.mode === 'plain') return '类别文件按 0 起行号对应 ID'
+  if (file.mode === 'plain_1based') return '类别文件按 1 起行号对应 ID'
+  if (file.mode === 'plain_untrusted') return '类别文件与标注 ID 对不上，需要确认'
+  return '类别文件不可用'
+}
+
+/** 建议目标类别的名称若正好在 class.txt 候选里，就顺手把源名称也确认上。 */
+function candidateForTarget(
+  row: ImportClassRow,
+  targetId: number | null,
+  classes: ClassLabel[],
+): string {
+  if (targetId == null) return ''
+  const target = classes.find((c) => c.id === targetId)
+  if (!target) return ''
+  return row.candidates.find((name) => matchesClassName(target, name)) ?? ''
+}
+
+function buildMapping(
+  preview: ImportPreview,
+  classes: ClassLabel[],
+): Record<string, MapState> {
+  const out: Record<string, MapState> = {}
+  for (const row of preview.classes) {
+    let sourceName = row.name_trusted ? row.name : ''
+    // 上次导入时用户为这个源 ID 填过的名称，直接带出来，避免重复输入。
+    if (!sourceName) sourceName = row.history?.source_name ?? ''
+    if (row.suggested_class_id != null) {
+      if (!sourceName) {
+        sourceName = candidateForTarget(row, row.suggested_class_id, classes)
+      }
+      out[row.key] = {
+        mode: 'existing',
+        classId: row.suggested_class_id,
+        name: '',
+        nameEn: '',
+        sourceName,
+        touched: false,
+      }
+    } else if (row.suggested_name) {
+      if (!sourceName) {
+        const match = row.candidates.find(
+          (name) => normName(name) === normName(row.suggested_name),
+        )
+        sourceName = match ?? row.suggested_name
+      }
+      out[row.key] = {
+        mode: 'new',
+        classId: null,
+        name: row.suggested_name,
+        nameEn: row.suggested_name,
+        sourceName,
+        touched: false,
+      }
+    } else {
+      out[row.key] = {
+        mode: 'skip',
+        classId: null,
+        name: '',
+        nameEn: '',
+        sourceName,
+        touched: false,
+      }
+    }
+  }
+  return out
 }
 
 export interface ImportDialogProps {
@@ -38,8 +172,10 @@ export interface ImportDialogProps {
 /**
  * 导入数据集已有标签。
  *
- * 预览只解析、不写库；确认后由后端 staging → 激活。
- * 类别映射必须显式确认，避免把源类别悄悄导到错误类别。
+ * 设计重点：源类别 ID 的语义必须由人确认，不能按 class.txt 行号硬猜。
+ * - 标准 YOLO 类别文件（行号=ID）直接带出名称并按 名称/name_en/同义词 匹配项目类别；
+ * - 名称和 ID 对不上时只展示候选名称，要求用户选择，绝不生成 class_<id>；
+ * - 本项目以前导入过的同一源 ID 会作为建议带出（可看到票数和冲突）。
  */
 export default function ImportDialog({
   projectId,
@@ -56,10 +192,14 @@ export default function ImportDialog({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [classesPath, setClassesPath] = useState('')
+
+  const [sourceOpen, setSourceOpen] = useState(true)
   const [browsePath, setBrowsePath] = useState<string | undefined>(undefined)
   const [entries, setEntries] = useState<FolderEntry[]>([])
   const [files, setFiles] = useState<FileEntry[]>([])
   const [parent, setParent] = useState<string | null>(null)
+  const [browseOpen, setBrowseOpen] = useState(false)
+
   const [classBrowserOpen, setClassBrowserOpen] = useState(false)
   const [classPath, setClassPath] = useState<string | undefined>(undefined)
   const [classDirs, setClassDirs] = useState<FolderEntry[]>([])
@@ -73,11 +213,10 @@ export default function ImportDialog({
       setFiles(data.files ?? [])
       setParent(data.parent)
       setBrowsePath(data.path)
-      if (!path) setPath(data.path)
     } catch (e) {
       setError(errorText(e))
     }
-  }, [path])
+  }, [])
 
   const browseClassFiles = useCallback(async (p?: string) => {
     try {
@@ -93,10 +232,20 @@ export default function ImportDialog({
   }, [])
 
   useEffect(() => {
-    void browse(initialPath || undefined)
+    void browse(initialPath ? parentDir(initialPath) : undefined)
     // 只在打开时定位一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  /** 项目类别下拉：真实类别在前，class_9/unused 这类占位类别排到最后。 */
+  const orderedClasses = useMemo(() => {
+    return [...classes].sort((a, b) => {
+      const ja = isJunkClass(a) ? 1 : 0
+      const jb = isJunkClass(b) ? 1 : 0
+      if (ja !== jb) return ja - jb
+      return a.id - b.id
+    })
+  }, [classes])
 
   const doPreview = async () => {
     if (!path.trim()) {
@@ -112,14 +261,17 @@ export default function ImportDialog({
         classes_path: classesPath.trim() || undefined,
       })
       setPreview(data)
-      const next: Record<string, MapState> = {}
-      for (const row of data.classes) {
-        const suggested = row.suggested_class_id
-        next[row.key] = suggested != null
-          ? { mode: 'existing', classId: suggested, name: row.name, nameEn: '' }
-          : { mode: 'new', classId: null, name: row.name, nameEn: row.name }
-      }
-      setMapping(next)
+      setMapping((prev) => {
+        const next = buildMapping(data, classes)
+        // 同一路径重新预览（例如补了类别文件）时，保留用户已经改过的行。
+        for (const key of Object.keys(next)) {
+          if (prev[key]?.touched) next[key] = prev[key]
+        }
+        return next
+      })
+      setSourceOpen(false)
+      setBrowseOpen(false)
+      setClassBrowserOpen(false)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -130,19 +282,32 @@ export default function ImportDialog({
   const doImport = async () => {
     if (!preview) return
     const classMap: Record<string, unknown> = {}
+    const sourceNames: Record<string, string> = {}
+    let blocked = 0
     for (const row of preview.classes) {
       const m = mapping[row.key]
       if (!m || m.mode === 'skip') {
         classMap[row.key] = { skip: true }
-      } else if (m.mode === 'existing' && m.classId != null) {
+        continue
+      }
+      const sourceName = m.sourceName.trim()
+      if (sourceName) sourceNames[row.key] = sourceName
+      if (m.mode === 'existing' && m.classId != null) {
         classMap[row.key] = { class_id: m.classId }
       } else if (m.mode === 'new' && m.name.trim()) {
         classMap[row.key] = {
-          new: { name: m.name.trim(), name_en: m.nameEn.trim() || m.name.trim() },
+          new: {
+            name: m.name.trim(),
+            name_en: m.nameEn.trim() || m.name.trim(),
+          },
         }
       } else {
-        classMap[row.key] = { skip: true }
+        blocked += 1
       }
+    }
+    if (blocked > 0) {
+      setError(`还有 ${blocked} 个源类别没有选定目标类别，或新建类别还没填名称`)
+      return
     }
     if (!Object.values(classMap).some((v) => !(v as { skip?: boolean }).skip)) {
       setError('至少保留一个类别')
@@ -156,6 +321,7 @@ export default function ImportDialog({
         format,
         classes_path: classesPath.trim() || undefined,
         class_map: classMap,
+        source_names: sourceNames,
         replace_existing: replaceExisting,
       })
       onImported(res.import)
@@ -167,163 +333,285 @@ export default function ImportDialog({
   }
 
   const setMap = (key: string, patch: Partial<MapState>) => {
-    setMapping((prev) => ({ ...prev, [key]: { ...prev[key], ...patch } }))
+    setMapping((prev) => ({
+      ...prev,
+      [key]: { ...prev[key], ...patch, touched: true },
+    }))
   }
+
+  /** 用户为源 ID 选名称：能匹配上项目类别就自动对齐，匹配不上才预填新建。 */
+  const setSourceName = (row: ImportClassRow, value: string) => {
+    setMapping((prev) => {
+      const m = prev[row.key]
+      const next: MapState = { ...m, sourceName: value, touched: true }
+      const match = orderedClasses.find(
+        (c) => !isJunkClass(c) && matchesClassName(c, value),
+      )
+      if (match) {
+        next.mode = 'existing'
+        next.classId = match.id
+      } else if (value.trim() && (m.mode === 'skip' || m.mode === 'new')) {
+        next.mode = 'new'
+        const keepTyped = m.mode === 'new' && m.name.trim() && m.name !== m.sourceName
+        if (!keepTyped) {
+          next.name = value.trim()
+          next.nameEn = value.trim()
+        }
+      }
+      return { ...prev, [row.key]: next }
+    })
+  }
+
+  const applySuggestions = () => {
+    if (!preview) return
+    setMapping(buildMapping(preview, classes))
+    setError('')
+  }
+
+  const skipUnresolved = () => {
+    if (!preview) return
+    setMapping((prev) => {
+      const next = { ...prev }
+      for (const row of preview.classes) {
+        const m = next[row.key]
+        if (m && m.mode === 'new' && !m.name.trim()) {
+          next[row.key] = { ...m, mode: 'skip', classId: null, touched: true }
+        }
+      }
+      return next
+    })
+  }
+
+  const stats = useMemo(() => {
+    let existing = 0
+    let creating = 0
+    let skipped = 0
+    let missing = 0
+    for (const row of preview?.classes ?? []) {
+      const m = mapping[row.key]
+      if (!m || m.mode === 'skip') {
+        skipped += 1
+        continue
+      }
+      if (m.mode === 'existing') {
+        existing += 1
+        if (m.classId == null) missing += 1
+      } else {
+        creating += 1
+        if (!m.name.trim()) missing += 1
+      }
+    }
+    return { existing, creating, skipped, missing }
+  }, [preview, mapping])
+
+  const classesFile = preview?.classes_file
+  const isYolo = preview != null && preview.format !== 'coco'
+  const untrusted = isYolo && classesFile?.mode === 'plain_untrusted'
+  const noClassFile = isYolo && classesFile?.mode === 'none'
+  const trustNote = preview ? classesFileLabel(preview) : ''
+  const fileNoteWarn = untrusted || noClassFile
 
   return (
     <div className="modal-backdrop" onClick={busy ? undefined : onClose}>
       <div className="modal import-modal" onClick={(e) => e.stopPropagation()}>
-        <h2>导入已有标签</h2>
-        <p className="muted small">
-          支持 COCO JSON、YOLO detect / segment。导入后标签是正式标注，可编辑、可导出；
-          需要与新推理对比时再建“对比任务”。
-        </p>
-
-        <label className="field">
-          标签文件 / 数据集目录（服务器路径）
-          <input
-            value={path}
-            onChange={(e) => { setPath(e.target.value); setPreview(null) }}
-            placeholder="/data/dataset/instances.json 或 /data/dataset"
-          />
-        </label>
-
-        <div className="row-2">
-          <label className="field">
-            格式
-            <select value={format} onChange={(e) => { setFormat(e.target.value); setPreview(null) }}>
-              <option value="auto">自动识别</option>
-              <option value="coco">COCO JSON</option>
-              <option value="yolo">YOLO（detect/segment 自动按行判断）</option>
-            </select>
-          </label>
-          <div className="field">
-            目录浏览
-            <div className="browser-mini">
-              <div className="browser-head">
-                <button type="button" disabled={!parent} onClick={() => parent && void browse(parent)}>
-                  ↑ 上级
-                </button>
-                <span className="muted small ellipsis">{browsePath}</span>
-              </div>
-              <div className="browser-list mini">
-                {entries.map((d) => (
-                  <button
-                    type="button"
-                    key={d.path}
-                    className="browser-row"
-                    onClick={() => { void browse(d.path); setPath(d.path); setPreview(null) }}
-                  >
-                    📁 {d.name}
-                  </button>
-                ))}
-                {files
-                  .filter((f) => f.name.toLowerCase().endsWith('.json'))
-                  .map((f) => (
-                    <button
-                      type="button"
-                      key={f.path}
-                      className="browser-row"
-                      onClick={() => { setPath(f.path); setPreview(null) }}
-                    >
-                      📄 {f.name}
-                    </button>
-                  ))}
-                {entries.length === 0 &&
-                  files.filter((f) => f.name.toLowerCase().endsWith('.json')).length === 0 && (
-                    <div className="empty-hint small">没有子目录或标签文件</div>
-                  )}
-              </div>
-            </div>
+        <div className="import-head">
+          <div>
+            <h2>导入已有标签</h2>
+            <p className="muted small">
+              COCO / YOLO detect / segment。先预览解析结果，再确认源类别对应的项目类别；
+              导入后是正式标注，可编辑、可导出。
+            </p>
           </div>
+          <button type="button" className="btn-ghost tiny" disabled={busy} onClick={onClose}>
+            关闭
+          </button>
         </div>
 
-        <label className="field">
-          类别文件（YOLO 可选）
-          <div className="row-2 tight">
-            <input
-              value={classesPath}
-              onChange={(e) => { setClassesPath(e.target.value); setPreview(null) }}
-              placeholder="/data/dataset/classes.txt 或 data.yaml"
-            />
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={() => void browseClassFiles(parentDir(path))}
-            >
-              浏览类别文件
+        {preview && !sourceOpen ? (
+          <div className="import-source-summary">
+            <span className="ellipsis grow" title={preview.path}>{preview.path}</span>
+            <span className="chip">{formatName(preview.format)}</span>
+            {preview.format !== 'coco' && (
+              <span className={`chip ${untrusted ? 'warn' : ''}`} title={classesFile?.path}>
+                {basename(classesFile?.path || '') || '无类别文件'}
+              </span>
+            )}
+            <button type="button" className="btn-ghost tiny" disabled={busy} onClick={() => setSourceOpen(true)}>
+              修改数据源
             </button>
           </div>
-        </label>
-        <div className="muted small">
-          YOLO 目录里没有 classes.txt / data.yaml 时可不填：类别先用 class_&lt;id&gt;
-          占位，在下方映射表改成项目类别即可。支持每行一个名称，或 <code>0: ship</code> 这种带 id 的写法。
-        </div>
-
-        {classBrowserOpen && (
-          <div className="browser-mini">
-            <div className="browser-head">
-              <button
-                type="button"
-                disabled={!classParent}
-                onClick={() => classParent && void browseClassFiles(classParent)}
-              >
-                ↑ 上级
-              </button>
-              <span className="muted small ellipsis">{classPath}</span>
-              <button type="button" className="btn-ghost tiny" onClick={() => setClassBrowserOpen(false)}>
-                关闭
-              </button>
-            </div>
-            <div className="browser-list mini">
-              {classDirs.map((d) => (
+        ) : (
+          <div className="import-source">
+            <label className="field">
+              标签文件 / 数据集目录（服务器路径）
+              <div className="row-input">
+                <input
+                  value={path}
+                  onChange={(e) => { setPath(e.target.value); setPreview(null) }}
+                  placeholder="/data/dataset/instances.json 或 /data/dataset/label_image"
+                />
                 <button
                   type="button"
-                  key={d.path}
-                  className="browser-row"
-                  onClick={() => void browseClassFiles(d.path)}
-                >
-                  📁 {d.name}
-                </button>
-              ))}
-              {classFiles.map((f) => (
-                <button
-                  type="button"
-                  key={f.path}
-                  className="browser-row"
+                  className="btn-ghost"
                   onClick={() => {
-                    setClassesPath(f.path)
-                    setClassBrowserOpen(false)
-                    setPreview(null)
+                    const next = !browseOpen
+                    setBrowseOpen(next)
+                    if (next) void browse(parentDir(path) || undefined)
                   }}
                 >
-                  📄 {f.name}
+                  {browseOpen ? '收起' : '浏览…'}
                 </button>
-              ))}
-              {classDirs.length === 0 && classFiles.length === 0 && (
-                <div className="empty-hint small">没有子目录或类别文件</div>
-              )}
+              </div>
+            </label>
+
+            {browseOpen && (
+              <div className="browser-mini">
+                <div className="browser-head">
+                  <button type="button" disabled={!parent} onClick={() => parent && void browse(parent)}>
+                    ↑ 上级
+                  </button>
+                  <span className="muted small ellipsis">{browsePath}</span>
+                </div>
+                <div className="browser-list mini">
+                  {entries.map((d) => (
+                    <div key={d.path} className="import-browser-row">
+                      <button
+                        type="button"
+                        className="browser-row grow"
+                        onClick={() => { void browse(d.path); setPath(d.path); setPreview(null) }}
+                      >
+                        📁 {d.name}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost tiny"
+                        onClick={() => { setPath(d.path); setPreview(null) }}
+                      >
+                        选此目录
+                      </button>
+                    </div>
+                  ))}
+                  {files
+                    .filter((f) => f.name.toLowerCase().endsWith('.json'))
+                    .map((f) => (
+                      <button
+                        type="button"
+                        key={f.path}
+                        className="browser-row"
+                        onClick={() => { setPath(f.path); setPreview(null) }}
+                      >
+                        📄 {f.name}
+                      </button>
+                    ))}
+                  {entries.length === 0 &&
+                    files.filter((f) => f.name.toLowerCase().endsWith('.json')).length === 0 && (
+                      <div className="empty-hint small">没有子目录或 COCO JSON</div>
+                    )}
+                </div>
+              </div>
+            )}
+
+            <div className="row-2">
+              <label className="field">
+                格式
+                <select value={format} onChange={(e) => { setFormat(e.target.value); setPreview(null) }}>
+                  <option value="auto">自动识别</option>
+                  <option value="coco">COCO JSON</option>
+                  <option value="yolo">YOLO（detect/segment 自动判断）</option>
+                </select>
+              </label>
+              <label className="field">
+                类别文件（YOLO 可选，留空自动查找）
+                <div className="row-input">
+                  <input
+                    value={classesPath}
+                    onChange={(e) => { setClassesPath(e.target.value); setPreview(null) }}
+                    placeholder="classes.txt / class.txt / data.yaml"
+                  />
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => void browseClassFiles(parentDir(path))}
+                  >
+                    浏览…
+                  </button>
+                </div>
+              </label>
+            </div>
+
+            {classBrowserOpen && (
+              <div className="browser-mini">
+                <div className="browser-head">
+                  <button
+                    type="button"
+                    disabled={!classParent}
+                    onClick={() => classParent && void browseClassFiles(classParent)}
+                  >
+                    ↑ 上级
+                  </button>
+                  <span className="muted small ellipsis">{classPath}</span>
+                  <button type="button" className="btn-ghost tiny" onClick={() => setClassBrowserOpen(false)}>
+                    收起
+                  </button>
+                </div>
+                <div className="browser-list mini">
+                  {classDirs.map((d) => (
+                    <button
+                      type="button"
+                      key={d.path}
+                      className="browser-row"
+                      onClick={() => void browseClassFiles(d.path)}
+                    >
+                      📁 {d.name}
+                    </button>
+                  ))}
+                  {classFiles
+                    .filter((f) => /\.(txt|ya?ml|json|names)$/i.test(f.name))
+                    .map((f) => (
+                      <button
+                        type="button"
+                        key={f.path}
+                        className="browser-row"
+                        onClick={() => {
+                          setClassesPath(f.path)
+                          setClassBrowserOpen(false)
+                          setPreview(null)
+                        }}
+                      >
+                        📄 {f.name}
+                      </button>
+                    ))}
+                  {classDirs.length === 0 &&
+                    classFiles.filter((f) => /\.(txt|ya?ml|json|names)$/i.test(f.name)).length === 0 && (
+                      <div className="empty-hint small">没有子目录或类别文件</div>
+                    )}
+                </div>
+              </div>
+            )}
+
+            <div className="modal-actions">
+              <button type="button" className="btn-primary" disabled={busy} onClick={() => void doPreview()}>
+                {busy ? '解析中…' : '预览解析结果'}
+              </button>
             </div>
           </div>
         )}
-
-        <div className="modal-actions">
-          <button type="button" className="btn-ghost" disabled={busy} onClick={() => void doPreview()}>
-            {busy && !preview ? '解析中…' : '预览'}
-          </button>
-        </div>
 
         {error && <div className="err small">{error}</div>}
 
         {preview && (
           <div className="import-preview">
             <div className="chips">
-              <span className="chip">格式 {preview.format}</span>
+              <span className="chip">格式 {formatName(preview.format)}</span>
               <span className="chip">匹配图片 {preview.images_matched}</span>
               <span className="chip">有标注 {preview.images_with_annotations}</span>
               <span className="chip">负样本 {preview.images_without_annotations}</span>
               <span className="chip">标注 {preview.annotations}</span>
+              <span className={`chip ${preview.mapping_suggestions.unresolved ? 'warn' : 'ok'}`}>
+                {preview.classes.length} 个源类别
+              </span>
             </div>
+
             {Object.keys(preview.splits).length > 1 && (
               <div className="muted small">
                 划分：{Object.entries(preview.splits).map(([k, v]) => `${k}=${v}`).join(' · ')}
@@ -334,14 +622,42 @@ export default function ImportDialog({
                 跳过：{Object.entries(preview.skipped).map(([k, v]) => `${k}=${v}`).join(' · ')}
               </div>
             )}
-            {preview.warnings.map((w) => (
-              <div key={w} className="warn small">{w}</div>
-            ))}
+
+            <div className={`import-file-note ${fileNoteWarn ? 'warn' : ''}`}>
+              <div>
+                <strong>{trustNote}</strong>
+                {classesFile?.path && <span className="muted small"> · {classesFile.path}</span>}
+              </div>
+              {classesFile?.note && <div className="small">{classesFile.note}</div>}
+              {untrusted && (
+                <div className="small">
+                  {classesFile?.name_count ?? 0} 个名称已作为候选放在下面；请逐个确认源 ID 对应哪个名称。
+                  也可以换一个带 ID 的类别文件（例如 <code>1: boat</code>）。
+                  确认一次后，下次导入同一数据集会自动沿用本次映射。
+                </div>
+              )}
+              {noClassFile && (
+                <div className="small">
+                  下面只显示源 ID；请在「源类别」里填写名称，或在目标下拉里直接选择对应的项目类别。
+                </div>
+              )}
+            </div>
+
+            {preview.warnings
+              .filter((w) => {
+                const note = classesFile?.note ?? ''
+                // 类别文件说明已经在上面单独展示，避免同一条提示出现两次。
+                return !note || !w.includes(note)
+              })
+              .map((w) => (
+                <div key={w} className="warn small">{w}</div>
+              ))}
+
             {preview.existing_import && (
-              <div className="warn small">
-                项目已有导入批次“{preview.existing_import.name}”
+              <div className="import-existing">
+                项目已有导入批次「{preview.existing_import.name}」
                 （{preview.existing_import.annotation_count} 条 / {preview.existing_import.image_count} 张）。
-                重新导入会替换未编辑的旧标签；已人工编辑的标注会保留。
+                重新导入会替换未编辑的旧标签，人工改过的标注会保留。
                 <label className="inline-check">
                   <input
                     type="checkbox"
@@ -353,64 +669,219 @@ export default function ImportDialog({
               </div>
             )}
 
-            <table className="import-table">
+            <div className="import-align-head">
+              <div>
+                <strong>类别对齐</strong>
+                <span className="muted small">
+                  {' '}源 ID → 项目类别。目标下拉里会显示英文提示词，方便和模型推理类别核对。
+                </span>
+              </div>
+              <div className="import-align-actions">
+                <button type="button" className="btn-ghost tiny" onClick={applySuggestions}>
+                  按建议填充
+                </button>
+                <button type="button" className="btn-ghost tiny" onClick={skipUnresolved}>
+                  未确认的设为跳过
+                </button>
+              </div>
+            </div>
+
+            <table className="import-table import-align-table">
               <thead>
                 <tr>
                   <th>源类别</th>
-                  <th>数量</th>
-                  <th>导入为</th>
-                  <th>项目类别 / 新名称</th>
+                  <th>标注数</th>
+                  <th>目标类别</th>
+                  <th>检查 / 说明</th>
                 </tr>
               </thead>
               <tbody>
                 {preview.classes.map((row) => {
                   const m = mapping[row.key] ?? {
-                    mode: 'skip' as const, classId: null, name: row.name, nameEn: row.name,
+                    mode: 'skip' as const,
+                    classId: null,
+                    name: '',
+                    nameEn: '',
+                    sourceName: '',
+                    touched: false,
                   }
+                  const target = orderedClasses.find((c) => c.id === m.classId) ?? null
+                  const sourceLabel = m.sourceName.trim()
+                  const targetValue =
+                    m.mode === 'skip' ? '__skip__' : m.mode === 'new' ? '__new__' : String(m.classId ?? '')
+                  const mismatch =
+                    m.mode === 'existing' && target && sourceLabel &&
+                    !matchesClassName(target, sourceLabel)
+                  const newNameMissing = m.mode === 'new' && !m.name.trim()
+                  const newNamePlaceholder = m.mode === 'new' && isPlaceholderName(m.name)
+                  // 后端 find_or_create_class 会按 name/name_en 复用已有类别；
+                  // 这里提前告诉用户，避免“以为新建了、实际合并到旧类别”。
+                  const newClassMatch = m.mode === 'new'
+                    ? orderedClasses.find(
+                        (c) => !isJunkClass(c) && (
+                          matchesClassName(c, m.name) || matchesClassName(c, m.nameEn)
+                        ),
+                      ) ?? null
+                    : null
+                  const hist = row.history
                   return (
-                    <tr key={row.key}>
+                    <tr
+                      key={row.key}
+                      className={`${untrusted && !sourceLabel ? 'needs-attention' : ''}`}
+                    >
                       <td>
-                        <div>{row.name}</div>
-                        <div className="muted small">{row.key}</div>
+                        <div className="import-source-id">ID {row.source_id ?? row.key}</div>
+                        <div className="import-source-name">
+                          <input
+                            list={row.candidates.length ? `import-names-${row.key}` : undefined}
+                            value={m.sourceName}
+                            onChange={(e) => setSourceName(row, e.target.value)}
+                            placeholder={
+                              row.candidates.length
+                                ? `从 ${row.candidates.length} 个候选里选择或输入`
+                                : '填写源类别名'
+                            }
+                            title={row.candidates.length ? row.candidates.join(' / ') : undefined}
+                          />
+                          {row.name_trusted && (
+                            <span className="import-badge">
+                              {row.name_source === 'coco'
+                                ? 'COCO 类别'
+                                : row.name_source === 'explicit'
+                                  ? '文件写明 ID'
+                                  : '来自类别文件'}
+                            </span>
+                          )}
+                          {row.candidates.length > 0 && (
+                            <datalist id={`import-names-${row.key}`}>
+                              {row.candidates.map((name) => (
+                                <option key={name} value={name} />
+                              ))}
+                            </datalist>
+                          )}
+                        </div>
+                        {hist && (hist.name || hist.source_name) && (
+                          <div className={`small ${hist.conflict ? 'warn' : 'muted'}`}>
+                            {hist.name
+                              ? `上次导入 → ${hist.name}${
+                                  hist.total > 0
+                                    ? `（${hist.votes}/${hist.total}${hist.conflict ? '，有冲突' : ''}）`
+                                    : ''
+                                }`
+                              : `上次使用的源名称：${hist.source_name}`}
+                          </div>
+                        )}
                       </td>
-                      <td>{row.count}</td>
+                      <td>
+                        {row.count}
+                        <div className="muted small">
+                          {preview.annotations
+                            ? `${Math.round((row.count / preview.annotations) * 100)}%`
+                            : ''}
+                        </div>
+                      </td>
                       <td>
                         <select
-                          value={m.mode}
-                          onChange={(e) => setMap(row.key, { mode: e.target.value as MapState['mode'] })}
+                          value={targetValue}
+                          onChange={(e) => {
+                            const value = e.target.value
+                            if (value === '__skip__') {
+                              setMap(row.key, { mode: 'skip', classId: null })
+                            } else if (value === '__new__') {
+                              const fallback = sourceLabel || row.name || hist?.name || ''
+                              setMap(row.key, {
+                                mode: 'new',
+                                classId: null,
+                                name: m.name || fallback,
+                                nameEn: m.nameEn || fallback,
+                              })
+                            } else {
+                              setMap(row.key, { mode: 'existing', classId: Number(value) })
+                            }
+                          }}
                         >
-                          <option value="existing">映射到现有</option>
-                          <option value="new">新建类别</option>
-                          <option value="skip">跳过</option>
+                          <option value="__skip__">跳过（不导入）</option>
+                          {orderedClasses.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                              {c.name_en ? ` · ${c.name_en}` : ''}
+                              {isJunkClass(c) ? '（占位/未使用）' : ''}
+                            </option>
+                          ))}
+                          <option value="__new__">＋ 新建类别…</option>
                         </select>
-                      </td>
-                      <td>
-                        {m.mode === 'existing' && (
-                          <select
-                            value={m.classId ?? ''}
-                            onChange={(e) => setMap(row.key, { classId: Number(e.target.value) })}
-                          >
-                            <option value="">选择类别…</option>
-                            {classes.map((c) => (
-                              <option key={c.id} value={c.id}>{c.name}</option>
-                            ))}
-                          </select>
-                        )}
                         {m.mode === 'new' && (
-                          <div className="row-2 tight">
+                          <div className="import-new-class">
                             <input
                               value={m.name}
                               onChange={(e) => setMap(row.key, { name: e.target.value })}
-                              placeholder="显示名"
+                              placeholder="类别名（中文）"
                             />
                             <input
                               value={m.nameEn}
                               onChange={(e) => setMap(row.key, { nameEn: e.target.value })}
-                              placeholder="英文提示词"
+                              placeholder="英文提示词（模型推理用）"
                             />
                           </div>
                         )}
-                        {m.mode === 'skip' && <span className="muted small">不导入</span>}
+                      </td>
+                      <td>
+                        {m.mode === 'skip' && (
+                          <span className="muted small">
+                            不导入这个源类别的标注。
+                            {untrusted && !sourceLabel && row.candidates.length > 0 &&
+                              ' 还没有确认源名称，直接导入容易语义错位。'}
+                          </span>
+                        )}
+                        {m.mode === 'existing' && (
+                          <div className="small">
+                            {!sourceLabel ? (
+                              <span className="warn">
+                                源名称未确认，无法核对语义；建议从类别文件候选里选一个。
+                              </span>
+                            ) : mismatch ? (
+                              <span className="warn">
+                                源名称「{sourceLabel}」与目标「{target?.name}」不一致，请确认不是误对齐。
+                              </span>
+                            ) : (
+                              <span className="ok-text">已和项目类别对齐。</span>
+                            )}
+                            {target && isJunkClass(target) && (
+                              <div className="warn">
+                                目标是占位/未使用类别，建议改成真实的模型推理类别。
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        {m.mode === 'new' && (
+                          <div className="small">
+                            {newNameMissing ? (
+                              <span className="warn">新建类别还没填名称，无法导入。</span>
+                            ) : newNamePlaceholder ? (
+                              <span className="warn">
+                                不要用 class_9 这类占位名；它和模型推理类别对不上。
+                              </span>
+                            ) : newClassMatch ? (
+                              <span className="muted">
+                                项目已有「{newClassMatch.name}
+                                {newClassMatch.name_en ? ` · ${newClassMatch.name_en}` : ''}」，
+                                导入时会复用该类别，不会重复新建。
+                              </span>
+                            ) : (
+                              <span className="muted">
+                                将新建类别「{m.name.trim()}」，并加入模型推理类别。
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {m.mode === 'existing' && row.suggested_source === 'name' &&
+                          m.classId === row.suggested_class_id && (
+                            <div className="muted small">按名称自动匹配</div>
+                          )}
+                        {m.mode === 'existing' && row.suggested_source === 'history' &&
+                          m.classId === row.suggested_class_id && (
+                            <div className="muted small">沿用上次导入</div>
+                          )}
                       </td>
                     </tr>
                   )
@@ -418,20 +889,39 @@ export default function ImportDialog({
               </tbody>
             </table>
 
+            <div className="import-checkbar">
+              <span className="chip">映射现有 {stats.existing}</span>
+              <span className="chip">新建 {stats.creating}</span>
+              <span className="chip">跳过 {stats.skipped}</span>
+              {stats.missing > 0 && (
+                <span className="chip warn">待确认 {stats.missing}</span>
+              )}
+              <span className="grow" />
+              <span className="muted small">
+                {stats.existing + stats.creating} 个源类别会写入标注
+              </span>
+            </div>
+
+            {stats.missing > 0 && (
+              <div className="warn small">
+                还有 {stats.missing} 个源类别没有选定目标或填写新类别名。
+                请先处理，或点「未确认的设为跳过」。
+              </div>
+            )}
+
             <div className="modal-actions">
               <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>
                 取消
               </button>
-              <button type="button" className="btn-primary" disabled={busy} onClick={() => void doImport()}>
-                {busy ? '导入中（写入 staging 并激活）…' : '确认导入'}
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || stats.missing > 0 || stats.existing + stats.creating === 0}
+                onClick={() => void doImport()}
+              >
+                {busy ? '导入中（写入 staging 并激活）…' : `确认导入 ${stats.existing + stats.creating} 个类别`}
               </button>
             </div>
-          </div>
-        )}
-
-        {!preview && (
-          <div className="modal-actions">
-            <button type="button" className="btn-ghost" onClick={onClose}>取消</button>
           </div>
         )}
       </div>

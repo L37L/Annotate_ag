@@ -423,7 +423,12 @@ export default function AgentPanel({
     setStopping(false)
     setError('')
     try {
-      const r = await api.confirmSession(session.id, body)
+      // tool_call_id 对同一张卡片稳定：超时重试时带上它，服务端能识别
+      // 「这件事已经做过」并直接返回第一次的结果，而不是再建一个任务。
+      const r = await api.confirmSession(session.id, {
+        ...body,
+        idempotency_key: previous?.tool_call_id || undefined,
+      })
       applyPending(r.paused ? r.pending : null)
       if (r.error) setError(r.error)
       await refresh()
@@ -582,70 +587,75 @@ export default function AgentPanel({
         )}
       </div>
 
-      {/* 处理中时不显示选项卡：避免旧卡片在请求返回前继续占着面板 */}
-      {pending && !busy && (
-        <PendingCard
-          pending={pending}
-          busy={busy}
-          collapsed={pendingCollapsed}
-          onToggle={() => setPendingCollapsed((v) => !v)}
-          onConfirm={confirm}
-          onOpenSheet={onOpenSheet}
-        />
+      {/* 操作卡片放在独立滚动区：对话再长也不能把待确认卡片压扁。
+          处理中时不显示选项卡，避免旧卡片在请求返回前继续占着面板。 */}
+      {((pending && !busy) || (taskInfo && !taskDismissed)) && (
+        <div className="agent-cards">
+          {pending && !busy && (
+            <PendingCard
+              pending={pending}
+              busy={busy}
+              collapsed={pendingCollapsed}
+              onToggle={() => setPendingCollapsed((v) => !v)}
+              onConfirm={confirm}
+              onOpenSheet={onOpenSheet}
+            />
+          )}
+
+          {taskInfo && !taskDismissed && (
+            <TaskResultCard
+              task={taskInfo}
+              summary={taskSummary}
+              busy={busy}
+              collapsed={taskCollapsed}
+              onToggle={() => setTaskCollapsed((v) => !v)}
+              onDismiss={dismissTask}
+              onOpenImage={(id) => {
+                setTaskCollapsed(true)
+                nav(`/p/${projectId}/review?image=${id}`)
+              }}
+              onOpenBatch={() => {
+                setTaskCollapsed(true)
+                nav(`/p/${projectId}?task=${taskInfo.id}`)
+              }}
+              onOpenExport={() => {
+                setTaskCollapsed(true)
+                nav(`/p/${projectId}/export`)
+              }}
+              onOpenReview={(comparisonId?: string) => {
+                setTaskCollapsed(true)
+                nav(`/p/${projectId}/review${comparisonId ? `?comparison=${comparisonId}` : ''}`)
+              }}
+              onSatisfied={(isBatch: boolean) => {
+                setTaskCollapsed(true)
+                void send(
+                  isBatch
+                    ? '这批小批量结果我看过了，满意。请继续处理全部图片。'
+                    : '这批标注结果我看过了，满意。',
+                )
+              }}
+              onRetryKeep={() => {
+                setTaskCollapsed(true)
+                void send('这批结果不满意。请换一个方案重新探测，保留本批已有标注。')
+              }}
+              onRetryDiscard={() => void retryDiscard()}
+              onFeedback={() => {
+                setTaskCollapsed(true)
+                void send(
+                  '我已手动调整了部分标注。请对比当前结果与自动结果，' +
+                    '并检查有没有重复标注或边缘问题，给出优化建议。',
+                )
+              }}
+              onRefresh={() => void refreshTaskSummary()}
+            />
+          )}
+        </div>
       )}
 
       {taskInfo && taskDismissed && (
         <button type="button" className="task-card-restore" onClick={showTask}>
           上次任务：{TASK_STATE_TEXT[taskInfo.state]} · 查看结果
         </button>
-      )}
-
-      {taskInfo && !taskDismissed && (
-        <TaskResultCard
-          task={taskInfo}
-          summary={taskSummary}
-          busy={busy}
-          collapsed={taskCollapsed}
-          onToggle={() => setTaskCollapsed((v) => !v)}
-          onDismiss={dismissTask}
-          onOpenImage={(id) => {
-            setTaskCollapsed(true)
-            nav(`/p/${projectId}/review?image=${id}`)
-          }}
-          onOpenBatch={() => {
-            setTaskCollapsed(true)
-            nav(`/p/${projectId}?task=${taskInfo.id}`)
-          }}
-          onOpenExport={() => {
-            setTaskCollapsed(true)
-            nav(`/p/${projectId}/export`)
-          }}
-          onOpenReview={(comparisonId?: string) => {
-            setTaskCollapsed(true)
-            nav(`/p/${projectId}/review${comparisonId ? `?comparison=${comparisonId}` : ''}`)
-          }}
-          onSatisfied={(isBatch: boolean) => {
-            setTaskCollapsed(true)
-            void send(
-              isBatch
-                ? '这批小批量结果我看过了，满意。请继续处理全部图片。'
-                : '这批标注结果我看过了，满意。',
-            )
-          }}
-          onRetryKeep={() => {
-            setTaskCollapsed(true)
-            void send('这批结果不满意。请换一个方案重新探测，保留本批已有标注。')
-          }}
-          onRetryDiscard={() => void retryDiscard()}
-          onFeedback={() => {
-            setTaskCollapsed(true)
-            void send(
-              '我已手动调整了部分标注。请对比当前结果与自动结果，' +
-                '并检查有没有重复标注或边缘问题，给出优化建议。',
-            )
-          }}
-          onRefresh={() => void refreshTaskSummary()}
-        />
       )}
 
       {error && <div className="err small pad">{error}</div>}
@@ -1332,14 +1342,16 @@ function DeleteCard({
       {!collapsed && (
         <>
           {pending.reason && <p className="pending-q">{pending.reason}</p>}
-          <ul className="small" style={{ margin: '6px 0', paddingLeft: 18 }}>
-            {items.slice(0, 20).map((it) => (
-              <li key={it.annotation_id}>
-                #{it.annotation_id} · {it.image} · {it.class_name} · 分数{' '}
-                {it.score.toFixed(3)} · 面积 {Math.round(it.area)}
-              </li>
-            ))}
-          </ul>
+          <div className="pending-list">
+            <ul className="small" style={{ margin: '6px 0', paddingLeft: 18 }}>
+              {items.slice(0, 20).map((it) => (
+                <li key={it.annotation_id}>
+                  #{it.annotation_id} · {it.image} · {it.class_name} · 分数{' '}
+                  {it.score.toFixed(3)} · 面积 {Math.round(it.area)}
+                </li>
+              ))}
+            </ul>
+          </div>
           {items.length > 20 && (
             <p className="small">另有 {items.length - 20} 条未展开。</p>
           )}

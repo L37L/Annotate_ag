@@ -62,7 +62,10 @@ def claim(body: ClaimIn) -> dict:
     """worker 认领一个待处理作业。没有可做的工作时返回 job=None。"""
     _WORKERS[body.worker_id] = db.now()
     lease = int(get_config().get("tasks.job_lease_seconds", 900))
-    job = repo.claim_job(body.worker_id, lease_seconds=lease)
+    max_attempts = int(get_config().get("tasks.job_max_attempts", 3))
+    job = repo.claim_job(
+        body.worker_id, lease_seconds=lease, max_attempts=max_attempts,
+    )
 
     if job is None:
         return {"job": None}

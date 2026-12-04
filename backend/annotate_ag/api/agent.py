@@ -13,8 +13,15 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from ..agent.loop import AgentLoop, request_cancel
+from ..agent.loop import (
+    AgentBusy,
+    AgentLoop,
+    ConfirmConflict,
+    request_cancel,
+    session_guard,
+)
 from ..agent.llm import LLMError, get_provider
+from ..services import idempotency
 from ..services import repository as repo
 
 logger = logging.getLogger(__name__)
@@ -35,6 +42,9 @@ class ConfirmIn(BaseModel):
     spec: dict[str, Any] | None = None
     # 对 ask_human 的回答
     answer: str = ""
+    # 幂等键：同一张确认卡片超时重试时带同一个值；不传则用 pending 的
+    # tool_call_id 兜底（同一张卡片天然稳定）。
+    idempotency_key: str = ""
 
 
 @router.post("/projects/{project_id}/agent/sessions")
@@ -181,20 +191,58 @@ def send_message(session_id: str, body: MessageIn) -> dict:
     except LLMError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    result = loop.send(body.content)
+    try:
+        with session_guard(session_id):
+            result = loop.send(body.content)
+    except AgentBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if result.error:
         # 模型调用失败：把错误如实返回，前端展示给用户
         logger.warning("会话 %s 出错：%s", session_id, result.error)
     return _result_payload(session_id, result)
 
 
+def _confirm_key(session_id: str, body: ConfirmIn, pending: dict) -> str:
+    """确认请求的幂等键。
+
+    优先用前端带来的键（同一张卡片重试时保持不变）；没带就用 pending 的
+    tool_call_id——它由模型生成、每张卡片唯一，且重试前后都不变。
+    """
+    raw = (body.idempotency_key or "").strip() or str(
+        (pending or {}).get("tool_call_id") or ""
+    )
+    return f"agent_confirm:{session_id}:{raw}" if raw else ""
+
+
 @router.post("/agent/sessions/{session_id}/confirm")
 def confirm(session_id: str, body: ConfirmIn) -> dict:
-    """用户对挂起的请求作出回应（确认计划卡片 / 回答提问）。"""
+    """用户对挂起的请求作出回应（确认计划卡片 / 回答提问）。
+
+    重试语义：同一个幂等键完成后再次请求，直接返回第一次的响应；
+    正在执行时返回 409。真正执行前会原子取走 pending，因此即使两个
+    请求用了不同的键，也只有第一个会执行（不会建两个任务）。
+    """
     session = repo.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="会话不存在")
+
+    pending = session.get("pending_json") or {}
+    key = _confirm_key(session_id, body, pending)
+    owned = False
+    if key:
+        status, stored = idempotency.begin(key, "agent_confirm")
+        if status == "done":
+            return stored
+        if status == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="这次确认正在处理中，请稍候刷新会话。",
+            )
+        owned = True
+
     if session.get("state") != "awaiting_confirm":
+        if owned:
+            idempotency.abort(key)
         raise HTTPException(
             status_code=409,
             detail=f"当前会话没有待确认的事项（状态：{session.get('state')}）",
@@ -203,10 +251,31 @@ def confirm(session_id: str, body: ConfirmIn) -> dict:
     try:
         loop = AgentLoop(session_id)
     except LLMError as exc:
+        if owned:
+            idempotency.abort(key)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    result = loop.confirm(approved=body.approved, spec=body.spec, answer=body.answer)
-    return _result_payload(session_id, result)
+    try:
+        with session_guard(session_id):
+            result = loop.confirm(
+                approved=body.approved, spec=body.spec, answer=body.answer,
+            )
+    except (AgentBusy, ConfirmConflict) as exc:
+        if owned:
+            idempotency.abort(key)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception:
+        if owned:
+            idempotency.abort(key)
+        raise
+
+    payload = _result_payload(session_id, result)
+    if key:
+        try:
+            idempotency.finish(key, payload)
+        except Exception:  # noqa: BLE001 - 记录失败不该让已完成的确认变成 500
+            logger.exception("保存确认幂等记录失败 key=%s", key)
+    return payload
 
 
 def _result_payload(session_id: str, result) -> dict:

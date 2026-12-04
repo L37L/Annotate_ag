@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
+from ..services import idempotency
 from ..services import repository as repo
 from ..services import tasks as task_service
 
@@ -26,17 +27,54 @@ class TaskCreateIn(BaseModel):
 
 
 @router.post("/projects/{project_id}/tasks")
-def create_task(project_id: str, body: TaskCreateIn) -> dict:
-    """按 TaskSpec 建任务：解析图片集合并为每张图拆一个 job。"""
+def create_task(
+    project_id: str,
+    body: TaskCreateIn,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    """按 TaskSpec 建任务：解析图片集合并为每张图拆一个 job。
+
+    带 `Idempotency-Key` 时，请求超时后重试不会建出第二个任务：
+    完成后重试直接返回第一次的响应，执行中重试返回 409。
+    """
+    raw = (idempotency_key or "").strip()
+    key = f"task:{project_id}:{raw}" if raw else ""
+    owned = False
+    if key:
+        status, stored = idempotency.begin(key, "task_create")
+        if status == "done":
+            return stored
+        if status == "running":
+            raise HTTPException(
+                status_code=409, detail="这个建任务请求正在执行，请稍候刷新。",
+            )
+        owned = True
     try:
         task = task_service.create_annotation_task(
             project_id, body.spec, name=body.name, image_ids=body.image_ids
         )
+        # 任务已经落库；进度查询失败不能让接口 500，否则客户端重试会再建一个
+        # （幂等键此时被 abort）。进度可以稍后从 /tasks/{id} 再取。
+        try:
+            task["progress"] = repo.task_progress(task["id"])
+        except Exception:  # noqa: BLE001
+            logger.exception("读取新任务进度失败 task=%s", task.get("id"))
+        payload = {"task": task}
     except task_service.TaskError as exc:
+        if owned:
+            idempotency.abort(key)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        if owned:
+            idempotency.abort(key)
+        raise
 
-    task["progress"] = repo.task_progress(task["id"])
-    return {"task": task}
+    if owned:
+        try:
+            idempotency.finish(key, payload)
+        except Exception:  # noqa: BLE001 - 记录失败不该让已建好的任务变成 500
+            logger.exception("保存建任务幂等记录失败 key=%s", key)
+    return payload
 
 
 @router.get("/tasks/{task_id}")

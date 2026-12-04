@@ -31,6 +31,10 @@ class ImportIn(PreviewIn):
         default_factory=dict,
         description='外部类别 -> {"class_id":N} | {"new":{...}} | {"skip":true}',
     )
+    source_names: dict[str, str] = Field(
+        default_factory=dict,
+        description="外部类别 key -> 用户确认的源类别名（用于 class.txt 与 ID 对不上时）",
+    )
     replace_existing: bool = True
     name: str = ""
 
@@ -75,6 +79,7 @@ def run_import(project_id: str, body: ImportIn) -> dict:
             replace_existing=bool(body.replace_existing),
             name=body.name,
             classes_path=body.classes_path,
+            source_names=body.source_names,
         )
     except HTTPException:
         raise

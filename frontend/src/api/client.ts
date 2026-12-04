@@ -233,8 +233,16 @@ export const api = {
   ) => post<QualityReport>(`/api/projects/${projectId}/annotations/dedupe`, body),
 
   // ---------------- 任务 ----------------
-  createTask: (projectId: string, body: { spec: Record<string, unknown>; name?: string; image_ids?: number[] }) =>
-    post<{ task: Task }>(`/api/projects/${projectId}/tasks`, body),
+  createTask: (
+    projectId: string,
+    body: { spec: Record<string, unknown>; name?: string; image_ids?: number[] },
+    idempotencyKey?: string,
+  ) =>
+    request<{ task: Task }>(`/api/projects/${projectId}/tasks`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+    }),
   getTask: (taskId: string) => request<{ task: Task }>(`/api/tasks/${taskId}`),
   listTasks: (projectId: string, limit = 50) =>
     request<{ tasks: Task[] }>(`/api/projects/${projectId}/tasks?limit=${limit}`),
@@ -258,8 +266,16 @@ export const api = {
   // ---------------- 导出 ----------------
   previewExport: (projectId: string, body: { export: ExportSpecPayload; only_verified?: boolean; image_ids?: number[] }) =>
     post<ExportPreview>(`/api/projects/${projectId}/export/preview`, body),
-  runExport: (projectId: string, body: { export: ExportSpecPayload; output_name?: string; image_ids?: number[] }) =>
-    post<ExportResult>(`/api/projects/${projectId}/export`, body),
+  runExport: (
+    projectId: string,
+    body: { export: ExportSpecPayload; output_name?: string; image_ids?: number[] },
+    idempotencyKey?: string,
+  ) =>
+    request<ExportResult>(`/api/projects/${projectId}/export`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+    }),
   listExports: () =>
     request<{ exports: { name: string; path: string; size_bytes: number; modified: number }[] }>('/api/exports'),
 
@@ -293,6 +309,7 @@ export const api = {
       path: string
       format: string
       class_map: Record<string, unknown>
+      source_names?: Record<string, string>
       replace_existing?: boolean
       name?: string
       classes_path?: string
@@ -377,8 +394,13 @@ export const api = {
     post<AgentReply>(`/api/agent/sessions/${sessionId}/messages`, { content }),
   cancelAgentSession: (sessionId: string) =>
     post<{ ok: boolean; message: string }>(`/api/agent/sessions/${sessionId}/cancel`, {}),
-  confirmSession: (sessionId: string, body: { approved?: boolean; spec?: Record<string, unknown>; answer?: string }) =>
-    post<AgentReply>(`/api/agent/sessions/${sessionId}/confirm`, body),
+  confirmSession: (sessionId: string, body: {
+    approved?: boolean
+    spec?: Record<string, unknown>
+    answer?: string
+    /** 同一张确认卡片重试时保持不变；服务端据此返回第一次的结果 */
+    idempotency_key?: string
+  }) => post<AgentReply>(`/api/agent/sessions/${sessionId}/confirm`, body),
 }
 
 export type Api = typeof api

@@ -169,6 +169,11 @@ def maybe_finish(task_id: str) -> None:
     放在这里而不是 worker 里：worker 可能中途消失，任务状态最终要由
     持有队列的一方判定，否则会出现「任务永远显示 running」。
     """
+    task = repo.get_task(task_id)
+    # 只推进仍在跑的任务：recall/回收逻辑也可能在任务已取消或已结束后
+    # 标记失败作业，不能把 cancelled/done 覆盖成 partial。
+    if task is None or task["state"] not in ("pending", "running"):
+        return
     p = repo.task_progress(task_id)
     if not p["total"] or p["done"] + p["failed"] < p["total"]:
         return

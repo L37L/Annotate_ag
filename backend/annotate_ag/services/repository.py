@@ -981,21 +981,59 @@ def task_result_stats(task_id: str) -> dict[str, Any]:
     }
 
 
-def claim_job(worker_id: str, lease_seconds: int = 900) -> dict[str, Any] | None:
+def claim_job(worker_id: str, lease_seconds: int = 900,
+              max_attempts: int = 0) -> dict[str, Any] | None:
     """认领一个待处理的作业（worker 主动拉取）。
 
     用 `UPDATE ... RETURNING` 在一条语句里完成「挑一个 + 标记为 running」，
     避免两个 worker 抢到同一个 job。同时把租约过期的 running job 回收，
     这样 worker 崩溃后任务不会永久卡住。
+
+    ``max_attempts`` 是同一个 job 被认领的次数上限（<=0 表示不限制）。
+    毒任务（一张图稳定让 worker 崩溃）以前会被无限重派：worker 一崩、
+    租约过期、又认领，任务永远跑不完。达到上限后直接标 failed，
+    由任务状态机收尾，用户可以在任务详情里点「重试」显式重跑。
     """
     ts = db.now()
+    max_attempts = int(max_attempts or 0)
+    failed_task_ids: set[str] = set()
     with db.transaction() as conn:
-        # 回收租约过期的作业
-        conn.execute(
-            "UPDATE job SET state = 'queued', worker_id = '', updated_at = ? "
-            "WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < ?",
-            (ts, ts),
-        )
+        if max_attempts > 0:
+            # 达到上限且已掉线的作业：停止重派
+            error = f"超过最大尝试次数（{max_attempts}），已停止重派"
+            rows = conn.execute(
+                "UPDATE job SET state = 'failed', error = ?, lease_until = NULL, "
+                "updated_at = ? "
+                "WHERE state = 'running' AND lease_until IS NOT NULL "
+                "AND lease_until < ? AND attempts >= ? "
+                "RETURNING task_id",
+                (error, ts, ts, max_attempts),
+            ).fetchall()
+            failed_task_ids.update(str(r["task_id"]) for r in rows)
+
+            # 上限调小后可能留下「排队但 attempts 已超限」的作业，一并收掉，
+            # 否则它们永远不会被认领，任务也永远不结束。
+            rows = conn.execute(
+                "UPDATE job SET state = 'failed', error = ?, updated_at = ? "
+                "WHERE state = 'queued' AND attempts >= ? "
+                "RETURNING task_id",
+                (error, ts, max_attempts),
+            ).fetchall()
+            failed_task_ids.update(str(r["task_id"]) for r in rows)
+
+            # 未达上限的过期作业照常回收
+            conn.execute(
+                "UPDATE job SET state = 'queued', worker_id = '', updated_at = ? "
+                "WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < ? "
+                "AND attempts < ?",
+                (ts, ts, max_attempts),
+            )
+        else:
+            conn.execute(
+                "UPDATE job SET state = 'queued', worker_id = '', updated_at = ? "
+                "WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < ?",
+                (ts, ts),
+            )
         row = conn.execute(
             """
             UPDATE job
@@ -1005,13 +1043,25 @@ def claim_job(worker_id: str, lease_seconds: int = 900) -> dict[str, Any] | None
                  SELECT j.id FROM job j
                    JOIN task t ON t.id = j.task_id
                   WHERE j.state = 'queued' AND t.state IN ('pending', 'running')
+                    AND (? <= 0 OR j.attempts < ?)
                   ORDER BY j.id
                   LIMIT 1
              )
             RETURNING id, task_id, image_id, payload_json, attempts
             """,
-            (worker_id, ts + lease_seconds, ts),
+            (worker_id, ts + lease_seconds, ts, max_attempts, max_attempts),
         ).fetchone()
+
+    # 有作业因超过尝试次数被标记失败时，顺手推进任务状态，避免任务一直
+    # 显示 running（前端轮询会再触发，但这里主动收尾更及时）。
+    for task_id in failed_task_ids:
+        try:
+            from .tasks import maybe_finish
+
+            maybe_finish(task_id)
+        except Exception:  # noqa: BLE001 - 收尾失败不影响认领其他作业
+            logger.exception("尝试次数超限后收尾任务失败 task=%s", task_id)
+
     if row is None:
         return None
 
@@ -1127,10 +1177,15 @@ def discard_task_results(task_id: str) -> dict[str, int]:
 
 
 def reset_failed_jobs(task_id: str) -> int:
-    """把失败作业重置为待处理，用于重跑。"""
+    """把失败作业重置为待处理，用于重跑。
+
+    同时把 attempts 清零：不重置的话，因「超过最大尝试次数」失败的作业
+    一放回队列就会被立刻判定超限，用户点重试等于没点。
+    """
     with db.transaction() as conn:
         cur = conn.execute(
-            "UPDATE job SET state = 'queued', error = '', updated_at = ? "
+            "UPDATE job SET state = 'queued', error = '', attempts = 0, "
+            "worker_id = '', lease_until = NULL, updated_at = ? "
             "WHERE task_id = ? AND state = 'failed'",
             (db.now(), task_id),
         )
@@ -1342,6 +1397,44 @@ def update_session(session_id: str, **fields: Any) -> None:
     if values:
         values["updated_at"] = db.now()
         db.update("agent_session", values, "id = ?", (session_id,))
+
+
+def claim_pending(session_id: str) -> dict[str, Any] | None:
+    """原子地取走会话里待确认的卡片。
+
+    确认请求可能因为超时被重试、也可能被并发提交。以前是「先读 pending，
+    干活，最后才清 pending」，两个请求会同时看到同一张卡片、各执行一次
+    （建任务就会变成两个任务）。这里在同一个 IMMEDIATE 事务里完成
+    「检查 + 读 + 清空」，只有第一个请求能拿到内容。
+
+    Returns:
+        被取走的 pending；会话不在 awaiting_confirm（或已被别人取走）时返回 None。
+    """
+    # SQLite 的 RETURNING 返回的是 UPDATE 之后的行，先清空再 RETURNING 只能
+    # 拿到 NULL。用 IMMEDIATE 事务把「读 pending → 置为已处理」串行化：
+    # 并发的第二个请求会等第一个提交，然后因为 state 已变而读不到。
+    with db.transaction(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT pending_json FROM agent_session "
+            "WHERE id = ? AND state = 'awaiting_confirm'",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "UPDATE agent_session SET state = 'active', pending_json = NULL, "
+            "updated_at = ? WHERE id = ?",
+            (db.now(), session_id),
+        )
+    raw = row["pending_json"]
+    if not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning("会话 %s 的 pending_json 不是合法 JSON", session_id)
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def append_message(session_id: str, role: str, content: str = "",

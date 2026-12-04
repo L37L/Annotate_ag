@@ -229,8 +229,8 @@ def test_yolo_detect_segment_split_and_invalid_lines(tmp_project_db):
     assert rows["2.png"]["split"] == "val"
 
 
-def test_yolo_without_class_file_uses_placeholders(tmp_project_db):
-    """没有 classes.txt 时不阻断导入，用 class_<id> 占位交给映射表。"""
+def test_yolo_without_class_file_leaves_name_for_mapping(tmp_project_db):
+    """没有类别文件时不要编造 class_<id> 名称，交给映射表确认语义。"""
     project_id = tmp_project_db["project"]["id"]
     root = tmp_project_db["cfg"].root
     labels = root / "labels"
@@ -239,9 +239,15 @@ def test_yolo_without_class_file_uses_placeholders(tmp_project_db):
 
     preview = label_import.preview(project_id, str(root))
     assert preview["annotations"] == 1
-    assert preview["classes"][0]["key"] == "yolo:1"
-    assert preview["classes"][0]["name"] == "class_1"
-    assert any("class_<id>" in w for w in preview["warnings"])
+    row = preview["classes"][0]
+    assert row["key"] == "yolo:1"
+    assert row["source_id"] == 1
+    assert row["name"] == ""
+    assert row["name_source"] == "none"
+    assert row["suggested_class_id"] is None
+    assert row["suggested_name"] == ""
+    assert preview["classes_file"]["mode"] == "none"
+    assert any("只有 ID" in w for w in preview["warnings"])
 
     res = label_import.run_import(
         project_id, str(root),
@@ -253,6 +259,280 @@ def test_yolo_without_class_file_uses_placeholders(tmp_project_db):
     assert len(anns) == 1
     boat = [c for c in repo.list_classes(project_id) if c["name"] == "boat"][0]
     assert int(anns[0]["class_id"]) == int(boat["id"])
+
+
+def test_yolo_partial_class_file_is_not_guessed_by_line_number(tmp_project_db):
+    """class.txt 只有部分名称、标注 ID 是全局编号时，不能按行号硬套。
+
+    真实例子：class.txt 有 9 行（boat/pontoon/buoy/pier/bridge/architecture/
+    islands/shore/pillar），标注里却是 1/9/10/32。旧实现会把 ID 1 叫成
+    pontoon、把 9/10/32 叫成 class_9，导入后和模型推理类别完全对不上。
+    """
+    project_id = tmp_project_db["project"]["id"]
+    root = tmp_project_db["cfg"].root
+    labels = root / "label_image"
+    labels.mkdir()
+    (labels / "class.txt").write_text(
+        "boat\npontoon\nbuoy\npier\nbridge\narchitecture\nislands\nshore\npillar",
+        encoding="utf-8",
+    )
+    (labels / "0.txt").write_text(
+        "1 0.1 0.1 0.1 0.1\n"
+        "9 0.3 0.3 0.1 0.1\n"
+        "10 0.5 0.5 0.1 0.1\n"
+        "32 0.7 0.7 0.1 0.1\n",
+        encoding="utf-8",
+    )
+
+    # 真实数据集就是直接选 label_image/ 这一层（同级有 images/）。
+    preview = label_import.preview(project_id, str(labels))
+    rows = {r["source_id"]: r for r in preview["classes"]}
+    assert sorted(rows) == [1, 9, 10, 32]
+    assert all(r["name"] == "" for r in rows.values())
+    assert all(r["name_trusted"] is False for r in rows.values())
+    assert rows[32]["candidates"] == [
+        "boat", "pontoon", "buoy", "pier", "bridge",
+        "architecture", "islands", "shore", "pillar",
+    ]
+    assert preview["classes_file"]["mode"] == "plain_untrusted"
+    assert preview["classes_file"]["path"].endswith("class.txt")
+    assert preview["classes_file"]["name_count"] == 9
+    assert any("ID 32" in w and "不是按行号" in w for w in preview["warnings"])
+
+
+def test_yolo_explicit_ids_with_gaps(tmp_project_db):
+    project_id = tmp_project_db["project"]["id"]
+    root = tmp_project_db["cfg"].root
+    labels = root / "labels"
+    labels.mkdir()
+    (labels / "0.txt").write_text(
+        "32 0.3 0.3 0.2 0.2\n7 0.7 0.7 0.2 0.2\n", encoding="utf-8",
+    )
+    classes = root / "my_classes.txt"
+    classes.write_text(
+        "1: boat\n9: pontoon\n10: buoy\n32: pillar\n", encoding="utf-8",
+    )
+
+    preview = label_import.preview(
+        project_id, str(root), classes_path=str(classes),
+    )
+    rows = {r["source_id"]: r for r in preview["classes"]}
+    assert rows[32]["key"] == "yolo:32"
+    assert rows[32]["name"] == "pillar"
+    assert rows[32]["name_source"] == "explicit"
+    assert rows[32]["candidates"] == []
+    assert preview["classes_file"]["mode"] == "explicit"
+    # 文件里没有 ID 7：不要编名字，提示用户确认
+    assert rows[7]["name"] == ""
+    assert any("没有覆盖源 ID 7" in w for w in preview["warnings"])
+
+
+def test_yolo_plain_class_file_1_based_when_max_id_equals_count(tmp_project_db):
+    project_id = tmp_project_db["project"]["id"]
+    root = tmp_project_db["cfg"].root
+    labels = root / "labels"
+    labels.mkdir()
+    (labels / "0.txt").write_text("2 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+    (labels / "classes.txt").write_text("boat\nbuoy\n", encoding="utf-8")
+
+    preview = label_import.preview(project_id, str(root))
+    row = preview["classes"][0]
+    assert row["source_id"] == 2
+    assert row["name"] == "buoy"
+    assert preview["classes_file"]["mode"] == "plain_1based"
+
+
+def test_yolo_mixed_indexed_and_plain_class_file_is_rejected(tmp_project_db):
+    project_id = tmp_project_db["project"]["id"]
+    root = tmp_project_db["cfg"].root
+    labels = root / "labels"
+    labels.mkdir()
+    (labels / "0.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+    classes = root / "bad_classes.txt"
+    classes.write_text("0: boat\nbuoy\n", encoding="utf-8")
+
+    with pytest.raises(label_import.ImportDataError, match="混用"):
+        label_import.preview(project_id, str(root), classes_path=str(classes))
+
+
+def test_import_rejects_placeholder_new_class_name(tmp_project_db):
+    """class_9 这类占位名不能作为新类别写进项目。"""
+    project_id = tmp_project_db["project"]["id"]
+    root = tmp_project_db["cfg"].root
+    labels = root / "labels"
+    labels.mkdir()
+    (labels / "0.txt").write_text("9 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+    with pytest.raises(label_import.ImportDataError, match="占位名"):
+        label_import.run_import(
+            project_id, str(root),
+            class_map={"yolo:9": {"new": {"name": "class_9", "name_en": "class_9"}}},
+        )
+
+
+def test_import_uses_source_names_for_untrusted_class_file(tmp_project_db):
+    """class.txt 对不上 ID 时，用户确认的源名称要写进 external_class。"""
+    project_id = tmp_project_db["project"]["id"]
+    root = tmp_project_db["cfg"].root
+    labels = root / "label_image"
+    labels.mkdir()
+    (labels / "class.txt").write_text("boat\npontoon\n", encoding="utf-8")
+    (labels / "0.txt").write_text("9 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+    res = label_import.run_import(
+        project_id, str(labels),
+        class_map={"yolo:9": {"new": {}}},
+        source_names={"yolo:9": "pontoon"},
+    )
+    assert res["import"]["state"] == "active"
+    image_id = _by_path(project_id)["0.png"]
+    ann = repo.list_annotations(image_id)[0]
+    assert ann["external_class"] == "pontoon"
+    pontoon = [c for c in repo.list_classes(project_id) if c["name"] == "pontoon"][0]
+    assert int(ann["class_id"]) == int(pontoon["id"])
+
+
+def test_preview_reuses_previous_import_mapping_as_suggestion(tmp_project_db):
+    """历史导入映射要作为建议带出来，同时过滤 class_9 这类占位名。"""
+    project_id = tmp_project_db["project"]["id"]
+    boat = repo.find_or_create_class(project_id, "船", "boat")
+    pontoon = repo.find_or_create_class(project_id, "pontoon", "pontoon")
+    from annotate_ag import db
+
+    for class_map in (
+        {"yolo:1": {"class_id": int(boat["id"])},
+         "yolo:9": {"new": {"name": "pontoon", "name_en": "pontoon"}},
+         "yolo:32": {"new": {"name": "class_32", "name_en": "class_32"}}},
+        {"yolo:1": {"class_id": int(boat["id"])}},
+        {"yolo:1": {"class_id": int(pontoon["id"])}},
+    ):
+        batch = import_store.create_import(
+            project_id, name="旧导入", fmt="yolo-detect",
+            source_path="/old/labels", class_map=class_map,
+        )
+        # 同一项目只允许一个 pending 批次；历史记录只需要保留映射。
+        db.update("label_import", {"state": "replaced"}, "id = ?", (batch["id"],))
+
+    root = tmp_project_db["cfg"].root
+    labels = root / "labels"
+    labels.mkdir()
+    (labels / "0.txt").write_text(
+        "1 0.1 0.1 0.1 0.1\n"
+        "9 0.3 0.3 0.1 0.1\n"
+        "32 0.5 0.5 0.1 0.1\n",
+        encoding="utf-8",
+    )
+
+    preview = label_import.preview(project_id, str(root))
+    rows = {r["source_id"]: r for r in preview["classes"]}
+    assert rows[1]["suggested_class_id"] == int(boat["id"])
+    assert rows[1]["suggested_source"] == "history"
+    assert rows[1]["history"]["conflict"] is True
+    assert rows[1]["history"]["votes"] == 2
+    assert rows[9]["suggested_class_id"] == int(pontoon["id"])
+    # class_32 是占位名，不应参与历史建议
+    assert rows[32]["history"] is None
+    assert rows[32]["suggested_class_id"] is None
+    assert rows[32]["suggested_name"] == ""
+    assert preview["mapping_suggestions"] == {
+        "matched": 2, "new": 0, "unresolved": 1,
+    }
+
+
+def test_yolo_images_dir_finds_sibling_labels(tmp_project_db):
+    """项目 root_dir 直接是 images/ 时，自动去同级找 labels/。"""
+    project_id = tmp_project_db["project"]["id"]
+    root = tmp_project_db["cfg"].root
+    labels = root / "labels"
+    labels.mkdir()
+    (labels / "class.txt").write_text("boat\n", encoding="utf-8")
+    (labels / "0.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+    preview = label_import.preview(project_id, str(tmp_project_db["images_dir"]))
+    assert preview["format"].startswith("yolo")
+    assert preview["images_matched"] == 3
+    assert preview["classes"][0]["name"] == "boat"
+    assert preview["classes_file"]["path"].endswith("labels/class.txt")
+
+
+def test_yolo_images_dir_without_sibling_labels_raises(tmp_project_db):
+    project_id = tmp_project_db["project"]["id"]
+    with pytest.raises(label_import.ImportDataError, match="图片目录"):
+        label_import.preview(project_id, str(tmp_project_db["images_dir"]))
+
+
+def test_yolo_dataset_root_with_label_image_subdir(tmp_project_db):
+    """数据集根目录下 images/ 与 label_image/ 平级时，也能自动找到标签目录。"""
+    project_id = tmp_project_db["project"]["id"]
+    root = tmp_project_db["cfg"].root
+    labels = root / "label_image"
+    labels.mkdir()
+    (labels / "class.txt").write_text("unused\nboat\n", encoding="utf-8")
+    (labels / "0.txt").write_text("1 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+    preview = label_import.preview(project_id, str(root))
+    assert preview["format"].startswith("yolo")
+    assert preview["images_matched"] == 3
+    assert preview["classes"][0]["name"] == "boat"
+    assert preview["classes_file"]["path"].endswith("label_image/class.txt")
+
+
+def test_preview_reuses_previous_source_names(tmp_project_db):
+    """上次导入填过的源类别名，下次预览同一 ID 时直接带出来。"""
+    project_id = tmp_project_db["project"]["id"]
+    root = tmp_project_db["cfg"].root
+    labels = root / "labels"
+    labels.mkdir()
+    (labels / "0.txt").write_text("1 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+    from annotate_ag import db
+
+    batch = import_store.create_import(
+        project_id, name="旧导入", fmt="yolo-detect",
+        source_path="/old/labels", class_map={},
+    )
+    db.update(
+        "label_import",
+        {"stats_json": json.dumps({"source_names": {"yolo:1": "boat"}})},
+        "id = ?", (batch["id"],),
+    )
+
+    preview = label_import.preview(project_id, str(root))
+    row = preview["classes"][0]
+    assert row["source_id"] == 1
+    assert row["history"]["source_name"] == "boat"
+    assert row["history"]["name"] == ""
+    assert row["suggested_class_id"] is None
+
+
+def test_preview_derives_source_name_from_previous_annotations(tmp_project_db):
+    """老批次没有 source_names 统计时，从 external_class 反推唯一源名称。"""
+    project_id = tmp_project_db["project"]["id"]
+    root = tmp_project_db["cfg"].root
+    labels = root / "labels"
+    labels.mkdir()
+    (labels / "class.txt").write_text("boat\n", encoding="utf-8")
+    (labels / "0.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+    res = label_import.run_import(
+        project_id, str(root),
+        class_map={"yolo:0": {"new": {"name": "boat", "name_en": "boat"}}},
+        source_names={"yolo:0": "ship"},
+    )
+    batch_id = res["import"]["id"]
+    stats = dict(res["import"].get("stats_json") or {})
+    assert stats["source_names"] == {"yolo:0": "ship"}
+    stats.pop("source_names")
+
+    from annotate_ag import db
+
+    db.update(
+        "label_import", {"stats_json": json.dumps(stats)}, "id = ?", (batch_id,),
+    )
+
+    preview = label_import.preview(project_id, str(root))
+    row = preview["classes"][0]
+    assert row["history"]["source_name"] == "ship"
 
 
 def test_yolo_singular_class_txt_is_auto_detected(tmp_project_db):

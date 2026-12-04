@@ -105,6 +105,9 @@ tasks:
   progress_every_n_images: 10
   progress_every_seconds: 2.0
   job_lease_seconds: 900       # worker 认领任务后的租约；超时未心跳则回收
+  # 同一个作业最多被认领几次。worker 崩溃/毒任务会反复超过租约，没有上限就
+  # 会被无限重派；达到上限后作业标 failed，可在任务详情里手动「重试」。
+  job_max_attempts: 3
 
 imports:
   # 单次同步导入的上限（防误导入整个大盘）。超出请拆分数据集。

@@ -5,10 +5,11 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from ..schemas import ExportSpec
+from ..services import idempotency
 from ..services import repository as repo
 from ..services import storage
 from ..services.exporters import (
@@ -173,8 +174,45 @@ def _preview_tree(spec: ExportSpec, splits: list[str]) -> list[str]:
 
 
 @router.post("/projects/{project_id}/export")
-def run_export(project_id: str, body: ExportIn) -> dict:
-    """执行导出。"""
+def run_export(
+    project_id: str,
+    body: ExportIn,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    """执行导出。
+
+    导出会清空并重写同名目录，本身不会产生两份数据；但两个并发请求同时
+    清理/写入同一个目录会互相踩。带 `Idempotency-Key` 时，完成后重试直接
+    返回第一次的结果，执行中重试返回 409。
+    """
+    raw = (idempotency_key or "").strip()
+    # 预览不落盘，不需要幂等记录；避免同键先预览、后真正导出时拿到预览结果。
+    key = f"export:{project_id}:{raw}" if raw and not body.dry_run else ""
+    owned = False
+    if key:
+        status, stored = idempotency.begin(key, "export")
+        if status == "done":
+            return stored
+        if status == "running":
+            raise HTTPException(
+                status_code=409, detail="这次导出正在执行，请稍候刷新。",
+            )
+        owned = True
+    try:
+        payload = _run_export(project_id, body)
+    except Exception:
+        if owned:
+            idempotency.abort(key)
+        raise
+    if owned:
+        try:
+            idempotency.finish(key, payload)
+        except Exception:  # noqa: BLE001 - 记录失败不该让已完成的导出变成 500
+            logger.exception("保存导出幂等记录失败 key=%s", key)
+    return payload
+
+
+def _run_export(project_id: str, body: ExportIn) -> dict:
     if body.dry_run:
         return preview_export(project_id, body)
 

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
@@ -58,6 +59,42 @@ def _cancel_event(session_id: str) -> threading.Event:
         return ev
 
 
+class AgentBusy(RuntimeError):
+    """同一会话已有 Agent 循环在跑。"""
+
+
+#: 每个会话一把非阻塞锁。一轮 Agent 可能跑几十秒，期间用户可能重复点发送/
+#: 确认；两个循环同时写同一份消息历史会交错出非法上下文。API 是单进程，
+#: 进程内锁足够；多进程部署需要换成数据库租约。
+_SESSION_LOCKS: dict[str, threading.Lock] = {}
+_SESSION_LOCKS_GUARD = threading.Lock()
+
+
+def _session_lock(session_id: str) -> threading.Lock:
+    with _SESSION_LOCKS_GUARD:
+        lock = _SESSION_LOCKS.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _SESSION_LOCKS[session_id] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def session_guard(session_id: str):
+    """同一会话同一时刻只允许一个 Agent 循环。
+
+    非阻塞：正在跑的时候直接让调用方回 409，而不是排队——用户看到
+    “正在执行”比请求卡住几十秒更清楚。
+    """
+    lock = _session_lock(session_id)
+    if not lock.acquire(blocking=False):
+        raise AgentBusy("这一轮还在执行中，请稍候再试。")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def request_cancel(session_id: str) -> None:
     _cancel_event(session_id).set()
 
@@ -96,6 +133,13 @@ def _row_value(row: Any, key: str, default: Any = None) -> Any:
     except (KeyError, IndexError, TypeError):
         return default
     return value if value is not None else default
+
+
+class ConfirmConflict(RuntimeError):
+    """确认卡片已经被处理过，或另一个请求正在处理它。
+
+    API 层把它翻译成 409：前端收到后应刷新会话，而不是重复执行。
+    """
 
 
 class AgentLoop:
@@ -140,12 +184,17 @@ class AgentLoop:
             spec: 用户编辑后的 spec（前端允许改提示词/阈值/张数）
             answer: 对 ask_human 的回答
         """
-        # 重新读一次会话：挂起状态是在 `_run()` 里写进库的，
-        # 而 self.session 是构造时（可能是好几轮之前）读的快照。
-        # 缓存这份状态会让「复用同一个 loop 实例」静默读到空的 pending，
-        # 进而不认识待确认的动作。每次都从库里取最省心。
+        # 原子地取走 pending：确认请求可能超时重试、也可能被并发提交。
+        # 只有第一个请求能拿到内容，后面的直接拒绝——否则「确认建任务」
+        # 并发两次会建出两个任务。状态清空也在这一步完成，等真正执行
+        # 有副作用的动作时，会话已经不在 awaiting_confirm 了。
+        pending = repo.claim_pending(self.session_id)
+        if pending is None:
+            self.session = repo.get_session(self.session_id) or self.session
+            raise ConfirmConflict(
+                "这次确认已经处理过，或正在另一处处理中。请刷新会话查看最新状态。"
+            )
         self.session = repo.get_session(self.session_id) or self.session
-        pending = self.session.get("pending_json") or {}
         action = pending.get("action")
         # 容错：万一某个工具忘了带 action，但有 awaiting_human 标记，
         # 就按提问处理——总比把用户的回答丢掉、回一句「未知动作」要好。
@@ -651,25 +700,94 @@ class AgentLoop:
 
         顺序固定：系统提示词在最前（**必须稳定**，这是 DeepSeek 上下文缓存命中的前提），
         之后才是历史消息。系统提示词里绝不能塞时间戳、随机 id、未排序的 JSON。
+
+        一轮 Agent 不是原子的：assistant 的 tool_calls 先落库，工具执行完
+        才写 tool 结果。进程如果在两者之间退出，历史里就留下一个永远闭不上
+        的 tool_call——下一轮直接发给模型会被 API 判为非法，模型也不知道
+        那次工具到底做没做。这里在组装时补一条 `interrupted=true` 的 tool
+        消息并落库：明确告诉模型「结果没有记录，不要假设成功」，历史也恢复合法。
+
+        ``awaiting_confirm`` 里的 pending tool_call 是**正常**的未闭合状态
+        （正等用户点确认），不能当成中断补结果，否则确认卡片会被绕过去。
         """
+        session = repo.get_session(self.session_id) or {}
+        protected_call_id = ""
+        if session.get("state") == "awaiting_confirm":
+            protected_call_id = str(
+                (session.get("pending_json") or {}).get("tool_call_id") or ""
+            )
+
+        rows = repo.list_messages(self.session_id, limit=200)
+
+        # 工具结果按 tool_call_id 索引。正常历史里它紧跟在 assistant 后面；
+        # 中断后补写的消息 id 更大，物理顺序可能靠后，但输出时仍必须放回
+        # 对应 tool_call 的位置，否则不符合 OpenAI 的消息顺序要求。
+        tool_by_call: dict[str, dict[str, Any]] = {}
+        for m in rows:
+            if m["role"] == "tool" and m.get("tool_call_id"):
+                tool_by_call[str(m["tool_call_id"])] = m
+
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._system_with_context()}
         ]
-        for m in repo.list_messages(self.session_id, limit=200):
+        repaired: list[tuple[str, str]] = []
+
+        for m in rows:
             role = m["role"]
             if role == "user":
                 messages.append({"role": "user", "content": m["content"]})
             elif role == "assistant":
                 msg: dict[str, Any] = {"role": "assistant", "content": m["content"] or ""}
-                if m.get("tool_calls_json"):
-                    msg["tool_calls"] = m["tool_calls_json"]
+                calls = m.get("tool_calls_json") or []
+                if calls:
+                    msg["tool_calls"] = calls
                 messages.append(msg)
+                for tc in calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    call_id = str(tc.get("id") or "")
+                    if not call_id:
+                        continue
+                    response = tool_by_call.get(call_id)
+                    if response is not None:
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": response["content"],
+                        })
+                    elif call_id == protected_call_id:
+                        # 用户还没确认这张卡片，保持悬而未决
+                        continue
+                    else:
+                        name = str(((tc.get("function") or {}).get("name")) or "")
+                        content = json.dumps(
+                            _interrupted_tool_result(name), ensure_ascii=False,
+                        )
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": content,
+                        })
+                        repaired.append((call_id, name))
             elif role == "tool":
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": m.get("tool_call_id", ""),
-                    "content": m["content"],
-                })
+                # 已在对应 assistant 的 tool_calls 处输出；孤儿 tool 消息
+                # 不发给模型（否则 API 会报没有对应的 tool_call）。
+                continue
+
+        for call_id, name in repaired:
+            try:
+                repo.append_message(
+                    self.session_id, "tool",
+                    content=json.dumps(
+                        _interrupted_tool_result(name), ensure_ascii=False,
+                    ),
+                    tool_call_id=call_id, name=name,
+                )
+            except Exception:  # noqa: BLE001 - 内存里的修复消息已足够本轮调用
+                logger.exception(
+                    "补写中断工具结果失败 session=%s call=%s",
+                    self.session_id, call_id,
+                )
         return messages
 
     def _system_with_context(self) -> str:
@@ -705,6 +823,30 @@ class AgentLoop:
         if memory_ctx:
             parts.append(memory_ctx)
         return "\n".join(parts)
+
+
+def _interrupted_tool_result(name: str) -> dict[str, Any]:
+    """工具执行与结果落库之间进程中断时，补在历史里的 tool 结果。
+
+    核心语义是「不知道」，不是「失败」：不能告诉模型失败（它可能已经执行了），
+    也不能说成功（没有记录）。让它先查询现状，再决定是否重试。
+    """
+    hints = {
+        "create_task": "建任务必须先经用户确认；先查询任务列表，再决定是否重新生成确认卡片。",
+        "delete_annotations": "删除必须先经用户确认；先查询这些标注是否还在。",
+        "export_dataset": "导出可能已经写入同一个目录；先查看导出记录，确认后再重跑。",
+        "probe_prompt": "探测结果没有记录，需要时重新探测。",
+        "compare_tiling": "对照探测结果没有记录，需要时重新执行。",
+    }
+    return {
+        "ok": False,
+        "interrupted": True,
+        "error": (
+            "工具结果未写回：可能是执行中途服务中断，也可能是同一轮里前一个"
+            "工具在等待用户确认而没有执行。不要假设它成功。"
+        ),
+        "hint": hints.get(name, "需要时重新调用该工具。"),
+    }
 
 
 def _merge_usage(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:

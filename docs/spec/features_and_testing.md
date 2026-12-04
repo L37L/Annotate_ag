@@ -1,6 +1,6 @@
 # Annotate_ag 功能与测试文档
 
-> 版本：0.2.6（2026-12-03）
+> 版本：0.2.7（2026-12-04）
 > 本文同时回答两个问题：**现在有什么功能**、**怎么验证它没坏**。
 
 ---
@@ -117,7 +117,10 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
   提示词要求首次探测优先单次 `probe_prompt`，目标小/零检出率高/用户要求时才
   做 `compare_tiling`，减少首次会话的重复推理；
 - 探测拼图在中央区域打开后，`Ctrl/Cmd+滚轮` 缩放、普通滚轮上下移动、
-  `Shift+滚轮` 左右移动、拖动平移、`F` 适应窗口，和普通画布一致。
+  `Shift+滚轮` 左右移动、拖动平移、`F` 适应窗口，和普通画布一致；
+- 对话变长后确认卡片（提问/计划/删除）和任务结果卡片不会再被对话列表压扁：
+  对话列表吸收剩余高度并自己滚动，卡片区保持完整高度、超出时整体滚动；
+  删除卡片的逐条明细在卡片内单独滚动，「确认删除/取消」始终可见。
 
 ### 2.5 复核与质量
 
@@ -147,8 +150,22 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 - 支持 COCO JSON（polygon / 压缩/未压缩 RLE / bbox-only）与 YOLO detect/segment；
 - 预览返回匹配图片（含负样本）、类别计数、建议映射、split、跳过原因；
 - YOLO 类别文件可自动发现（`classes.txt` / `class.txt` / `names.txt` / `obj.names` /
-  `data.yaml`），也可在导入框中单独选择；都没有时用 `class_<id>` 占位，
-  不阻断导入，在映射表改成项目类别即可；
+  `data.yaml` / `.json`），也可在导入框中单独选择；支持显式 ID（`0: ship`、YAML/JSON
+  字典）、每行一个名称（0 起行号）和 1 起行号（仅当 0 未出现且最大 ID 等于名称数）；
+- 选数据集根目录时，会在子目录里找真正的 YOLO 标签目录（例如 `images/` 与
+  `label_image/` 平级）；项目 root_dir 本身就是 `images/` 时，也会自动去同级找
+  `labels/` / `label_image/`；靠「整数类别 ID + 归一化坐标」区分 2D 框和
+  `label_point/` 里的 3D 点云标签；
+- **只有名称列表时先用标注里实际出现的 ID 校验**：最大 ID 超出名称行号范围（例如
+  `class.txt` 有 9 个名称、标注 ID 却是 1/9/10/32）就不按行号硬套，只把文件里的名称
+  作为候选，要求用户逐个确认；没有类别文件时也只显示源 ID；两种情况都不会生成
+  `class_<id>` 名称；
+- 预览按源 ID 排序返回 `source_id`、`name_trusted`、候选名称、建议目标、历史映射
+  票数/冲突；映射建议按中文名 / name_en / 同义词对齐项目类别，并复用本项目历史导入
+  里同一源 ID 的映射和上次确认的源名称（过滤 `class_9` / `unused` 等占位值）；
+- 前端目标下拉显示「中文名 · 英文提示词」，源名称与目标名称不一致、目标是占位类别、
+  新建类别、源名称未确认都会显式提示；不允许用 `class_<id>` 新建类别，新类别名也会
+  先按项目类别语义查重；
 - 类别必须显式映射到现有类别 / 新建 / 跳过；
 - 导入先 staging 隐藏，成功后单事务激活；失败批次不可见；
 - 重导入只替换未编辑的 `source='imported'`，edited 行保留并按 external_id 去重；
@@ -204,7 +221,7 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_vision.py` | 视觉客户端、工具降级、annotation_id |
 | `test_memory.py` | Mem0 封装、降级、会话 |
 | `test_import_lifecycle.py` | 预览、staging 不可见、激活失败清理、重导入保留 edited、批次删除、未关闭对比拦截 |
-| `test_import_parsers.py` | COCO 单段/多段 polygon、bbox-only、未压缩/压缩 RLE、iscrowd；YOLO detect/segment、非法行、split、负样本提示、class.txt 自动识别、类别文件缺失占位/显式指定 |
+| `test_import_parsers.py` | COCO 单段/多段 polygon、bbox-only、未压缩/压缩 RLE、iscrowd；YOLO detect/segment、非法行、split、负样本提示、class.txt 自动识别、类别文件缺失/显式 ID/1 起行号、部分名称不按行号猜、历史映射建议、占位类别名拒绝、source_names 写入 external_class |
 | `test_comparison_match.py` | 五类差异、同类别优先、mask 优先、阈值上下、空 baseline/候选 |
 | `test_comparison_actions.py` | 五种决策、重复/非法动作、stale baseline、批量 resolve-all（多候选一次写入）、finalize（保留原/全部采用新、候选清理、missing 保留）、recompute、cancel/retry/delete、迟到回传 |
 | `test_bench_metrics.py` | 回归指标：PRF/IoU、贪心实例匹配、语义连通域、YOLO GT、零检出、复核命中/召回、严重错误图、复核召回@预算、边际精度、修正率 |
@@ -217,7 +234,8 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_review_signals.py` | 零检出门控、相对极小目标、灰区分数、入队阈值 |
 | `test_review_clip.py` | clip 补分、复核重算、已处理项不重开、Vision 不可用降级 |
 | `test_agent_comparison.py` | Agent `list_imports` / `create_comparison` 计划、确认后真正建对比任务、类别颜色修复 |
-| `test_migration.py` | v1 库升级到 v2（列/索引/新表/数据保留/幂等）、拒绝更高版本库 |
+| `test_reliability.py` | 确认幂等键重放、pending 原子认领、job 最大尝试次数与手动重试归零、中断的 tool_call 自动补结果且不误伤等待确认的卡片 |
+| `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、拒绝更高版本库 |
 
 ### 3.2 冒烟与端到端
 
@@ -240,7 +258,7 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/迁移/回归评测 | **188 通过 / 0 失败**（2026-12-03） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测 | **209 通过 / 0 失败**（2026-12-04） |
 | 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-12-02） |
 | 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 38/38（2026-12-03，需离线模型缓存） |
 | 工具 | `python scripts/smoke_tools.py` | 25 工具、探测、复核、删除、对比工具定义 | 42/42（2026-11-24） |
@@ -254,7 +272,7 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 
 ### 3.4 原已知失败已清零（2026-12-02）
 
-此前 10 项失败已全部处理，全量 `pytest` 为 **187 通过 / 0 失败**：
+此前 10 项失败已全部处理（当时全量 `pytest` 为 **187 通过 / 0 失败**）：
 
 | 用例 | 原因 | 处理 |
 |---|---|---|
@@ -282,8 +300,9 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | IMP-05 | staging 不可见与激活失败 | 激活前整批不可见；注入失败后批次 failed，无残留标注与暂存目录 | ✅ |
 | IMP-06 | 重导入保留人工编辑 | edited 行保留；同图同 `external_id` 不重复导入 | ✅ |
 | IMP-07 | 不替换导入、删除批次、未关闭对比 | `replace_existing=false` 冲突；删除只删未编辑 imported 并重算状态；有未关闭对比时替换/删除被拒 | ✅ |
-| IMP-08 | YOLO 类别文件自动识别/单独指定/缺失 | `class.txt` 等自动识别且不算标签文件；显式文件支持每行名称和 `0: ship`；都没有时 `class_<id>` 占位不阻断 | ✅ |
+| IMP-08 | YOLO 类别文件自动识别/单独指定/缺失 | `class.txt` 等自动识别且不算标签文件；支持显式 ID、0 起/1 起行号；只有部分名称、ID 超出范围时不猜名称，返回候选并提示；没有类别文件时只显示源 ID；选 `images/` 或数据集根目录时能自动找同级/子级标签目录，并避开点云标签 | ✅ |
 | IMP-09 | 导入新建类别的颜色 | 按名称生成稳定颜色；旧批次重复的默认青色自动修复为可区分颜色 | ✅ |
+| IMP-10 | 导入类别语义对齐 | 按名称/name_en/同义词建议项目类别；本项目历史批次同一源 ID 的映射、上次确认的源名称作为建议并标注冲突（老批次从 external_class 唯一值反推）；`class_<id>` 占位名被拒绝；用户确认的 source_names 写入 external_class；真实 9 名称 / ID 1,9,10,32 数据集导入后类别分布 261/90/107/189 与源标注一致 | ✅ |
 | CMP-06 | Agent 发起对比 | `list_imports` 返回 active 批次/类别；`create_comparison` 生成确认卡片，确认后创建带 `comparison_id` 的任务 | ✅ |
 | UI-01 | 顶栏精简与导出检查 | 移除隐藏画布/检查重复/新建对比/对比复核入口；导出前自动检查重复并弹窗提醒 | ✅（构建 + 手工验收） |
 | CMP-01 | 五类差异与阈值 | unchanged / modified / class_changed / added / missing 分类正确；IoU 0.6 匹配、0.4 不匹配 | ✅ |
@@ -320,6 +339,7 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | FE-12 | 图库切图性能 | mask 按外接框渲染（22 个标注：putImageData 9100 万→51 万像素，450ms→6ms）；悬停预取、先换底图 | ✅（Firefox headless 实测 105ms 内显示 22 个标注） |
 | FE-13 | 任意图片直接编辑 | 工作台「编辑当前图」/「编辑此图」进入 `?image=` 直接编辑；不创建复核项；保存后停留，完成后回工作台 | ✅（Firefox headless：无 pending 的 000439.png 进入直接编辑模式并显示「完成编辑」） |
 | FE-14 | 导出提示与加载优化 | 导出提示去掉 `dry_run/tiling/嵌套`；标注/对比 JSON 支持 gzip；对比详情裁剪未引用 mask 并先显示底图；标注失败可重试 | ✅（`Accept-Encoding: gzip` 实测 47KB→11.7KB；mask 裁剪单测通过；typecheck/build） |
+| FE-15 | 长对话中的卡片完整性 | 36 轮对话后待确认/任务结果卡片不再被 flex 压缩；卡片正文、选项和「确认删除/取消」完整可见；明细超长时卡片内滚动 | ✅（typecheck/build + Firefox headless 前后对比截图） |
 
 **结论**：v0.2 核心链路（导入 → 对比 → 逐实例决策 → 复核收尾 → 导出 → 删除批次）
 已被自动化覆盖并通过；v0.2 的 39 项 + 回归评测的 22 项单测全部通过，导入对比冒烟 29/29，前端检查通过，
@@ -342,6 +362,15 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 一次 `resolve_all` 41.3ms，逐条 `resolve_item` 3132.4ms。批量路径的收益来自：
 一次读候选 mask、一次写项目 mask、一个事务插入/软删/更新、一次复核收尾、一次统计
 （旧实现每条还多 2 次统计和 2 次 HTTP 往返，实际差距更大）。
+
+### 3.5.2 可靠性补强（2026-12-04）
+
+| 编号 | 用例 | 预期 | 结果 |
+|---|---|---|---|
+| REL-01 | 确认请求并发/超时重试 | 同一张卡片只有一个请求能执行；同幂等键完成后重试直接返回第一次的响应；执行中重试返回 409；`/tasks` 与 `/export` 也支持 `Idempotency-Key` | ✅（`test_reliability.py`：pending 原子认领、幂等键 new/running/done、确认/建任务/导出接口重放） |
+| REL-02 | 毒任务不会无限重派 | 同一 job 超过 `tasks.job_max_attempts` 后标 failed 并推进任务状态；手动「重试」把 attempts 归零后可重新认领；`0` 表示不限制 | ✅（`test_reliability.py`；`smoke_agent.py` 38/38 回归） |
+| REL-03 | 工具执行后进程中断 | 历史里悬空的 tool_call 自动补一条 `interrupted=true` 的 tool 消息并落库，模型知道「结果未记录」；等待用户确认的 pending tool_call 不补 | ✅（`test_reliability.py`） |
+| REL-04 | 同一会话不并发执行 | 同一会话已有 Agent 循环时，第二个发送/确认请求直接返回 409，不交错写消息历史 | ✅（`test_reliability.py`：`session_guard` 非阻塞互斥） |
 
 ### 3.6 索引与目录浏览性能（2026-11-24）
 
