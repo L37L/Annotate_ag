@@ -8,6 +8,7 @@ import type {
   AgentMessage,
   AgentPending,
   AgentSession,
+  AgentHealth,
   ProbeStats,
   Task,
   TaskSummary,
@@ -164,6 +165,7 @@ export default function AgentPanel({
   // Workspace 传的是内联函数，直接放进 effect 依赖会每帧重启轮询；
   // 用 ref 保存最新回调，任务结束时只调一次。
   const onDataChangedRef = useRef(onDataChanged)
+  const [health, setHealth] = useState<AgentHealth | null>(null)
   useEffect(() => {
     onDataChangedRef.current = onDataChanged
   }, [onDataChanged])
@@ -203,13 +205,13 @@ export default function AgentPanel({
       try {
         const h = await api.agentHealth()
         if (cancelled) return
+        setHealth(h)
         setAvailable(h.available)
-        setHealthNote(h.available ? '' : (h.error ?? '未配置模型 API key'))
+        setHealthNote(h.available ? '' : (h.error ?? '模型服务不可用'))
         // 不可用时不要建会话，否则每挂载一次就多一条空记录
         if (!h.available) return
-        // 首次会话的大头是 SAM3/VLM 冷加载。打开面板就先在后台预热，
-        // 用户读需求、敲字的时间足够把权重搬进显存；失败也不影响对话。
-        void api.warmupAgent().catch(() => {})
+        // 不在挂载时预热 SAM3/VLM：纯文本问答不应占显存，
+        // 只有真正调用 probe/视觉工具时才按需加载。
       } catch (e) {
         if (!cancelled) {
           setAvailable(false)
@@ -521,16 +523,40 @@ export default function AgentPanel({
     return ''
   }, [messages])
 
+  // 只有真正走「看图/探测」的工具才可能触发 SAM3/VLM 冷加载。
+  // 纯文本问答慢是 LLM 本身在生成，不该误报成「SAM3 加载」。
+  const coldStartStep = useMemo(
+    () => /probe_prompt|compare_tiling|vlm_review_task|inspect_image|verify_annotation|name_crop|score_crop/.test(lastStep),
+    [lastStep],
+  )
+
+  const isLocal = health?.auth_required === false
+  const offlineHint =
+    healthNote ||
+    health?.error ||
+    (isLocal
+      ? `本地模型服务不可达（${health?.base_url || '未配置地址'}）。` +
+        '请确认 vLLM/SGLang 已启动，且 LOCAL_LLM_BASE_URL 指向 .../v1。'
+      : '未配置模型 API key。可在 .env 填写 DEEPSEEK_API_KEY，' +
+        '或设置 LLM_PROVIDER=local_llm 指向本地服务。')
+  // 配置齐全但服务没起：仍允许发消息（可能马上启动），但要提前提醒，
+  // 否则用户只会看到一轮「调用失败」。
+  const reachableWarning =
+    health && health.available && health.reachable === false
+      ? `模型服务暂时不可达（${health.base_url || '未配置地址'}）：` +
+        `${health.reachable_error || '连接失败'}。启动服务后刷新页面即可。`
+      : ''
+  const healthLabel = health
+    ? [health.provider, health.model].filter(Boolean).join(' · ')
+    : ''
+
   if (available === false) {
     return (
       <div className="agent-panel">
         <div className="agent-offline">
           <strong>Agent 不可用</strong>
-          <p>{healthNote || '未配置模型 API key'}</p>
+          <p>{offlineHint}</p>
           <p className="muted small">
-            在项目根目录的 <code>.env</code> 中填写 <code>DEEPSEEK_API_KEY</code>
-            后重启 API 服务即可。
-            <br />
             纯人工标注流程不受影响。
           </p>
         </div>
@@ -542,8 +568,12 @@ export default function AgentPanel({
     <div className="agent-panel">
       <div className="panel-title">
         Agent
-        <span className="muted small">用一句话描述要标注什么</span>
+        <span className="muted small">
+          {healthLabel ? `${healthLabel} · ` : ''}用一句话描述要标注什么
+        </span>
       </div>
+
+      {reachableWarning && <div className="warn small pad">{reachableWarning}</div>}
 
       <div className="chat-list" ref={listRef} onScroll={onChatScroll}>
         {visible.length === 0 && (
@@ -579,8 +609,9 @@ export default function AgentPanel({
             </div>
             {elapsed >= 15 && (
               <div className="muted small">
-                首次探测要加载 SAM3 并逐张推理，冷启动通常 1~2 分钟（后台会提前预热；
-                分块放大更久）。处理期间可以继续看图库或打开复核页，对话不会中断。
+                {coldStartStep
+                  ? '首次探测/视觉工具要加载 SAM3 或 VLM，冷启动通常 1~2 分钟；加载后会复用。处理期间可以继续看图库或复核页。'
+                  : '模型正在生成回复。本地模型处理长上下文时通常需要几十秒，不是 SAM3 在加载。'}
               </div>
             )}
           </div>
@@ -666,10 +697,6 @@ export default function AgentPanel({
           placeholder="描述你的标注需求…（Enter 发送，Shift+Enter 换行）"
           value={input}
           disabled={busy || !session}
-          onFocus={() => {
-            // 面板可能开了很久，VLM 已按空闲策略卸载；开始输入时再预热一次。
-            if (available) void api.warmupAgent().catch(() => {})
-          }}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {

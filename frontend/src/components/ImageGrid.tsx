@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 import type { ImageRow } from '../api/types'
 import { statusMeta } from '../utils/format'
-import { prefetchImage } from '../utils/imageCache'
+import { cancelPrefetch as cancelImagePrefetch, prefetchImage } from '../utils/imageCache'
 
 const CELL_W = 164
 const CELL_H = 150
@@ -145,16 +145,19 @@ function GridCell({
 }) {
   const [loaded, setLoaded] = useState(false)
   const meta = statusMeta(image.status)
-  // 悬停 120ms 后再预取原图：用户点开前图片已经在下载/解码，
-  // 快速划过整屏时又不会把带宽和 LRU 缓存冲掉。
+  // 悬停 400ms 后再预取原图：用户点开前图片已经在下载/解码，
+  // 快速划过整屏时又不会把带宽和 LRU 缓存冲掉（原图 2~10MB，隧道下很贵）。
   const prefetchTimer = useRef<number | null>(null)
+  const prefetchUrl = api.imageFileUrl(image.id)
   const cancelPrefetch = () => {
     if (prefetchTimer.current != null) {
       window.clearTimeout(prefetchTimer.current)
       prefetchTimer.current = null
     }
+    // 还没开始的排队请求也撤掉；已经在下载的由全局并发上限兜底。
+    cancelImagePrefetch(prefetchUrl)
   }
-  useEffect(() => cancelPrefetch, [])
+  useEffect(() => cancelPrefetch, [prefetchUrl])
 
   return (
     <button
@@ -165,8 +168,8 @@ function GridCell({
         cancelPrefetch()
         prefetchTimer.current = window.setTimeout(() => {
           prefetchTimer.current = null
-          prefetchImage(api.imageFileUrl(image.id))
-        }, 120)
+          prefetchImage(prefetchUrl)
+        }, 400)
       }}
       onPointerLeave={cancelPrefetch}
       title={image.rel_path}

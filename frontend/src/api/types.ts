@@ -358,6 +358,22 @@ export interface AgentReply {
   session: AgentSession
 }
 
+export interface AgentHealth {
+  available: boolean
+  provider?: string
+  base_url?: string
+  model?: string
+  has_key?: boolean
+  auth_required?: boolean
+  configured?: boolean
+  supports_json_mode?: boolean
+  reachable?: boolean
+  reachable_status?: number
+  reachable_error?: string
+  error?: string
+  vision?: { available?: boolean; reason?: string; [key: string]: unknown }
+}
+
 export interface ExportSpecPayload {
   format: string
   split_mode: 'none' | 'ratios' | 'quantities' | 'by_file' | 'by_source'

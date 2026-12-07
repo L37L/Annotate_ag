@@ -12,7 +12,7 @@
 # 早先这个文件把 providers 写在了顶层，与读取端对不上，导致 provider 永远是空的、
 # Agent 完全不可用（冒烟测试立刻抓到了）。
 llm:
-  # 默认 provider（可选：deepseek | local_qwen）
+  # 默认 provider（可选：deepseek | local_llm | local_qwen）
   # 可用 .env 的 LLM_PROVIDER 覆盖
   default: "${LLM_PROVIDER:-deepseek}"
 
@@ -35,18 +35,56 @@ llm:
       # 且其中不能出现时间戳 / UUID / 未排序 JSON，否则缓存全部失效。
       context_cache: true
 
-    # 本地兜底：离线可用。也可用作纯文本模型（不启用视觉时）。
-    # 需要先启动一个 OpenAI 兼容服务（vLLM / sglang，本机已有对应 conda 环境）。
-    local_qwen:
+    # 通用本地服务（vLLM / SGLang / LM Studio / ollama 的 /v1）。
+    # 启动示例（Qwen3.5 + vLLM）：
+    #   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 \
+    #     vllm serve /path/to/Qwen3.5-2B --served-model-name Qwen3.5-2B \
+    #     --host 127.0.0.1 --port 8000 --max-model-len 65536 \
+    #     --enable-auto-tool-choice --tool-call-parser qwen3_xml
+    local_llm:
       type: openai_compat
-      base_url: "${LOCAL_QWEN_BASE_URL:-http://127.0.0.1:8000/v1}"
-      api_key: EMPTY
-      model: "${LOCAL_QWEN_MODEL:-Qwen3-VL-4B-Instruct}"
+      base_url: "${LOCAL_LLM_BASE_URL:-http://127.0.0.1:8000/v1}"
+      api_key: "${LOCAL_LLM_API_KEY:-EMPTY}"
+      auth_required: false
+      model: "${LOCAL_LLM_MODEL:-Qwen3.5-4B}"
       max_tokens: 4096
       temperature: 0.2
       timeout: 300
       max_retries: 1
       context_cache: false
+      # 本地服务不支持 response_format 时设为 false
+      supports_json_mode: ${LOCAL_LLM_JSON_MODE:-true}
+      # 本地上下文有限：系统提示词 + 25 个工具定义约 12k tokens。
+      # 历史只保留最近 32k 字符，单条工具结果最多 3k 字符；更早的内容
+      # 由滚动摘要（agent.history）和 Mem0 提供。0 表示不限制。
+      history_max_chars: 32000
+      tool_result_max_chars: 3000
+      # 服务端特有字段。Qwen3.5 默认先输出 Thinking 过程（实测 32 token 的
+      # 简单回复全是思考、拿不到正文），Agent 规划不需要，默认关掉。
+      # 换用不识别该模板参数的模型时删掉这一段即可。
+      extra_body:
+        chat_template_kwargs:
+          enable_thinking: false
+
+    # 兼容旧名字（历史配置里只有 local_qwen）；行为与 local_llm 相同。
+    local_qwen:
+      type: openai_compat
+      base_url: "${LOCAL_QWEN_BASE_URL:-http://127.0.0.1:8000/v1}"
+      api_key: "${LOCAL_QWEN_API_KEY:-EMPTY}"
+      auth_required: false
+      model: "${LOCAL_QWEN_MODEL:-Qwen3.5-4B}"
+      max_tokens: 4096
+      temperature: 0.2
+      timeout: 300
+      max_retries: 1
+      context_cache: false
+      supports_json_mode: ${LOCAL_QWEN_JSON_MODE:-true}
+      history_max_chars: 32000
+      tool_result_max_chars: 3000
+      extra_body:
+        chat_template_kwargs:
+          enable_thinking: false
+
 
 # 视觉栈（方案 D：embedding 常开 + VLM 按需 + SAM3 + 人）
 # 实际模型服务是 worker/vision_server.py（默认 :9102，绑 A6000）。

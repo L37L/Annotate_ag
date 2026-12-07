@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.2.7（2026-12-04）
+> 版本：0.2.9（2026-12-07）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -17,7 +17,7 @@
 ┌───────────────▼──────────────────────────────┐
 │ API (FastAPI, 无 torch) :8010                 │
 │  项目/图片/标注/任务/复核/导出/质量            │
-│  Agent: llm + tools + loop → DeepSeek         │
+│  Agent: llm + tools + loop → DeepSeek/本地 LLM │
 │  SQLite (WAL) + 缩略图/拼图/导出               │
 └───────────────┬──────────────────────────────┘
                 │ worker 主动 pull（/internal/claim）
@@ -55,7 +55,7 @@
 | 存储 | 本地文件 | 图片、缩略图、mask、导出 |
 | 标注模型 | SAM3 | 本地权重，GPU |
 | 视觉模型 | Qwen3-VL-Embedding-2B / Qwen3-VL-4B | 可选服务 |
-| LLM | DeepSeek Chat | function calling |
+| LLM | DeepSeek Chat / 本地 OpenAI 兼容服务（vLLM 等） | function calling、JSON 模式 |
 | 长期记忆 | Mem0 + 本地 qdrant | 可降级为空实现 |
 | 部署 | Caddy + SSH 反向隧道 | 云服务器做门卫，GPU 机器做执行 |
 
@@ -69,7 +69,7 @@
 |---|---|
 | `ProjectsPage` | 项目卡片：打开、重命名、重新索引、删除 |
 | `WorkspacePage` | 图库 + 当前图片只读预览 + Agent 对话；顶栏按是否选中图片显示「编辑当前图」/「复核队列」，画布右下角有「编辑此图」；模型与导入标注同时存在时中央自动上下对照 |
-| `ImageGrid` | 行虚拟化图库；当前显示图片带高亮框 + 「当前」徽标，切换图片自动滚动到可见区域；悬停 120ms 预取原图 |
+| `ImageGrid` | 行虚拟化图库；当前显示图片带高亮框 + 「当前」徽标，切换图片自动滚动到可见区域；悬停 400ms 预取原图（全局限 2 并发、离开取消） |
 | `ReviewPage` | 三栏编辑器：待复核队列 + 画布 + 复核/标注属性；手动/SAM 标注、接受/忽略/修正；支持 `?image=<id>` 直接编辑 |
 | `ExportPage` | 选择格式、划分、导出 |
 | `EditorToolbar` | 画布上方常驻工具栏：工具、类别、撤销/重做、保存；复核页专用 |
@@ -148,11 +148,12 @@
 
 | 模块 | 职责 |
 |---|---|
-| `agent/llm.py` | DeepSeek provider、function calling、JSON 模式 |
+| `agent/llm.py` | OpenAI 兼容 provider（DeepSeek / 本地 vLLM / SGLang）、function calling、JSON 模式、`auth_required` / `supports_json_mode` / `tool_choice` / `extra_body`、可达性探测 |
 | `agent/tools.py` | 25 个确定性工具（探测、视觉、VLM 抽查、任务、导出等） |
-| `agent/loop.py` | 工具轮次、挂起/确认（含自由意见回灌）、取消、记忆召回/写入 |
+| `agent/loop.py` | 工具轮次、挂起/确认（含自由意见回灌）、取消、记忆召回/写入、摘要注入 |
 | `agent/prompts/system.md` | 系统提示词：流程、视觉能力、成本约束、Markdown 回答风格 |
-| `services/warmup.py` | 后台预热 SAM3 / VLM / Mem0，避免首次会话等待模型冷加载 |
+| `services/session_summary.py` | 滚动会话摘要：按 user 边界取旧消息、后台调用 LLM、失败保留旧摘要 |
+| `services/warmup.py` | 可选的显式预热（`POST /api/agent/warmup` 或 `agent.warmup_on_startup: true`）；默认不随 API 启动加载 SAM3/VLM |
 
 ---
 
@@ -255,17 +256,18 @@ SAM 交互：
 ### 4.4 Agent 对话
 
 ```text
-API 启动 / 打开 Agent 面板
-  → POST /api/agent/warmup（后台线程，立即返回）
-  → Mem0 单例 + worker /load SAM3 + vision /warmup VLM
-  → 冷加载与用户读需求/敲字重叠，首次 probe 不再等权重
+API 启动 / 打开 Agent 面板 / 聚焦输入框
+  → 不做任何模型预热（纯文本问答不占显存）
+  → 需要提前加载时显式 POST /api/agent/warmup 或 agent.warmup_on_startup: true
 
 用户消息 → POST /api/agent/sessions/{id}/messages
-  → loop 召回 Mem0 记忆 + 拼系统提示词
-  → DeepSeek 选择工具
+  → loop 组装系统提示词：系统提示词 → 项目上下文 → 会话摘要 → Mem0 记忆
+  → 只加载 summary_upto_id 之后的最近原文（最旧 200 条不再重复发送）
+  → 当前 LLM provider（DeepSeek / 本地服务）选择工具
   → 顺序执行工具（folder_stats / probe_prompt / compare_tiling / recommend_params / ...）
        probe 的 threshold_scan 只做分数后过滤，不额外跑模型；
        compare_tiling 用同一批图开/关各跑一次，由 plan_policy 给确定性建议；
+       SAM3/VLM 在第一次真正需要时由 worker/vision 懒加载；
   → 若 create_task / create_comparison / delete_annotations / ask_human：
        写 pending，会话挂起 awaiting_confirm
         create_task 会把最近一次 probe 的复核校准值写入 verification.review
@@ -274,12 +276,25 @@ API 启动 / 打开 Agent 面板
        自由输入不执行原动作，作为 tool 结果 + user 消息回灌给模型重新规划
   → 真正建任务 / 删除 / 继续
   → 回复用户（前端按 Markdown 渲染）；后台写入 Mem0
+  → 本轮结束后检查未摘要消息：达到条数/字符阈值就起后台线程压缩旧历史，
+    最近 summary_keep_recent 条保留原文；失败保留旧摘要，下轮再试
 ```
 
 处理期间前端每 2 秒回读一次会话：工具结果逐步落库，界面显示
 「正在执行 probe_prompt / 已完成 …」，而不是只有一个静止计时器。
-探测拼图在中央 `SheetViewer` 打开，交互与普通画布一致（Ctrl+滚轮缩放、
-滚轮/Shift+滚轮平移、拖动、`F` 适应窗口）。
+只有 probe/视觉类工具阶段才提示「SAM3/VLM 冷加载」；纯文本生成慢显示
+「模型正在生成回复」，避免误导。探测拼图在中央 `SheetViewer` 打开，
+交互与普通画布一致（Ctrl+滚轮缩放、滚轮/Shift+滚轮平移、拖动、`F` 适应窗口）。
+
+长会话由 `services/session_summary.py` 压缩：数据库保留全部原文，
+`agent_session.summary_text/summary_upto_id/summary_updated_at` 记录摘要
+与截止位置。摘要从 `summary_upto_id` 之后取消息，按 user 边界切出
+「最近 `summary_keep_recent` 条之前」的一段（单次输入上限
+`summary_max_input_chars`），合并已有摘要后调用当前 provider（或
+`summary_provider`）生成。若一整段长工具循环里没有新的 user 边界，保留条数
+按 20 → 10 → 5 → 2 降级，仍以 user 边界切分，避免永远无法压缩。
+更早的尾巴不在一轮里硬压，由 Mem0 长期事实覆盖。
+`repository.list_messages` 已修正为返回最近 N 条（此前是最旧 N 条）。
 
 首次消息也不能被 Mem0 初始化阻塞：`build_memory` 首次加载本地 embedding
 约 30 秒；`AgentLoop` 只取已就绪的实例（`get_memory_if_ready`），预热未完成
@@ -363,6 +378,7 @@ baseline（仅第一次）
 | `task.comparison_id` 分叉 | 避免 TaskSpec 注入与 worker 抢跑窗口 | 任务表多一列 |
 | 对比复用复核队列 | 不新增对比页面；Agent 发起对比任务，差异条目直接进现有复核队列 | ReviewPage 需分支渲染 |
 | 导入类别不按行号硬猜 | 源标注 ID 可能是全局编号（真实例子：`class.txt` 9 个名称，标注 ID 为 1/9/10/32）；按行号会把 boat 错标成 pontoon、把其余叫成 class_9。解析时先用实际 ID 校验名称文件，对不上就只给候选；映射建议按名称/同义词 + 本项目历史导入，并拒绝 `class_<id>` 占位名 | 用户需要为每个源 ID 确认一次；标准 YOLO 数据集仍自动匹配 |
+| LLM 只依赖 OpenAI 兼容协议 | DeepSeek 与 vLLM/SGLang 共用一份 provider；本地部署只需换 base_url/model，不写第二套客户端 | 各家差异（是否校验 key、是否支持 JSON/`tool_choice`、请求体扩展字段）需要配置开关 |
 | 对比决策批量化 | 10~100 条差异逐条 resolve 会重复读 mask、重复统计、重复收尾；改为单事务批量后 100 条从 3.1s 降到 41ms | 单条失败需要显式回退 pending，事务内要逐条判 rowcount |
 | 完成对比删候选留记录 | 候选行 + mask 是临时推理产物；收尾时删除可释放磁盘，`comparison_item` 保留最终状态与统计供回看 | 已关闭对比不能再展开候选几何 |
 | 完成对比三选一 | 未处理差异不能静默丢；默认保留原标注最安全，也允许用户一次全部采用新推理 | 多一个弹窗 |
@@ -382,16 +398,17 @@ baseline（仅第一次）
 | 复核页同时显示 mask 与轮廓 | 普通项复用 annotations+masks；对比项由 comparison detail 附带 baseline/candidate mask | mask 数据较大，只加载当前图并按 mask_index 缓存 |
 | 对比画布上下分栏 | 模型标注与导入标注并排叠加时互相遮挡，难以判断差异；改成上下两图、同一视角，并统一使用类别颜色 | 上下两栏各占一半高度，小图可用空间略小；隐藏某侧时该栏保留底图 |
 | mask 只渲染外接框 | 原实现为每条 mask 分配整图 ImageData（1920×1080≈8MB）；22 个目标切图时写 9100 万像素、阻塞主线程约 450ms。改成只分配 mask 外接框大小的 canvas，再按原图坐标贴回 | `maskToCanvas` 需要先扫描一次外接框；空 mask 返回 1×1 占位 |
-| 切图先换底图 + 预取 | 图库已给出目标图的尺寸/路径，`loadImage(id, imageRow)` 立刻切换底图并开始下载，不等待 annotations；图库悬停 120ms 预取原图，相邻图仍按 250ms 后台预取 | annotations 后返回时仍需清空旧标注，避免叠在新图上 |
+| 切图先换底图 + 预取 | 图库已给出目标图的尺寸/路径，`loadImage(id, imageRow)` 立刻切换底图并开始下载，不等待 annotations；悬停 400ms 才预取原图，全局最多 2 并发，离开时取消排队；相邻图按 500ms 预取各一张；慢网络/省流量模式跳过 | annotations 后返回时仍需清空旧标注，避免叠在新图上 |
 | Agent 回答用 Markdown | 长段数字/档位/类别结果需要标题、列表、表格和段落间距才能扫读；前端用 react-markdown + remark-gfm，禁止原始 HTML | 增加两个前端依赖，气泡样式要单独维护 |
 | 确认卡片始终有「其他」 | 固定选项来自 probe 档位，但用户常要改提示词、换类别或只跑部分图；自由输入不执行原动作，作为反馈回灌模型重新规划 | 需要前后端同时支持 answer 反馈字段 |
-| 启动/打开面板预热模型 | SAM3 与 VLM 冷加载合计约 2 分钟，是首次会话最大固定开销；后台预热与用户输入重叠，接口不阻塞 | 共享 GPU 上会提前占用显存，可用 `agent.warmup_on_startup=false` 关闭 |
+| 模型按需加载 | 纯文本问答不需要 SAM3/VLM；去掉 API 启动、面板挂载、输入框聚焦的预热，第一次 probe/视觉工具时由 worker/vision 懒加载 | 首次 probe 多等 1~2 分钟；需要时可手动 `POST /api/agent/warmup` 或设 `agent.warmup_on_startup: true` |
+| 滚动摘要 + 最近原文 + Mem0 | 长会话的旧工具 JSON 会挤爆本地 4B 上下文；后台按阈值压缩旧消息，最近消息保留原文，Mem0 存长期事实 | 摘要调用会占一次 LLM；更早的尾巴不在一轮里硬压，可能只留在 Mem0/数据库 |
 | 拼图复用画布视口语义 | 拼图很宽，固定「适应/原始大小」看不清框；复用 viewport 纯函数，Ctrl+滚轮缩放、滚轮平移、拖动 | SheetViewer 从 `<img>` 改为 transform 视口 |
 | 固定回归集 + 双模式 | 同一 450 张清单上：第一次纯 SAM3 基线，之后每次走 Agent 计划确认；指标可跨改动比较 | Agent 非确定性；候选与基线差异是综合影响 |
 | 子目录任务的 rel_path 相对项目根 | `index_folder(rel_root=项目根)`，避免 Agent 预览/子目录任务把同一文件再插一行 | 多一个参数，但修复了重复图片行 |
 | 目录浏览与索引分离 | 浏览只 readdir + 后缀计数，不读图片头；索引才读尺寸/EXIF | 浏览显示的是“目录内图片数”，不是完整元信息 |
 | 索引并发自适应 | `indexing.workers=0` 时按 CPU 自动放大并封顶 64；NTFS/FUSE 单文件延迟高，必须靠并发掩盖 | 本地机械盘可手动调回 16 |
-| 缩略图预热让路 + 批量写库 | 索引期间暂停预热；每 50 张合并一次 DB 更新 | 预热完成时间略长，但前台索引/浏览不被拖慢 |
+| 缩略图预热让路 + 批量写库 | 索引期间、或最近 1 秒内有用户前台 HTTP 请求时暂停预热（worker `/internal/*` 不算）；默认只预热前 300 张；每 50 张合并一次 DB 更新 | 预热完成时间略长，但前台索引/浏览不被拖慢 |
 | 选中目录 = 当前目录 + 索引上限 | 避免“看着子目录、实际扫根目录”；后端 20 万张封顶 | 超大目录需先拆分子目录或调大 `indexing.max_images` |
 | 确认卡片原子认领 + 幂等键 | 先读 pending、干活、最后清状态，在并发/超时重试时会执行两次（最贵的是建任务）；改为 IMMEDIATE 事务原子取走 pending，并用 `idempotency_key` 重放第一次响应；`/tasks`、`/export` 也接受 `Idempotency-Key` | 会话在确认执行期间提前变为 active；进程中途崩溃时该卡片不能再重试，需要重新规划 |
 | 同一会话单轮互斥 | 一轮 Agent 可能跑几十秒，重复点发送/确认会让两个循环交错写消息历史；进程内非阻塞锁在第二个请求时直接回 409 | 多进程部署时进程内锁不够，需要换成数据库租约 |
@@ -411,7 +428,7 @@ baseline（仅第一次）
 | `task` | id, project_id, spec_json, state, total/done/failed, stats_json, comparison_id | 一次批量任务 |
 | `job` | id, task_id, image_id, state, worker_id, attempts, lease_until, result_json | 单图作业；attempts 用于尝试上限 |
 | `review_item` | id, image_id, task_id, reason, score, signals_json, state | 复核项 |
-| `agent_session` | id, project_id, task_id, state, pending_json, spec_json | 对话会话 |
+| `agent_session` | id, project_id, task_id, state, pending_json, spec_json, summary_text, summary_upto_id, summary_updated_at | 对话会话（v4 增加滚动摘要） |
 | `agent_message` | session_id, role, content, tool_calls_json, usage | 对话消息 |
 | `idempotency_key` | key, scope, status, response_json | 确认等副作用请求的幂等记录；重试返回第一次响应 |
 | `feature_cache` | cache_key, features | SAM3 特征缓存 |
@@ -440,7 +457,7 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`。
 | `/api/projects/{id}/export`、`/api/exports` | 导出 |
 | `/api/projects/{id}/imports` | 标签预览/导入/批次列表/删除 |
 | `/api/projects/{id}/comparisons`、`/api/comparisons/*` | 对比创建、详情、逐实例决策、收尾 |
-| `/api/agent` | Agent 会话、确认（含自由意见）、记忆、健康、模型预热 |
+| `/api/agent` | Agent 会话、确认（含自由意见）、记忆、健康、手动模型预热 |
 | `/internal/*` | worker 专用（claim/heartbeat/progress/result） |
 | `/ws/*` | WebSocket |
 
@@ -462,6 +479,11 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`。
 - 本机开发前端由 `scripts/start_all.sh` 管理；脚本按监听 PID 的 cwd/命令行
   校验 5173 归属，发现同仓库其它工作区的旧 Vite 会先停止再由当前工作区接管，
   未知进程不会被误杀；
+- 生产环境 Caddy 必须服务 `frontend/dist`（不是 Vite dev server），
+  开启 gzip/br 与 hashed assets 长缓存；不要通过隧道直接暴露 5173；
+- 所有 HTTP 响应带 `Server-Timing: app;dur=<ms>` 与 `X-Response-Time-ms`。
+  `scripts/perf_probe.py` 可对直连 API、Vite 代理和隧道地址做只读对比：
+  `total - server` 大是网络/隧道，`server` 本身就大才继续查代码；
 - 部署细节见本地 `docs/ops/`（不纳入版本管理）。
 
 ---
@@ -473,7 +495,7 @@ Annotate_ag/
 ├── backend/annotate_ag/
 │   ├── api/            REST/WS 路由
 │   ├── agent/          llm / tools / loop / prompts
-│   ├── services/       任务、存储、仓储、质量、导出、记忆、视觉、导入、对比
+│   ├── services/       任务、存储、仓储、质量、导出、记忆、摘要、视觉、导入、对比
 │   └── utils/          RLE、多边形、图像 IO
 ├── worker/             SAM3 worker、视觉服务、设备/运行时
 ├── frontend/src/       React 页面、组件、画布、store

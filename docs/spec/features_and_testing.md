@@ -1,6 +1,6 @@
 # Annotate_ag 功能与测试文档
 
-> 版本：0.2.7（2026-12-04）
+> 版本：0.2.9（2026-12-07）
 > 本文同时回答两个问题：**现在有什么功能**、**怎么验证它没坏**。
 
 ---
@@ -15,7 +15,7 @@
 | SAM 交互 | 点提示、框提示、AI 精修选中 | 复核页画布 / 标注列表 | ✅ |
 | 任务完成提醒 | 运行中显示进度条；完成后改为一次性可关闭提醒 | 工作台 | ✅ |
 | 批量标注 | 文本提示、tiling、precision、同义词兜底 | 任务 / Agent | ✅ |
-| Agent | 自然语言规划、探测、计划卡片、建任务、汇报 | 工作台右侧 Agent 面板 | ✅ |
+| Agent | 自然语言规划、探测、计划卡片、建任务、汇报；LLM 支持 DeepSeek 或本地 OpenAI 兼容服务（vLLM 等） | 工作台右侧 Agent 面板 | ✅ |
 | 视觉能力 | embedding 打分、VLM 描述/命名/查验 | Agent 工具 | ✅（需 Vision 服务） |
 | 长期记忆 | Mem0 跨会话召回/写入 | Agent 自动 | ✅（可降级） |
 | 复核 | 低置信、零检出、极小、异常长宽比 | 复核页 | ✅ |
@@ -41,7 +41,9 @@
 - 选目录时的图片数只做 readdir + 后缀计数，不读图片头，几千张的目录也能秒回；
 - 建项目时点进哪个文件夹就选中哪个文件夹；选白名单根目录会二次确认；
 - 单次索引上限 `indexing.max_images`（默认 20 万张），超出直接 413，防止误扫整个大盘；
-- 缩略图后台预热只做前 2000 张，索引进行时自动暂停，每 50 张合并一次 DB 更新；
+- 缩略图后台预热只做前 300 张，索引进行时、或最近 1 秒内有用户前台 HTTP 请求时
+  自动暂停（worker `/internal/*` 不算），每 50 张合并一次 DB 更新；
+  `GET /projects/{id}/images?warmup=0` 可完全跳过预热；
 - 删除项目只清数据库/缩略图/mask，不删原图；缩略图并发删除；
 - 图片必须在 API 机器的 `paths.allowed_roots` 内。
 
@@ -51,7 +53,8 @@
   「复核队列 (N)」，选中图片时跳到 `/p/<pid>/review?image=<id>`，未选图片时打开复核队列；
 - 中央显示的图片在图库中始终有醒目的高亮框（蓝色描边 + 「当前」徽标）；
   切换图片时图库会自动滚动到该缩略图，翻页加载不会把正在浏览的用户拽回去；
-- 切图性能：悬停缩略图 120ms 预取原图，当前图前后各预取两张；`loadImage`
+- 切图性能：悬停缩略图 400ms 才预取原图，离开即取消排队；全局最多 2 个并发，
+  慢网络/省流量模式直接跳过；当前图前后各预取一张（延迟 500ms）。`loadImage`
   拿到图库行后立刻换底图并下载，不等 annotations；mask 只按外接框生成 canvas
   （22 个目标的切图主线程耗时从约 450ms 降到约 6ms）；
 - 只读预览右上角显示当前图片的标注颜色说明（实际出现的类别、色块、数量），
@@ -111,11 +114,18 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 - 所有确认卡片（提问 / 计划 / 删除）在固定选项之外都有「其他（自己填写）」。
   提交自由意见时**不执行原动作**，后端把它作为工具结果 + 用户消息回灌给模型，
   由模型调整方案后重新出卡片；
-- 首次会话：API 启动和打开 Agent 面板都会后台预热 SAM3、VLM 和 Mem0；
-  `agent.warmup_on_startup` 可关闭启动预热。冷加载不阻塞接口；Mem0 未就绪时
-  首条消息跳过记忆召回而不是等 30 秒，`start_all.sh` 优先使用 `.venv-mem0`；
-  提示词要求首次探测优先单次 `probe_prompt`，目标小/零检出率高/用户要求时才
-  做 `compare_tiling`，减少首次会话的重复推理；
+- 按需加载：API 启动、打开 Agent 面板、聚焦输入框都**不再**预热 SAM3/VLM/Mem0；
+  只有第一次真正调用 probe/视觉工具时才由 worker/vision 懒加载，纯文本问答不占
+  额外显存。需要提前加载时可用 `POST /api/agent/warmup`，或设
+  `agent.warmup_on_startup: true`。处理中的慢提示只在 probe/视觉工具阶段显示
+  「SAM3/VLM 冷加载」，纯文本生成慢显示「模型正在生成回复」；
+- Mem0 未就绪时首条消息跳过记忆召回而不是等 30 秒，`start_all.sh` 优先使用
+  `.venv-mem0`；提示词要求首次探测优先单次 `probe_prompt`，目标小/零检出率高/
+  用户要求时才做 `compare_tiling`，减少首次会话的重复推理；
+- 长会话：较早消息在后台压缩成摘要（`agent.history` 可调阈值），最近
+  `summary_keep_recent` 条保留原文，Mem0 继续提供长期事实；摘要按 user 消息
+  边界切分，不拆开 tool_call/tool 结果；`list_messages` 返回最近 N 条而不是最旧
+  N 条。摘要失败保留旧摘要，`_trim_history` 仍作最后防线；
 - 探测拼图在中央区域打开后，`Ctrl/Cmd+滚轮` 缩放、普通滚轮上下移动、
   `Shift+滚轮` 左右移动、拖动平移、`F` 适应窗口，和普通画布一致；
 - 对话变长后确认卡片（提问/计划/删除）和任务结果卡片不会再被对话列表压扁：
@@ -235,7 +245,9 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_review_clip.py` | clip 补分、复核重算、已处理项不重开、Vision 不可用降级 |
 | `test_agent_comparison.py` | Agent `list_imports` / `create_comparison` 计划、确认后真正建对比任务、类别颜色修复 |
 | `test_reliability.py` | 确认幂等键重放、pending 原子认领、job 最大尝试次数与手动重试归零、中断的 tool_call 自动补结果且不误伤等待确认的卡片 |
-| `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、拒绝更高版本库 |
+| `test_session_summary.py` | `list_messages` 返回最近 N 条、摘要按 user 边界切窗、合并旧摘要、失败/空回复保留旧摘要、阈值与限频、同会话并发去重、摘要注入顺序、截止点后 tool_call 成对保留 |
+| `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、v3 会话补摘要字段、拒绝更高版本库 |
+| `test_llm_provider.py` | 本地 provider 无 key 可用、云端强制 key、JSON 模式开关、tool_choice、extra_body、dict 工具参数、缓存用量解析、探测缓存、Mem0 跟随主 provider |
 
 ### 3.2 冒烟与端到端
 
@@ -244,9 +256,9 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `scripts/doctor.sh` | 环境、配置、GPU 映射、依赖 | 无 |
 | `scripts/smoke_agent.py` | 编排循环（假 provider） | 无 |
 | `scripts/smoke_tools.py` | 工具层、探测、复核、删除确认 | worker |
-| `scripts/smoke_llm.py` | DeepSeek 连通/function calling/JSON | key |
+| `scripts/smoke_llm.py` | 当前 provider（DeepSeek 或本地 vLLM）连通/function calling/JSON；支持 `--base-url/--model/--api-key` 直连 | key 或本地服务 |
 | `scripts/smoke_vision.py` | embedding/VLM 端点 | GPU + Vision |
-| `scripts/smoke_memory.py` | Mem0 add/search/delete | 本地 embedding |
+| `scripts/smoke_memory.py` | Mem0 add/search/delete；`--infer` 用当前 LLM provider 抽取事实 | 本地 embedding + LLM |
 | `scripts/smoke_frontend.py` | Vite + /api 代理 + 接口齐备 | Vite dev |
 | `scripts/smoke_import_compare.py` | 导入→对比→modified/missing/added→采用/保留/忽略→复核收尾→导出→批次删除 | 无 GPU（隔离临时 DB） |
 | `scripts/e2e_test.py` | 建项目→索引→任务→标注→导出 | API + worker |
@@ -258,13 +270,13 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测 | **209 通过 / 0 失败**（2026-12-04） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要 | **242 通过 / 0 失败**（2026-12-07） |
 | 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-12-02） |
 | 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 38/38（2026-12-03，需离线模型缓存） |
 | 工具 | `python scripts/smoke_tools.py` | 25 工具、探测、复核、删除、对比工具定义 | 42/42（2026-11-24） |
-| 模型 | `python scripts/smoke_llm.py` | DeepSeek 能力 | 需 key |
+| 模型 | `python scripts/smoke_llm.py` | 当前 provider 的对话/工具/JSON 能力（本地可 `--base-url` 直连） | 4/4（2026-12-07，本地 Qwen3.5-4B） |
 | 视觉 | `python scripts/smoke_vision.py` | 打分/命名/查验/描述 | 需 Vision |
-| 记忆 | `python scripts/smoke_memory.py` | Mem0 全链路 | 历史 9/9 |
+| 记忆 | `python scripts/smoke_memory.py --infer` | Mem0 全链路（含本地 provider 抽取） | **9/9**（2026-12-07） |
 | 前端 | `python scripts/smoke_frontend.py` | Vite 代理与接口 | 21/21（2026-12-03，需 dev server） |
 | 端到端 | `python scripts/e2e_test.py` | 全链路 | 历史 25/25 |
 | 评测 | `python scripts/eval_gqyyz_water.py --project-id ...` | 与官方 mask 对比（历史） | 历史 IoU 0.9669 |
@@ -333,13 +345,16 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | FE-06 | Agent 回答可读性 | 长段数字/档位按 Markdown 渲染为标题、列表或表格；关键数字加粗；段落有间距 | ✅（typecheck/build；浏览器手工验收） |
 | FE-07 | 工具调用不产生空气泡 | 只有 tool_calls、没有文字的 assistant 消息渲染为一行工具轨迹，不再出现「（无文字）」气泡 | ✅（浏览器手工验收） |
 | FE-08 | 确认卡片「其他」 | 提问/计划/删除卡片都有自由输入；提交后不建任务/不删除，意见回灌模型重新规划 | ✅（smoke_agent + 浏览器手工验收） |
-| FE-09 | 首次会话预热与拼图视口 | API 启动即后台加载 SAM3/VLM/Mem0；拼图支持 Ctrl+滚轮缩放、滚轮/Shift+滚轮平移、拖动、`F` 适应 | ✅（vision `/warmup`、typecheck/build；浏览器手工验收） |
+| FE-09 | 拼图视口 | 拼图支持 Ctrl+滚轮缩放、滚轮/Shift+滚轮平移、拖动、`F` 适应；模型加载改为按需（见 FE-16） | ✅（typecheck/build；浏览器手工验收） |
 | FE-10 | 图库当前图片高亮 | 中央显示的图片在左侧图库有蓝色高亮框和「当前」徽标；切换图片自动滚动到可见区域，翻页不强制回滚 | ✅（typecheck/build + Firefox headless 截图） |
 | FE-11 | 上下对照画布 | 对比页：上「模型标注（新推理）」、下「导入标注（原）」，选中项两栏同步高亮；工作台：模型/导入标注同时存在时自动同款上下对照，按 `import_id` 分组并复用同一套类别颜色 | ✅（typecheck/build + Firefox headless 合成数据截图） |
 | FE-12 | 图库切图性能 | mask 按外接框渲染（22 个标注：putImageData 9100 万→51 万像素，450ms→6ms）；悬停预取、先换底图 | ✅（Firefox headless 实测 105ms 内显示 22 个标注） |
 | FE-13 | 任意图片直接编辑 | 工作台「编辑当前图」/「编辑此图」进入 `?image=` 直接编辑；不创建复核项；保存后停留，完成后回工作台 | ✅（Firefox headless：无 pending 的 000439.png 进入直接编辑模式并显示「完成编辑」） |
 | FE-14 | 导出提示与加载优化 | 导出提示去掉 `dry_run/tiling/嵌套`；标注/对比 JSON 支持 gzip；对比详情裁剪未引用 mask 并先显示底图；标注失败可重试 | ✅（`Accept-Encoding: gzip` 实测 47KB→11.7KB；mask 裁剪单测通过；typecheck/build） |
 | FE-15 | 长对话中的卡片完整性 | 36 轮对话后待确认/任务结果卡片不再被 flex 压缩；卡片正文、选项和「确认删除/取消」完整可见；明细超长时卡片内滚动 | ✅（typecheck/build + Firefox headless 前后对比截图） |
+| FE-16 | 模型按需加载 | API 启动/面板挂载/输入框聚焦都不再调 warmup；纯文本问答不触发 SAM3/VLM；只有 probe/视觉工具才显示冷加载提示 | ✅（2026-12-07：卸载 SAM3 后纯文本「你好」2.2s、无工具调用、SAM3 仍未加载；首次 probe 54s 后 loaded=true） |
+| FE-17 | 长会话滚动摘要 | 未摘要消息达到条数/字符阈值后后台生成摘要；最近 20 条保留原文；摘要注入在项目上下文之后、Mem0 之前；失败保留旧摘要 | ✅（15 项单测通过；158 条真实会话首次摘要 13.5s/941 字，滚动更新 14.4s/1049 字；本地预算收紧后 prompt 41.9k→10.1k tokens） |
+| FE-18 | 慢请求可定位 | 响应带 `Server-Timing` / `X-Response-Time-ms`；`perf_probe.py` 对比直连/代理/隧道；图库悬停预取限 2 并发；缩略图预热给前台让路 | ✅（本机直连/Vite 代理：项目列表 82/73ms、图片列表 46/44ms、缩略图 26/13ms、标注 JSON 93/66ms；原图 2.2MB 约 33ms。隧道地址需用 `--tunnel` 实测） |
 
 **结论**：v0.2 核心链路（导入 → 对比 → 逐实例决策 → 复核收尾 → 导出 → 删除批次）
 已被自动化覆盖并通过；v0.2 的 39 项 + 回归评测的 22 项单测全部通过，导入对比冒烟 29/29，前端检查通过，
@@ -462,7 +477,9 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | 改动 | 至少跑 |
 |---|---|
 | Agent 工具/提示词 | `smoke_agent.py` + `smoke_tools.py` |
-| Agent 回答/确认卡片/预热 | `npm run typecheck` + `npm run build` + `smoke_agent.py`；`POST /api/agent/warmup` + `POST /vision/warmup` 手工验证 |
+| Agent 回答/确认卡片/模型加载 | `npm run typecheck` + `npm run build` + `smoke_agent.py`；纯文本问答后确认 worker/vision 日志没有 SAM3/VLM 加载；需要预热时 `POST /api/agent/warmup` |
+| 长会话/摘要/迁移 | `pytest tests/test_session_summary.py tests/test_migration.py tests/test_reliability.py`；真实长会话对比摘要前后 prompt tokens |
+| 图库性能/网络定位 | `python scripts/perf_probe.py`（直连/代理/隧道）+ 浏览器 Network 看 `Server-Timing`/TTFB |
 | worker / SAM3 | `smoke_sam3.sh` + `e2e_test.py`（小样本） |
 | 视觉工具 | `smoke_vision.py` + `test_vision.py` |
 | 导出器 | `pytest tests/test_exporters.py tests/test_split.py` |

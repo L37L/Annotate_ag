@@ -26,6 +26,7 @@ from typing import Any
 from .. import db
 from ..config import get_config
 from ..services import repository as repo
+from ..services import session_summary
 from ..services.memory import (
     BaseMemory,
     MemoryItem,
@@ -171,6 +172,8 @@ class AgentLoop:
         self._memory_hits = self._recall(user_message)
         result = self._run()
         self._remember(user_message, result.reply)
+        # 旧消息异步压缩，不阻塞回复；失败也只是下轮再试。
+        session_summary.maybe_schedule(self.session_id)
         return result
 
     def confirm(self, *, approved: bool = True, spec: dict | None = None,
@@ -253,6 +256,7 @@ class AgentLoop:
         self._memory_hits = self._recall(memory_query)
         result = self._run()
         self._remember(memory_query, result.reply)
+        session_summary.maybe_schedule(self.session_id)
         return result
 
     @staticmethod
@@ -717,7 +721,15 @@ class AgentLoop:
                 (session.get("pending_json") or {}).get("tool_call_id") or ""
             )
 
-        rows = repo.list_messages(self.session_id, limit=200)
+        # 有摘要时只发「摘要截止点之后」的原文。最近 200 条但只取新的那些：
+        # 长会话里旧消息已经被压缩，再发一遍等于摘要没做。
+        summary_upto_id = int(session.get("summary_upto_id") or 0)
+        if summary_upto_id > 0:
+            rows = repo.list_recent_messages_after(
+                self.session_id, summary_upto_id, limit=200,
+            )
+        else:
+            rows = repo.list_messages(self.session_id, limit=200)
 
         # 工具结果按 tool_call_id 索引。正常历史里它紧跟在 assistant 后面；
         # 中断后补写的消息 id 更大，物理顺序可能靠后，但输出时仍必须放回
@@ -816,6 +828,21 @@ class AgentLoop:
                 parts.append("\n".join(ctx_lines))
         except Exception as exc:  # noqa: BLE001 - 上下文取不到不该让对话失败
             logger.debug("组装项目上下文失败：%s", exc)
+
+        # 滚动摘要放在项目上下文之后、Mem0 之前：它更新频率低，
+        # 后面的 Mem0 每轮都可能变化。这样 DeepSeek 的前缀缓存只在
+        # 摘要更新时失效一次。
+        try:
+            session = repo.get_session(self.session_id) or self.session
+            summary = str(session.get("summary_text") or "").strip()
+            if summary:
+                parts.append(
+                    "\n# 较早对话摘要\n"
+                    "（以下内容由更早的对话压缩而来，细节可能不完整；"
+                    "需要精确信息时请重新调用工具。）\n" + summary
+                )
+        except Exception as exc:  # noqa: BLE001 - 摘要取不到不该让对话失败
+            logger.debug("读取会话摘要失败：%s", exc)
 
         # 长期记忆放在项目上下文之后：它随每轮输入变化，放最后不会破坏
         # 系统提示词前缀的稳定性（DeepSeek 上下文缓存仍然能命中前面的部分）。

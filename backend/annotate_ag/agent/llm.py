@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import time
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -34,6 +35,92 @@ class LLMError(RuntimeError):
     """LLM 调用失败（含配置缺失）。"""
 
 
+def _as_bool(value: Any, default: bool = False) -> bool:
+    """YAML/环境变量展开后布尔值可能是字符串（"true"/"false"）。"""
+    if isinstance(value, bool):
+        return value
+    if value is None or value == "":
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _message_chars(message: dict[str, Any]) -> int:
+    """消息占用的字符数（content + tool_calls 参数）。"""
+    content = message.get("content")
+    size = len(content) if isinstance(content, str) else 0
+    calls = message.get("tool_calls")
+    if calls:
+        size += len(json.dumps(calls, ensure_ascii=False))
+    return size
+
+
+def _truncate_tool_results(
+    messages: list[dict[str, Any]], max_chars: int,
+) -> list[dict[str, Any]]:
+    """单条 tool 结果过长时截断，保留开头（通常含 total / 前几条）。
+
+    本地模型上下文有限，而 tool 可能返回几十 KB 的标注列表；整条带进
+    提示词会挤掉对话历史。截断后模型仍能看到总数和样本，需要更多数据
+    时可以再调一次工具。
+    """
+    if max_chars <= 0:
+        return messages
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content")
+        if (
+            message.get("role") == "tool"
+            and isinstance(content, str)
+            and len(content) > max_chars
+        ):
+            message = dict(message)
+            message["content"] = (
+                content[:max_chars]
+                + f"\n…[工具结果过长，已截断；原长 {len(content)} 字符]"
+            )
+        out.append(message)
+    return out
+
+
+def _trim_history(
+    messages: list[dict[str, Any]], max_chars: int, tool_max_chars: int,
+) -> list[dict[str, Any]]:
+    """保留 system + 最近若干轮，避免小上下文模型报 400。
+
+    按「用户消息」切轮次：绝不从 tool 消息或 assistant 中间截断，
+    否则会留下孤立的 tool_call。历史仍完整保存在数据库里，只是本轮
+    不发给模型；模型需要旧信息时可以重新调用工具。
+    """
+    if not messages or max_chars <= 0:
+        return messages
+
+    msgs = _truncate_tool_results(messages, tool_max_chars)
+    head_end = 0
+    while head_end < len(msgs) and msgs[head_end].get("role") == "system":
+        head_end += 1
+    head, body = msgs[:head_end], msgs[head_end:]
+    if not body:
+        return msgs
+
+    sizes = [_message_chars(m) for m in body]
+    budget = max_chars - sum(_message_chars(m) for m in head)
+    starts = [i for i, m in enumerate(body) if m.get("role") == "user"]
+    if not starts:
+        return head + body[-1:]
+
+    best = starts[-1]
+    used = sum(sizes[best:])
+    for idx in reversed(starts[:-1]):
+        extra = sum(sizes[idx:best])
+        if used + extra > budget:
+            break
+        used += extra
+        best = idx
+    return head + body[best:]
+
+
 @dataclass
 class ToolCall:
     id: str
@@ -42,14 +129,19 @@ class ToolCall:
 
     @classmethod
     def from_openai(cls, raw: Any) -> "ToolCall":
-        try:
-            args = json.loads(raw.function.arguments or "{}")
-        except json.JSONDecodeError:
-            # 模型偶尔会给出非严格 JSON。这里不抛异常——把它当成空参数交给
-            # 工具层去报「缺参数」，比在解析层炸掉更容易诊断。
-            logger.warning("工具 %s 的参数不是合法 JSON：%r", raw.function.name,
-                           (raw.function.arguments or "")[:300])
-            args = {}
+        raw_args = raw.function.arguments
+        if isinstance(raw_args, dict):
+            # 少数本地服务/代理直接把参数解析成对象返回（非标准但常见）
+            args = raw_args
+        else:
+            try:
+                args = json.loads(raw_args or "{}")
+            except (json.JSONDecodeError, TypeError):
+                # 模型偶尔会给出非严格 JSON。这里不抛异常——把它当成空参数交给
+                # 工具层去报「缺参数」，比在解析层炸掉更容易诊断。
+                logger.warning("工具 %s 的参数不是合法 JSON：%r", raw.function.name,
+                               str(raw_args or "")[:300])
+                args = {}
         return cls(id=raw.id, name=raw.function.name, arguments=args)
 
 
@@ -135,6 +227,31 @@ class OpenAICompatProvider(LLMProvider):
         self.context_cache = bool(cfg.get("context_cache", False))
         self._client = None
 
+        self.auth_required = _as_bool(cfg.get("auth_required"), default=True)
+        self.supports_json_mode = _as_bool(
+            cfg.get("supports_json_mode"), default=True,
+        )
+        self.tool_choice = str(cfg.get("tool_choice") or "auto")
+
+        # 服务端特有的请求体字段（vLLM 的 chat_template_kwargs 等）。
+        # YAML 里可以写对象，也可以用 JSON 字符串走环境变量。
+        extra = cfg.get("extra_body") or {}
+        if isinstance(extra, str):
+            try:
+                extra = json.loads(extra) if extra.strip() else {}
+            except json.JSONDecodeError as exc:
+                raise LLMError(
+                    f"provider {name} 的 extra_body 不是合法 JSON：{exc}"
+                ) from exc
+        self.extra_body = extra if isinstance(extra, dict) else {}
+        # 0 = 不限制（DeepSeek 等大上下文模型保持原行为）；本地小上下文模型
+        # 在 llm.yaml 里设值，超出时只保留最近几轮。
+        self.history_max_chars = int(cfg.get("history_max_chars", 0) or 0)
+        self.tool_result_max_chars = int(
+            cfg.get("tool_result_max_chars", 12000) or 0,
+        )
+        self._probe_cache: tuple[float, dict[str, Any]] | None = None
+
     # ------------------------------------------------------------------ #
 
     def _get_client(self):
@@ -150,17 +267,19 @@ class OpenAICompatProvider(LLMProvider):
 
         if not self.base_url:
             raise LLMError(f"provider {self.name} 没配置 base_url")
-        if self.api_key in ("", "${DEEPSEEK_API_KEY}"):
+        if self.auth_required and (
+            not self.api_key or self.api_key in ("EMPTY", "${DEEPSEEK_API_KEY}")
+            ):
             raise LLMError(
-                "DeepSeek API key 为空。请填写项目根目录的 .env"
-                "（DEEPSEEK_API_KEY=sk-...），"
-                "或设置环境变量 DEEPSEEK_API_KEY，"
-                "或写进 configs/llm.yaml 的 providers.deepseek.api_key。"
+                f"provider {self.name} 需要 API key。请在项目根目录 .env 中设置"
+                "DEEPSEEK_API_KEY（DeepSeek）或 LOCAL_LLM_API_KEY（本地服务），"
+                "或直接在 configs/llm.yaml 里填写 api_key；"
+                "本地服务不校验 key 时设 auth_required: false。"
             )
 
         self._client = openai.OpenAI(
             base_url=self.base_url,
-            api_key=self.api_key,
+            api_key=self.api_key or "EMPTY",    # OpenAI SDK 要求非空字符串
             timeout=self.timeout,
             max_retries=self.max_retries,
         )
@@ -177,8 +296,13 @@ class OpenAICompatProvider(LLMProvider):
         max_tokens: int | None = None,
         temperature: float | None = None,
         model: str | None = None,
+        tool_choice: str | None = None,
     ) -> LLMResponse:
         client = self._get_client()
+        if self.history_max_chars > 0:
+            messages = _trim_history(
+                messages, self.history_max_chars, self.tool_result_max_chars,
+            )
         kwargs: dict[str, Any] = {
             "model": model or self.model,
             "messages": messages,
@@ -187,9 +311,12 @@ class OpenAICompatProvider(LLMProvider):
         }
         if tools:
             kwargs["tools"] = tools
-            kwargs["tool_choice"] = "auto"
-        if response_format:
+            kwargs["tool_choice"] = tool_choice or self.tool_choice
+        if response_format and self.supports_json_mode:
             kwargs["response_format"] = response_format
+        if self.extra_body:
+            # OpenAI SDK 会把 extra_body 合并进请求 JSON
+            kwargs["extra_body"] = self.extra_body
 
         try:
             raw = client.chat.completions.create(**kwargs)
@@ -199,6 +326,7 @@ class OpenAICompatProvider(LLMProvider):
         choice = raw.choices[0]
         msg = choice.message
         usage_raw = getattr(raw, "usage", None)
+        details = getattr(usage_raw, "prompt_tokens_details", None)
 
         return LLMResponse(
             content=(msg.content or ""),
@@ -206,10 +334,11 @@ class OpenAICompatProvider(LLMProvider):
             usage={
                 "prompt_tokens": int(getattr(usage_raw, "prompt_tokens", 0) or 0),
                 "completion_tokens": int(getattr(usage_raw, "completion_tokens", 0) or 0),
-                # DeepSeek 的上下文缓存命中量（字段名各家不同，尽力而为）
+                # 缓存命中量各家字段不同：DeepSeek / Anthropic 兼容 / OpenAI & vLLM
                 "cached_tokens": int(
                     getattr(usage_raw, "prompt_cache_hit_tokens", 0)
                     or getattr(usage_raw, "cache_read_input_tokens", 0)
+                    or getattr(details, "cached_tokens", 0)
                     or 0
                 ),
             },
@@ -223,8 +352,51 @@ class OpenAICompatProvider(LLMProvider):
             "base_url": self.base_url,
             "model": self.model,
             "has_key": bool(self.api_key and self.api_key != "EMPTY"),
+            "auth_required": self.auth_required,
+            "configured": bool(self.base_url and self.model),
+            "supports_json_mode": self.supports_json_mode,
+            "extra_body": bool(self.extra_body),
+            "history_max_chars": self.history_max_chars,
         }
 
+    def probe(self, *, force: bool = False, cache_seconds: float = 10.0,
+              timeout: float = 2.0) -> dict[str, Any]:
+        """轻量探测服务是否可达（GET {base_url}/models）。
+
+        只用于健康提示，不参与调用决策。结果缓存 10 秒，
+        避免面板反复打开时每次都卡 2 秒。
+        """
+        now = time.time()
+        if (
+            not force
+            and self._probe_cache is not None
+            and now - self._probe_cache[0] < cache_seconds
+        ):
+            return self._probe_cache[1]
+
+        import httpx
+
+        url = self.base_url.rstrip("/") + "/models"
+        headers = {}
+        if self.auth_required and self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        try:
+            resp = httpx.get(url, headers=headers, timeout=timeout)
+            ok = resp.status_code < 500
+            result = {
+                "reachable": ok,
+                "reachable_status": resp.status_code,
+                "reachable_error": "" if ok else f"HTTP {resp.status_code}",
+            }
+        except Exception as exc:  # noqa: BLE001 - 探测失败只影响提示
+            result = {
+                "reachable": False,
+                "reachable_status": 0,
+                "reachable_error": f"{type(exc).__name__}: {exc}",
+            }
+
+        self._probe_cache = (now, result)
+        return result
 
 # --------------------------------------------------------------------------- #
 # 工厂

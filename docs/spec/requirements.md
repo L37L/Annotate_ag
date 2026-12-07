@@ -1,6 +1,6 @@
 # Annotate_ag 需求文档
 
-> 版本：0.2.7（2026-12-04）
+> 版本：0.2.9（2026-12-07）
 > 一句话：用自然语言驱动 SAM3，完成图像检测/分割标注、复核与导出的视觉标注工作台。
 
 ---
@@ -93,7 +93,7 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 
 | 编号 | 需求 | 说明 |
 |---|---|---|
-| R30 | 首次会话要快 | API 启动和打开 Agent 面板时后台预热 SAM3 / VLM / Mem0；冷加载不阻塞接口；处理中显示当前工具步骤并轮询落库进度 |
+| R30 | Agent 进度可观察 | 处理中显示当前工具步骤并轮询落库进度；只有 `probe_prompt` / `compare_tiling` / VLM 类工具才提示 SAM3/VLM 冷加载，纯文本生成慢不得误报 |
 | R31 | 回答可读、可补充 | Agent 回答用 Markdown 渲染（标题、列表、表格、加粗、段落间距）；确认卡片在固定选项之外始终提供「其他」自由输入，提交意见时不执行原动作，而是让 Agent 按意见重规划 |
 | R32 | 拼图可检查 | 中央区域的探测拼图支持 Ctrl+滚轮缩放、普通/Shift 滚轮平移、拖动和 `F` 适应窗口，与普通画布一致 |
 
@@ -104,6 +104,15 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | R33 | 副作用动作幂等 | 建任务/删除/导出都有幂等保护：确认卡片 pending 原子取走；同一张卡片超时重试带同一幂等键时直接返回第一次的响应，执行中重试返回 409；`/tasks` 与 `/export` 支持 `Idempotency-Key` 头 |
 | R34 | 毒任务有尝试上限 | 同一 job 最多被认领 `tasks.job_max_attempts` 次（默认 3，0 表示不限）；超过后标 failed 并推进任务状态，手动重试把 attempts 归零 |
 | R35 | Agent 中断可恢复 | assistant 的 tool_call 与 tool 结果分开落库；进程在两者之间中断时，下一轮自动补一条 `interrupted=true` 的 tool 消息，模型不会误以为成功，也不会因非法历史报 400；同一会话同一时刻只跑一轮 |
+| R36 | 模型接口可本地部署 | Agent 的 LLM 层对 OpenAI 兼容服务通用（vLLM / SGLang / LM Studio / ollama `/v1`）：`auth_required` 控制是否校验 key（本地可用 `EMPTY`），`supports_json_mode` 控制是否发 `response_format`，`tool_choice` 与 `extra_body` 可按服务配置；健康检查区分「配置完整」与「服务可达」，Mem0 事实抽取跟随 `llm.default`（可用 `MEMORY_LLM_*` 覆盖）；`smoke_llm.py` 不再以 `has_key` 提前退出 |
+
+### 3.9 按需加载与长会话（2026-12-07）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R37 | 模型按需加载 | 默认不在 API 启动、打开 Agent 面板或聚焦输入框时预热 SAM3/VLM；只有真正调用 probe/视觉工具时才加载。纯文本问答不占额外显存；`agent.warmup_on_startup: true` 与 `POST /api/agent/warmup` 保留为显式提前加载入口 |
+| R38 | 长会话滚动摘要 | 较早消息异步压缩成摘要，最近 `summary_keep_recent` 条保留原文，Mem0 继续存长期事实；按 user 消息边界切分，不拆开 tool_call/tool 结果；摘要注入系统提示词（项目上下文之后、Mem0 之前）。`list_messages` 返回最近 N 条而不是最旧 N 条。摘要失败保留旧摘要，`_trim_history` 仍作最后防线；可用 `agent.history.summary_enabled: false` 关闭 |
+| R39 | 慢请求可定位 | 所有 HTTP 响应带 `Server-Timing: app;dur=<ms>` 与 `X-Response-Time-ms`；超过 `app.slow_request_ms`（默认 800ms）记 warning。`scripts/perf_probe.py` 对比直连/Vite 代理/隧道，区分服务端处理与网络传输；`GET /projects/{id}/images` 支持 `warmup=0` 避免诊断触发缩略图预热 |
 
 ---
 

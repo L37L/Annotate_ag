@@ -385,17 +385,18 @@ export default function WorkspacePage() {
     void loadImage(imageId, images.find((i) => i.id === imageId))
   }, [imageId, images, loadImage])
 
-  // 预取当前图片前后各两张：←/→ 连续切图时基本是秒开
+  // 只预取前后各一张：←/→ 连续切图基本秒开，又不至于一次拖 3 张原图。
+  // 全局预取队列最多 2 并发，慢网络/省流量模式会自动跳过（见 imageCache）。
   useEffect(() => {
     if (imageId == null || images.length === 0) return
     const idx = images.findIndex((i) => i.id === imageId)
     if (idx < 0) return
     const timer = window.setTimeout(() => {
-      for (const offset of [1, -1, 2]) {
+      for (const offset of [1, -1]) {
         const neighbor = images[idx + offset]
         if (neighbor) prefetchImage(api.imageFileUrl(neighbor.id))
       }
-    }, 250)
+    }, 500)
     return () => window.clearTimeout(timer)
   }, [imageId, images])
 

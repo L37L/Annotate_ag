@@ -23,7 +23,7 @@ from typing import Any
 
 from .config import get_config
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # --------------------------------------------------------------------------- #
 # 表结构
@@ -272,6 +272,11 @@ CREATE TABLE IF NOT EXISTS agent_session (
     state             TEXT NOT NULL DEFAULT 'active', -- active|awaiting_confirm|done|failed
     spec_json         TEXT NOT NULL DEFAULT '{}',
     pending_json      TEXT,                -- 挂起的确认请求（含拼图 URL / 指标）
+    -- v4：滚动会话摘要。summary_upto_id 是「已压缩到哪条消息」，
+    -- 之后的消息保留原文；更早的原文仍完整留在 agent_message 里。
+    summary_text      TEXT NOT NULL DEFAULT '',
+    summary_upto_id   INTEGER NOT NULL DEFAULT 0,
+    summary_updated_at REAL NOT NULL DEFAULT 0,
     created_at        REAL NOT NULL,
     updated_at        REAL NOT NULL
 );
@@ -382,9 +387,9 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """把 v1 旧库升到 v2。
+    """把旧库逐版本补齐到当前 SCHEMA_VERSION。
 
-    注意：annotation 的新列索引必须**在 ALTER TABLE 之后**创建，
+    注意：新列的索引必须**在 ALTER TABLE 之后**创建，
     否则旧库执行 SCHEMA 时会因列不存在而直接启动失败。
     """
     annotation_cols = _table_columns(conn, "annotation")
@@ -416,6 +421,20 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_task_comparison "
         "ON task(comparison_id) WHERE comparison_id IS NOT NULL"
     )
+
+    # v4：agent 会话摘要字段
+    session_cols = _table_columns(conn, "agent_session")
+    for name, decl in (
+        ("summary_text", "TEXT NOT NULL DEFAULT ''"),
+        ("summary_upto_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("summary_updated_at", "REAL NOT NULL DEFAULT 0"),
+    ):
+        if name not in session_cols:
+            try:
+                conn.execute(f"ALTER TABLE agent_session ADD COLUMN {name} {decl}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc):
+                    raise
 
 
 def init_db() -> None:

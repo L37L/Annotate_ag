@@ -322,11 +322,15 @@ export default function ReviewPage() {
     return () => { cancelled = true }
   }, [current?.id, current?.image_id, currentComparisonId, compareReload])
 
-  // 预取前后各一张复核图，←/→ 切换基本秒开
+  // 预取前后各一张复核图，←/→ 切换基本秒开。
+  // 延迟 500ms：快速翻页时不把旧邻居排进全局预取队列。
   useEffect(() => {
-    for (const neighbor of [items[index - 1], items[index + 1]]) {
-      if (neighbor) prefetchImage(api.imageFileUrl(neighbor.image_id))
-    }
+    const timer = window.setTimeout(() => {
+      for (const neighbor of [items[index - 1], items[index + 1]]) {
+        if (neighbor) prefetchImage(api.imageFileUrl(neighbor.image_id))
+      }
+    }, 500)
+    return () => window.clearTimeout(timer)
   }, [items, index])
 
   const dropCurrentReview = useCallback(() => {

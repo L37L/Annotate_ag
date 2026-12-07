@@ -41,9 +41,15 @@ Agent 还支持：重复/嵌套标注分析与清理（人工标注优先保留�
   模型先核对现状再决定是否重跑；
 - 中央区域的探测拼图支持 `Ctrl/Cmd+滚轮` 缩放、普通滚轮上下移动、`Shift+滚轮`
   左右移动、拖动平移、`F` 适应窗口；
-- API 启动和打开 Agent 面板时会在后台预热 SAM3、VLM 和 Mem0，首次会话不再把
-  1~2 分钟花在模型冷加载上；共享 GPU 上可用 `agent.warmup_on_startup: false` 关闭
-  启动预热，面板打开时仍会预热一次。
+- **模型按需加载**：API 启动、打开 Agent 面板、聚焦输入框都不会预热 SAM3/VLM；
+  只有第一次真正调用 probe/视觉工具时才加载，纯文本问答不占额外显存。需要提前
+  加载时用 `POST /api/agent/warmup`，或设 `agent.warmup_on_startup: true`；
+  处理中的「SAM3/VLM 冷加载」提示只在 probe/视觉工具阶段出现；
+- **长会话滚动摘要**：较早消息在后台压缩成摘要，最近若干条保留原文，Mem0 继续存
+  长期事实；`agent.history.summary_enabled: false` 可关闭。`list_messages` 已改为
+  返回最近 N 条（旧实现超过 200 条会丢掉最新消息）；
+- **慢请求可定位**：所有 HTTP 响应带 `Server-Timing` / `X-Response-Time-ms`；
+  `python scripts/perf_probe.py` 可对比直连 API、Vite 代理和隧道的服务端/网络耗时。
 
 ### 数据集已有标签导入与对比复核（v0.2）
 
@@ -102,9 +108,27 @@ python scripts/smoke_memory.py
 ```
 
 配置见 `configs/default.yaml` 的 `memory:` 段：本地 qdrant（path 模式，无需起服务）、
-默认 embedding `BAAI/bge-small-zh-v1.5`（首次从 hf-mirror 下载）、事实抽取用 DeepSeek。
+默认 embedding `BAAI/bge-small-zh-v1.5`（首次从 hf-mirror 下载）、事实抽取跟随当前 LLM provider（可用 `MEMORY_LLM_*` 单独指定）。
 记忆按项目隔离（`user_id = annotate_ag:<project_id>`），可用
 `GET /api/projects/{id}/agent/memories` 查看。
+
+### 长对话与上下文
+
+长会话的历史不再整段塞给模型：
+
+- 每轮结束后检查未摘要消息；达到 `agent.history.summary_after_messages`（默认 24 条）
+  或 `summary_after_chars`（默认 30000 字符）就在后台压缩旧消息；
+- 最近 `summary_keep_recent`（默认 20 条）保留原文，摘要放在系统提示词里
+  （项目上下文之后、Mem0 之前）；更早原文仍完整存在数据库里；
+- 摘要按 user 消息边界切分，不会把 assistant 的 `tool_call` 和 tool 结果拆开；
+  生成失败保留旧摘要，`_trim_history` 仍是最后防线；
+- 想换更便宜的摘要模型可设 `agent.history.summary_provider`，或完全关闭
+  `summary_enabled`。阈值都在 `configs/default.yaml` 的 `agent.history` 段。
+
+```bash
+# 单测
+pytest tests/test_session_summary.py tests/test_migration.py -q
+```
 
 ### 视觉能力（方案 D：embedding 常开 + VLM 按需）
 
@@ -247,7 +271,8 @@ cd frontend && npm run dev                   # http://localhost:5173
 常用项包括 `DEEPSEEK_API_KEY`、`LLM_PROVIDER`、`HF_ENDPOINT`、`WORKER_DEVICE`，
 完整列表见 [.env.example](.env.example)。
 
-用 Agent 功能需要模型 API key：
+用 Agent 功能需要模型服务。默认走 DeepSeek，也可以指向本地 vLLM / SGLang
+等 OpenAI 兼容服务：
 
 ```bash
 # 推荐：写进 .env（重启 API 后生效）
@@ -257,7 +282,22 @@ DEEPSEEK_API_KEY=sk-...
 export DEEPSEEK_API_KEY=sk-...
 ```
 
-没配 key 时 Agent 面板会明确提示不可用，**纯人工标注完全不受影响**。
+```bash
+# 本地模型：先启动服务（注意 PCI 顺序，卡号才与 nvidia-smi 一致）
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 \
+  vllm serve /path/to/Qwen3.5-4B --served-model-name Qwen3.5-4B \
+  --host 127.0.0.1 --port 8000 --max-model-len 65536 \
+  --enable-auto-tool-choice --tool-call-parser qwen3_xml
+
+# .env
+LLM_PROVIDER=local_llm
+LOCAL_LLM_BASE_URL=http://127.0.0.1:8000/v1
+LOCAL_LLM_MODEL=Qwen3.5-4B
+```
+
+本地服务通常不校验 key（配置里已设 `auth_required: false`）；如果服务不支持
+`response_format`，设 `LOCAL_LLM_JSON_MODE=false`。没配 key 或服务不可达时
+Agent 面板会明确提示，**纯人工标注完全不受影响**。
 
 > **安全边界**：API/worker 默认只监听 `127.0.0.1`，且没有应用层鉴权。
 > 远程使用时请用 SSH 端口转发（例如 `ssh -L 5173:127.0.0.1:5173 ...`），
@@ -272,15 +312,16 @@ export DEEPSEEK_API_KEY=sk-...
 | 命令 | 验证内容 | 是否需要 GPU | 上次结果 |
 |---|---|---|---|
 | `./scripts/doctor.sh` | 环境、配置、GPU 映射、依赖 | 否 | 13 通过 |
-| `./scripts/run_tests.sh` | 单测 + 导出回读：RLE / 划分 / YOLO/COCO/VOC/LabelMe / 路径沙箱 / 幂等与重试 | 否 | **209 通过 / 0 失败**（2026-12-04） |
+| `./scripts/run_tests.sh` | 单测 + 导出回读：RLE / 划分 / YOLO/COCO/VOC/LabelMe / 路径沙箱 / 幂等与重试 / LLM provider / 会话摘要 | 否 | **242 通过 / 0 失败**（2026-12-07） |
 | `./scripts/smoke_sam3.sh` | SAM3 真实推理，产出叠加图供肉眼确认 | **是** | 通过 |
 | `./scripts/smoke_sam3.sh <图> <词> --via-worker` | 走 worker HTTP 的推理 + RLE 往返 | **是** | 通过 |
 | `./scripts/smoke_tools.py` | Agent 工具层（25 工具、标注检索、复核、删除确认） | 探测需要 | **42/42** |
 | `./scripts/smoke_agent.py` | Agent 编排循环（假 provider，不联网） | 否 | **38/38** |
 | `./scripts/smoke_vision.py` | 视觉服务：embedding 打分 / 命名 / 查验 / 描述 | **是（A6000）** | 新增 |
-| `./scripts/smoke_memory.py` | Mem0：add/search/get_all/delete/reset（含 infer=True） | 否（本地 embedding） | **9/9** |
-| `./scripts/smoke_llm.py` | DeepSeek 连通性、function calling、JSON 模式 | 否 | 待 key |
+| `./scripts/smoke_memory.py` | Mem0：add/search/get_all/delete/reset（含 infer=True，跟随当前 LLM provider） | 否（本地 embedding） | **9/9**（2026-12-07） |
+| `./scripts/smoke_llm.py` | 当前 provider 的连通性、function calling、JSON 模式；`--base-url` 可直连本地服务 | 否 | 见下 |
 | `./scripts/smoke_frontend.py` | Vite 服务 + /api 代理 + 接口齐备 | 否 | **21/21** |
+| `python scripts/perf_probe.py` | 图库接口在直连 / Vite 代理 / 隧道下的 TTFB、总耗时、`Server-Timing` | 否 | 新增 |
 | `scripts/smoke_import_compare.py` | 导入→对比→决策→收尾→候选清理→导出 | 否（隔离临时库） | **29/29** |
 | `scripts/bench_regression.py` | 固定回归集 450 张 / 8 类：纯 SAM3 基线或 Agent 候选 | **是** | 见 [benchmarks.md](docs/spec/benchmarks.md) |
 | `./scripts/e2e_test.py` | 端到端：索引→标注→复核→导出 | **是** | **25/25** |
@@ -354,7 +395,7 @@ precision 0.9046，recall 0.9552，GT 实例覆盖@0.5 97.6%**。完整分类别
 ┌──────────────▼───────────────────────────────────────────┐
 │ API (FastAPI, 无 torch) :8010                             │
 │  项目/图片/标注 · 任务队列(SQLite) · 导出 · 复核            │
-│  Agent: planner / tools / loop  →  DeepSeek（纯文本）       │
+│  Agent: planner / tools / loop → DeepSeek 或本地 LLM（纯文本）│
 └──────────────┬───────────────────────────────────────────┘
                │ worker 主动 pull（/internal/claim）
 ┌──────────────▼───────────────────────────────────────────┐
@@ -376,7 +417,7 @@ LLM 只在三个固定点介入（规划、探测评述、汇报），逐图判�
 
 ### 最关键的约束：模型看不到图
 
-DeepSeek 没有视觉能力。所以探测这一步被拆成两路：
+规划模型（DeepSeek 或本地的纯文本 Qwen）没有视觉能力。所以探测这一步被拆成两路：
 
 - **统计数字 → 给模型**：它据此判断提示词是否有效、阈值是否该调；
 - **探测拼图 → 给人**：确认卡片里显示，人眼判断「框的是不是目标」。

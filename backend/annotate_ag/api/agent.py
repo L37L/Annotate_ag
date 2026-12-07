@@ -97,7 +97,32 @@ def agent_health() -> dict:
     try:
         provider = get_provider()
         info = provider.health()
-        result = {"available": bool(info.get("has_key")), **info}
+        auth_ok = bool(info.get("has_key")) or not bool(
+            info.get("auth_required", True)
+        )
+        configured = bool(info.get("configured", bool(
+            info.get("base_url") and info.get("model")
+        )))
+
+        probe = {}
+        if hasattr(provider, "probe"):
+            try:
+                probe = provider.probe(timeout = 2.0)
+            except Exception as exc:
+                probe = {"reachable": False, "reachable_error": str(exc)}
+
+        result = {"available": configured and auth_ok, **info, **probe}
+        if not result["available"]:
+            if not configured:
+                result["error"] = (
+                    f"provider {info.get('provider') or ''} 缺少 base_url 或 model"
+                )
+            else:
+                result["error"] = (
+                    f"provider {info.get('provider') or ''} 需要 API key；"
+                    "请在 .env 设置对应密钥，或对本地服务使用"
+                    "api_key: EMPTY + auth_required: false"
+                )
     except LLMError as exc:
         result = {"available": False, "error": str(exc)}
 

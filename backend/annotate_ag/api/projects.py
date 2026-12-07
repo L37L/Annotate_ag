@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from ..config import get_config
+from . import activity
 from ..services import repository as repo
 from ..services import storage
 
@@ -67,7 +68,7 @@ def _warm_thumbnails(project_id: str) -> None:
         _THUMB_WARMING.add(project_id)
         _THUMB_CANCEL.discard(project_id)
 
-    limit = int(get_config().get("storage.thumbnail_warmup_limit", 2000))
+    limit = int(get_config().get("storage.thumbnail_warmup_limit", 300))
 
     def run() -> None:
         made = failed = scanned = 0
@@ -93,7 +94,12 @@ def _warm_thumbnails(project_id: str) -> None:
                 for r in rows:
                     if _warm_cancelled(project_id):
                         break
-                    while _foreground_busy() and not _warm_cancelled(project_id):
+                    # 前台在浏览图库/切图/看标注时让路。普通浏览不触发
+                    # _foreground_busy（那只包住索引），所以还要看最近的
+                    # HTTP 活动时间戳，否则预热会和用户抢 FUSE 磁盘。
+                    while (
+                        _foreground_busy() or activity.busy(1.0)
+                    ) and not _warm_cancelled(project_id):
                         time.sleep(0.2)
                     scanned += 1
                     thumb = r.get("thumb_path")

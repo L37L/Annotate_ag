@@ -210,28 +210,34 @@ check_url "api.deepseek.com" "https://api.deepseek.com"
 echo "  （huggingface.co 在本机不可达，属预期；代码已固定走 hf-mirror）"
 
 # ─────────────────────────────────────────────────────────────
-hdr "10. DeepSeek API（需 DEEPSEEK_API_KEY）"
-if [ -n "${DEEPSEEK_API_KEY:-}" ]; then
-    echo "  ✅ DEEPSEEK_API_KEY 已设置（长度 ${#DEEPSEEK_API_KEY}）"
-    code=$(curl -sL -o /tmp/ds_models.json -w "%{http_code}" --max-time 20 \
-        -H "Authorization: Bearer $DEEPSEEK_API_KEY" \
-        https://api.deepseek.com/models 2>/dev/null)
-    [ -z "$code" ] && code="000"
-    if [[ "$code" =~ ^2[0-9]{2}$ ]]; then
-        echo "  ✅ DeepSeek /models 调用成功"
-        "$WORKER_PY" -c "
-import json
-d = json.load(open('/tmp/ds_models.json'))
-print('    可用模型:', ', '.join(m.get('id','?') for m in d.get('data', [])))
-" 2>/dev/null || true
-    else
-        echo "  ❌ DeepSeek /models 返回 HTTP $code（key 可能无效）"
-    fi
-else
-    echo "  ⚠️  DEEPSEEK_API_KEY 未设置 —— Agent 功能不可用，Phase 1 纯标注流程不受影响"
-    echo "      → 填写项目根目录的 .env（cp .env.example .env，填入 DEEPSEEK_API_KEY）"
-    echo "      → 或临时 export DEEPSEEK_API_KEY=sk-..."
-fi
+hdr "10. LLM Provider（按 LLM_PROVIDER，DeepSeek 或本地服务）"
+LLM_PY="$API_PY"
+[ -x "$LLM_PY" ] || LLM_PY="$WORKER_PY"
+"$LLM_PY" - <<'PY' 2>&1 | sed 's/^/  /'
+import sys
+sys.path[:0] = ["backend"]
+try:
+    from annotate_ag.agent.llm import get_provider
+
+    p = get_provider()
+    info = p.health()
+    print(f"provider = {info.get('provider')}  model = {info.get('model')}")
+    print(f"base_url = {info.get('base_url')}  auth_required = {info.get('auth_required')}")
+    configured = bool(info.get("configured", bool(
+        info.get("base_url") and info.get("model")
+    )))
+    auth_ok = bool(info.get("has_key")) or not bool(info.get("auth_required", True))
+    print(("✅" if configured and auth_ok else "❌")
+          + f" 配置完整（configured={configured}, auth_ok={auth_ok}）")
+    if not (configured and auth_ok):
+        print("   → 云端：在 .env 填 API key；本地：llm.yaml 设 auth_required: false")
+    probe = p.probe(timeout=3.0) if hasattr(p, "probe") else {}
+    if probe:
+        mark = "✅" if probe.get("reachable") else "⚠️"
+        print(f"{mark} 可达性：{probe}")
+except Exception as exc:
+    print(f"❌ {type(exc).__name__}: {exc}")
+PY
 }
 
 # 全部输出同时落日志，这样才能准确统计（之前只统计 shell 层的检查，

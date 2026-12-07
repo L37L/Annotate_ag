@@ -101,7 +101,53 @@ def test_v1_db_migrates_to_current(tmp_path, monkeypatch):
         assert {"label_import", "label_import_image", "comparison",
                 "comparison_candidate", "comparison_item",
                 "idempotency_key"} <= tables
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+        session_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(agent_session)")
+        }
+        assert {"summary_text", "summary_upto_id", "summary_updated_at"} <= session_cols
+
+
+def test_v3_session_gains_summary_columns(tmp_path, monkeypatch):
+    """v3 库升级：旧会话保留，只补摘要字段；重复初始化幂等。"""
+    from annotate_ag import db
+
+    cfg = _Cfg(tmp_path)
+    conn = sqlite3.connect(cfg.db_path)
+    conn.executescript(
+        """
+        CREATE TABLE agent_session (
+          id TEXT PRIMARY KEY,
+          project_id TEXT,
+          task_id TEXT,
+          title TEXT DEFAULT '',
+          state TEXT NOT NULL DEFAULT 'active',
+          spec_json TEXT NOT NULL DEFAULT '{}',
+          pending_json TEXT,
+          created_at REAL NOT NULL,
+          updated_at REAL NOT NULL
+        );
+        INSERT INTO agent_session (id, title, created_at, updated_at)
+        VALUES ('old-session', '旧会话', 1, 1);
+        """
+    )
+    conn.execute("PRAGMA user_version = 3")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(db, "get_config", lambda: cfg)
+    db.init_db()
+    db.init_db()
+
+    with db.connect(readonly=True) as conn:
+        row = conn.execute(
+            "SELECT title, summary_text, summary_upto_id, summary_updated_at "
+            "FROM agent_session WHERE id = 'old-session'"
+        ).fetchone()
+        assert row["title"] == "旧会话"
+        assert row["summary_text"] == ""
+        assert row["summary_upto_id"] == 0
+        assert row["summary_updated_at"] == 0
 
 
 def test_newer_db_version_is_rejected(tmp_path, monkeypatch):
@@ -110,7 +156,7 @@ def test_newer_db_version_is_rejected(tmp_path, monkeypatch):
     cfg = _Cfg(tmp_path)
     conn = sqlite3.connect(cfg.db_path)
     conn.executescript(V1_ANNOTATION)
-    conn.execute("PRAGMA user_version = 4")
+    conn.execute(f"PRAGMA user_version = {db.SCHEMA_VERSION + 1}")
     conn.commit()
     conn.close()
 

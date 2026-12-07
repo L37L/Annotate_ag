@@ -10,6 +10,12 @@ app:
   cors_origins:
     - http://localhost:5173
     - http://127.0.0.1:5173
+  # 超过这个耗时记一条 warning（日志 + Server-Timing 头始终有）。
+  # 用于定位「图库慢」是服务端还是隧道/网络。
+  slow_request_ms: 800
+  # worker 的 /internal/claim 是长轮询，天生会挂 1~2 秒，不要刷慢日志。
+  slow_request_ignore:
+    - /internal/claim
 
 paths:
   project_root: /media/ddc/新加卷/hys/ljf/Annotate_ag
@@ -35,8 +41,8 @@ storage:
   thumbnail_format: WEBP
   # 索引后后台预生成缩略图的上限（按图片顺序扫描，已存在的会跳过）。
   # 本机数据盘是 NTFS/FUSE，完整解码缩略图会明显抢 I/O；预热只做首屏，
-  # 其余缩略图在网格滚动时按需生成。索引进行中预热会自动暂停。
-  thumbnail_warmup_limit: 2000
+  # 其余缩略图在网格滚动时按需生成。索引进行中、或有前台请求时预热自动让路。
+  thumbnail_warmup_limit: 300
   contact_sheet:
     tile: 320                  # 拼图每格边长（px）
     max_images: 16             # 单张拼图最多拼几张
@@ -145,10 +151,24 @@ verify:
 # 这些是全局保守默认值；每个任务的 confidence/tiling 由该任务自己的
 # probe 统计决定。要调整默认值，请用与 regression_v1 不重叠的校准集。
 agent:
-  # API 启动时后台预热 SAM3 / VLM / Mem0，避免首次会话把 1~2 分钟花在
-  # 模型冷加载上。共享 GPU 上不希望常驻显存时设为 false；前端打开 Agent
-  # 面板仍会触发一次后台预热（/api/agent/warmup）。
-  warmup_on_startup: true
+  # 默认按需加载：只有真正调用 probe/视觉工具时才加载 SAM3/VLM。
+  # 纯文本问答不占额外显存。设为 true 可在 API 启动时后台预热，
+  # 也可以手动 POST /api/agent/warmup（首次 probe 会等待 1~2 分钟）。
+  warmup_on_startup: false
+
+  # 长会话的滚动摘要：较早的消息异步压缩成摘要，最近若干条保留原文。
+  # 原文仍完整存在数据库里；Mem0 继续负责跨会话长期事实。
+  history:
+    summary_enabled: true
+    summary_after_messages: 24     # 未摘要消息达到这么多条就触发
+    summary_after_chars: 30000     # 或者未摘要字符数达到这么多（工具 JSON 很占）
+    summary_keep_recent: 20        # 最近这么多条永远保留原文
+    summary_max_input_chars: 24000 # 单次送给摘要模型的旧对话上限
+    summary_max_chars: 1200        # 摘要自身长度上限
+    summary_max_tokens: 800
+    summary_min_interval_seconds: 30
+    summary_provider: ""           # 留空=当前 llm.default
+
   plan_policy:
     min_zero_gain: 0.10          # tiling 至少要把零检出率改善这么多
     max_det_inflation: 2.0       # tiling 后检出数最多膨胀的倍数
@@ -190,10 +210,12 @@ memory:
     config:
       model: ${MEMORY_EMBED_MODEL:-BAAI/bge-small-zh-v1.5}
 
-  # 事实抽取用 DeepSeek（OpenAI 兼容）
+  # 事实抽取用的 LLM（OpenAI 兼容）。
+  # 留空 = 跟随 llm.default 指向的 provider（DeepSeek 或本地 vLLM）；
+  # 也可以用 MEMORY_LLM_* 单独指定一个更便宜的模型。
   llm:
     provider: openai
     config:
-      model: ${DEEPSEEK_MODEL:-deepseek-chat}
-      api_key: ${DEEPSEEK_API_KEY}
-      openai_base_url: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      model: ${MEMORY_LLM_MODEL:-}
+      api_key: ${MEMORY_LLM_API_KEY:-}
+      openai_base_url: ${MEMORY_LLM_BASE_URL:-}

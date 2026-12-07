@@ -14,8 +14,15 @@
 
 const MAX_CACHED = 6
 
+// 原图 2~10MB：悬停预取必须限流，否则快速划过图库会同时拖几十张原图，
+// 在 SSH 隧道/公网下把带宽占满，真正点开的图反而排在后面。
+const MAX_PREFETCH = 2
+
 const cache = new Map<string, HTMLImageElement>()
 const pending = new Map<string, Promise<HTMLImageElement>>()
+const prefetchQueue: string[] = []
+const queued = new Set<string>()
+let activePrefetches = 0
 
 function touch(src: string, img: HTMLImageElement): void {
   // Map 保持插入顺序：删掉再插回去就是「最近使用」
@@ -84,13 +91,62 @@ export function loadImage(src: string): Promise<HTMLImageElement> {
   return task
 }
 
-/** 后台预取（不等待、不抛错）。用于预取相邻图片。 */
+type NetworkInformationLike = {
+  saveData?: boolean
+  effectiveType?: string
+}
+
+function isSlowConnection(): boolean {
+  const nav = navigator as Navigator & { connection?: NetworkInformationLike }
+  const conn = nav.connection
+  if (!conn) return false
+  if (conn.saveData) return true
+  return ['slow-2g', '2g', '3g'].includes(String(conn.effectiveType ?? ''))
+}
+
+function pumpPrefetch(): void {
+  // 标签页在后台时不做预取；回到前台后用户再次悬停会重新入队。
+  if (typeof document !== 'undefined' && document.hidden) {
+    prefetchQueue.length = 0
+    queued.clear()
+    return
+  }
+  while (activePrefetches < MAX_PREFETCH && prefetchQueue.length > 0) {
+    const src = prefetchQueue.shift()
+    if (src === undefined) break
+    queued.delete(src)
+    if (cache.has(src) || pending.has(src)) continue
+    activePrefetches += 1
+    void loadImage(src)
+      .catch(() => undefined)
+      .finally(() => {
+        activePrefetches -= 1
+        pumpPrefetch()
+      })
+  }
+}
+
+/** 后台预取（不等待、不抛错）。并发最多 2 张，慢网络直接跳过。 */
 export function prefetchImage(src: string | null | undefined): void {
-  if (!src || cache.has(src) || pending.has(src)) return
-  void loadImage(src).catch(() => undefined)
+  if (!src || cache.has(src) || pending.has(src) || queued.has(src)) return
+  if (isSlowConnection()) return
+  if (typeof document !== 'undefined' && document.hidden) return
+  queued.add(src)
+  prefetchQueue.push(src)
+  pumpPrefetch()
+}
+
+/** 取消还没开始的预取（已经发出的请求无法中断，由并发上限兜底）。 */
+export function cancelPrefetch(src: string | null | undefined): void {
+  if (!src || !queued.has(src)) return
+  const idx = prefetchQueue.indexOf(src)
+  if (idx >= 0) prefetchQueue.splice(idx, 1)
+  queued.delete(src)
 }
 
 /** 清空缓存（切换项目时可用，避免把上个项目的图留在内存里）。 */
 export function clearImageCache(): void {
   cache.clear()
+  prefetchQueue.length = 0
+  queued.clear()
 }

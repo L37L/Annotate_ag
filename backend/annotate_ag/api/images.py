@@ -24,6 +24,7 @@ def list_images(
     search: str | None = None,
     cursor: int = 0,
     limit: int = Query(200, ge=1, le=1000),
+    warmup: bool = True,
 ) -> dict:
     """游标分页列出图片。
 
@@ -47,7 +48,8 @@ def list_images(
 
     # 老项目可能在缩略图预热功能上线前就索引好了；第一次打开网格时
     # 顺手在后台补一批，避免逐张同步解码原图造成首屏卡顿。
-    if cursor == 0 and rows:
+    # warmup=0 供性能诊断/自动化测试使用：只读列表，不在后台解码原图。
+    if cursor == 0 and rows and warmup:
         try:
             from .projects import _warm_thumbnails
 

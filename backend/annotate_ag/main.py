@@ -7,12 +7,14 @@ GPU 相关的请求全部转发给 worker 的内部 HTTP 服务。
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import db
+from .api import activity
 from .config import apply_runtime_env, get_config
 
 logger = logging.getLogger(__name__)
@@ -34,9 +36,10 @@ async def lifespan(app: FastAPI):
             "API 监听在 %s 且未启用鉴权。请只在受信网络使用，"
             "远程访问建议用 SSH 隧道而不是直接暴露端口。", host
         )
-    # 首次会话慢的主因是 SAM3/VLM 冷加载。服务刚起时就在后台把权重搬进显存，
-    # 等用户打开工作台、敲完需求，探测已经不需要再等模型加载。
-    if bool(cfg.get("agent.warmup_on_startup", True)):
+    # 默认按需加载：纯文本问答不碰 SAM3/VLM，避免白白占显存。
+    # 需要提前加载时显式设置 agent.warmup_on_startup: true，或手动调
+    # POST /api/agent/warmup。SAM3/VLM 本身在第一次工具调用时懒加载。
+    if bool(cfg.get("agent.warmup_on_startup", False)):
         try:
             from .services.warmup import warm_async
 
@@ -63,7 +66,51 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        # 前端性能面板要读这两个头；跨域部署时不加就读不到。
+        expose_headers=["Server-Timing", "X-Response-Time-ms"],
     )
+
+    @app.middleware("http")
+    async def timing_middleware(request, call_next):
+        """记录服务端处理耗时，并标记前台活跃。
+
+        ``call_next`` 在响应头就绪时返回，**不包含** FileResponse/流式响应
+        的实际网络传输。因此 ``Server-Timing`` 是「服务端处理时间」，与
+        «总耗时 - 服务端耗时» 对比即可判断瓶颈在代码还是网络/隧道。
+
+        同时 ``activity.touch()`` 让缩略图后台预热在用户浏览时让路。
+        """
+        # /internal/* 是 worker 的长轮询/回传，不是用户前台活动；
+        # 如果把 claim 也算进去，缩略图预热会因为 worker 每秒轮询而永远让路。
+        is_internal = request.url.path.startswith("/internal/")
+        if not is_internal:
+            activity.touch()
+        started = time.perf_counter()
+        response = await call_next(request)
+        if not is_internal:
+            activity.touch()
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        response.headers["Server-Timing"] = f"app;dur={elapsed_ms:.1f}"
+        response.headers["X-Response-Time-ms"] = f"{elapsed_ms:.1f}"
+
+        app_cfg = get_config()
+        slow_ms = float(app_cfg.get("app.slow_request_ms", 800) or 800)
+        ignore = [str(p) for p in (app_cfg.get("app.slow_request_ignore") or [])]
+        path = request.url.path
+        if elapsed_ms >= slow_ms and not any(
+            path == prefix or path.startswith(prefix.rstrip("/") + "/")
+            for prefix in ignore
+        ):
+            query = f"?{request.url.query}" if request.url.query else ""
+            logger.warning(
+                "慢请求 %.0fms %s %s%s -> %s",
+                elapsed_ms,
+                request.method,
+                path,
+                query[:300],
+                response.status_code,
+            )
+        return response
 
     # 路由
     from .api import (

@@ -279,20 +279,24 @@ def build_mem0_config(cfg: Config) -> tuple[dict[str, Any], str]:
     history = mem.get("history_db_path", "memory/history.db")
     config["history_db_path"] = _resolve_path(cfg, history)
 
-    # LLM 的 api_key 允许留空由 Mem0 读环境；但本项目习惯显式传入
+    # 记忆的 LLM 默认跟随主 provider（DeepSeek / 本地 vLLM 都是 OpenAI 兼容）。
+    # MEMORY_LLM_* 里显式写了的字段优先；留空才回落到 llm.default。
     llm_cfg = config.get("llm") or {}
     llm_inner = dict(llm_cfg.get("config") or {})
     if not llm_cfg.get("provider"):
         llm_cfg["provider"] = "openai"
-    llm_inner.setdefault("model", cfg.get("llm.providers.deepseek.model", "deepseek-chat"))
-    llm_inner.setdefault(
-        "api_key",
-        cfg.get("llm.providers.deepseek.api_key", ""),
-    )
-    llm_inner.setdefault(
-        "openai_base_url",
-        cfg.get("llm.providers.deepseek.base_url", "https://api.deepseek.com"),
-    )
+    active = str(cfg.get("llm.default", "deepseek") or "deepseek")
+    prefix = f"llm.providers.{active}"
+    fallbacks = {
+        "model": cfg.get(f"{prefix}.model", "deepseek-chat"),
+        "api_key": cfg.get(f"{prefix}.api_key", ""),
+        "openai_base_url": cfg.get(
+            f"{prefix}.base_url", "https://api.deepseek.com",
+        ),
+    }
+    for key, value in fallbacks.items():
+        if not llm_inner.get(key):
+            llm_inner[key] = value
     llm_cfg["config"] = llm_inner
     config["llm"] = llm_cfg
 

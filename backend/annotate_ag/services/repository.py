@@ -1453,11 +1453,72 @@ def append_message(session_id: str, role: str, content: str = "",
 
 
 def list_messages(session_id: str, limit: int = 200) -> list[dict[str, Any]]:
+    """最近 ``limit`` 条消息，按时间正序返回。
+
+    注意是「最近」不是「最早」：早期写成 ``ORDER BY id LIMIT``，长会话
+    超过 200 条后反而丢掉最新消息，模型完全看不到当前问题。
+    """
     rows = db.query_all(
-        "SELECT * FROM agent_message WHERE session_id = ? ORDER BY id LIMIT ?",
+        "SELECT * FROM agent_message WHERE session_id = ? ORDER BY id DESC LIMIT ?",
         (session_id, limit),
     )
+    return list(reversed(db.rows_to_dicts(rows, json_fields=["tool_calls_json"])))
+
+
+def list_messages_after(session_id: str, after_id: int = 0,
+                        limit: int = 500) -> list[dict[str, Any]]:
+    """id > after_id 的消息，按时间正序（摘要器用）。"""
+    rows = db.query_all(
+        "SELECT * FROM agent_message WHERE session_id = ? AND id > ? "
+        "ORDER BY id LIMIT ?",
+        (session_id, after_id, limit),
+    )
     return db.rows_to_dicts(rows, json_fields=["tool_calls_json"])
+
+
+def list_recent_messages_after(session_id: str, after_id: int = 0,
+                               limit: int = 200) -> list[dict[str, Any]]:
+    """id > after_id 的**最近** N 条，按时间正序（Agent 组装提示词用）。"""
+    rows = db.query_all(
+        "SELECT * FROM agent_message WHERE session_id = ? AND id > ? "
+        "ORDER BY id DESC LIMIT ?",
+        (session_id, after_id, limit),
+    )
+    return list(reversed(db.rows_to_dicts(rows, json_fields=["tool_calls_json"])))
+
+
+def count_messages_after(session_id: str, after_id: int = 0) -> int:
+    return int(db.query_scalar(
+        "SELECT COUNT(*) FROM agent_message WHERE session_id = ? AND id > ?",
+        (session_id, after_id), default=0,
+    ))
+
+
+def message_chars_after(session_id: str, after_id: int = 0) -> int:
+    """未摘要消息的字符总数（SQL 聚合，不把大工具 JSON 读进内存）。"""
+    return int(db.query_scalar(
+        "SELECT COALESCE(SUM(LENGTH(content) + LENGTH(tool_calls_json)), 0) "
+        "FROM agent_message WHERE session_id = ? AND id > ?",
+        (session_id, after_id), default=0,
+    ))
+
+
+def latest_message_id(session_id: str) -> int:
+    return int(db.query_scalar(
+        "SELECT COALESCE(MAX(id), 0) FROM agent_message WHERE session_id = ?",
+        (session_id,), default=0,
+    ))
+
+
+def update_session_summary(session_id: str, text: str, upto_id: int) -> None:
+    """保存滚动摘要。不更新 updated_at——摘要不是用户活动。"""
+    db.update(
+        "agent_session",
+        {"summary_text": text, "summary_upto_id": int(upto_id),
+         "summary_updated_at": db.now()},
+        "id = ?",
+        (session_id,),
+    )
 
 
 def list_sessions(project_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:

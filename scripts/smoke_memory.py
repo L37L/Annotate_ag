@@ -4,7 +4,8 @@
   1. Mem0 能按项目配置初始化（向量库、embedding、LLM）；
   2. add(infer=False) 能落库，search 能召回，get_all 能列出；
   3. delete / reset 生效；
-  4. 可选：add(infer=True) 能调用 DeepSeek 抽取事实（--infer）。
+  4. 可选：add(infer=True) 能调用当前 LLM provider（DeepSeek 或本地服务）
+     抽取事实（--infer）。
 
 用独立的 user_id（带时间戳）做测试，默认跑完 reset，不污染正式记忆。
 
@@ -39,7 +40,7 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--infer", action="store_true",
-                    help="额外测试 infer=True（会调用 DeepSeek 抽取事实，较慢）")
+                    help="额外测试 infer=True（会调用当前 LLM provider 抽取事实，较慢）")
     ap.add_argument("--keep", action="store_true", help="跑完不 reset，保留测试记忆")
     args = ap.parse_args()
 
@@ -82,7 +83,7 @@ def main() -> int:
               f"{len(all_items)} -> {len(left)}")
 
     if args.infer:
-        print("\n[6] 事实抽取（infer=True，调用 DeepSeek）")
+        print("\n[6] 事实抽取（infer=True，调用当前 LLM provider）")
         extracted = mem.add(
             [{"role": "user",
               "content": "以后标水面时统一用英文提示词 water，阈值 0.35。"},

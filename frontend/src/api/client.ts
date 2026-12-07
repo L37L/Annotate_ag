@@ -2,6 +2,7 @@ import type {
   AgentMessage,
   AgentReply,
   AgentSession,
+  AgentHealth,
   AnnotationsResponse,
   ClassLabel,
   Comparison,
@@ -41,32 +42,84 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    // 项目/标注这类元信息随时可能被别的窗口或 Agent 修改；
-    // 禁止浏览器用旧的 GET 响应（否则删除项目后刷新列表还会看到它）。
-    cache: init?.cache ?? 'no-store',
-    headers: {
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers ?? {}),
-    },
-  })
+type PerfEntry = {
+  path: string
+  method: string
+  status: number
+  total_ms: number
+  server_ms: number | null
+  at: number
+}
 
-  if (!res.ok) {
-    let detail: unknown = res.statusText
-    try {
-      const body = await res.json()
-      // FastAPI 的错误体是 {detail: "..."} / {detail: {...}}
-      detail = body?.detail ?? body
-    } catch {
-      /* 非 JSON 响应，用 statusText */
-    }
-    throw new ApiError(res.status, detail)
+const perfEntries: PerfEntry[] = []
+
+function recordPerf(entry: PerfEntry): void {
+  perfEntries.push(entry)
+  if (perfEntries.length > 50) perfEntries.shift()
+  if (typeof window !== 'undefined') {
+    ;(window as Window & { __annotatePerf?: PerfEntry[] }).__annotatePerf = perfEntries
   }
+  const meta = import.meta as ImportMeta & { env?: { DEV?: boolean } }
+  let verbose = Boolean(meta.env?.DEV)
+  try {
+    verbose = verbose || localStorage.getItem('annotate.perf') === '1'
+  } catch {
+    /* 隐私模式下 localStorage 可能抛错 */
+  }
+  // 只提示慢请求；Server-Timing 缺失（旧 API / 静态资源）时不刷屏
+  if (verbose && entry.total_ms >= 800) {
+    console.warn(
+      `[perf] ${entry.method} ${entry.path} ${entry.total_ms.toFixed(0)}ms` +
+      `（服务端 ${entry.server_ms == null ? '?' : entry.server_ms.toFixed(0)}ms）`,
+      entry,
+    )
+  }
+}
 
-  if (res.status === 204) return undefined as T
-  return (await res.json()) as T
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const started = performance.now()
+  let status = 0
+  let serverMs: number | null = null
+  try {
+    const res = await fetch(path, {
+      ...init,
+      // 项目/标注这类元信息随时可能被别的窗口或 Agent 修改；
+      // 禁止浏览器用旧的 GET 响应（否则删除项目后刷新列表还会看到它）。
+      cache: init?.cache ?? 'no-store',
+      headers: {
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(init?.headers ?? {}),
+      },
+    })
+    status = res.status
+    const timing = res.headers.get('Server-Timing') ?? ''
+    const match = /dur=([\d.]+)/.exec(timing)
+    serverMs = match ? Number(match[1]) : null
+
+    if (!res.ok) {
+      let detail: unknown = res.statusText
+      try {
+        const body = await res.json()
+        // FastAPI 的错误体是 {detail: "..."} / {detail: {...}}
+        detail = body?.detail ?? body
+      } catch {
+        /* 非 JSON 响应，用 statusText */
+      }
+      throw new ApiError(res.status, detail)
+    }
+
+    if (res.status === 204) return undefined as T
+    return (await res.json()) as T
+  } finally {
+    recordPerf({
+      path,
+      method: (init?.method ?? 'GET').toUpperCase(),
+      status,
+      total_ms: performance.now() - started,
+      server_ms: serverMs,
+      at: Date.now(),
+    })
+  }
 }
 
 const post = <T>(path: string, body?: unknown) =>
@@ -378,10 +431,10 @@ export const api = {
     del<{ ok: boolean }>(`/api/comparisons/${comparisonId}`),
 
   // ---------------- Agent ----------------
-  agentHealth: () => request<{ available: boolean; model?: string; error?: string }>('/api/agent/health'),
+  agentHealth: () => request<AgentHealth>('/api/agent/health'),
   /** 后台预热 SAM3 / VLM / Mem0；立即返回，不阻塞界面。 */
   warmupAgent: () =>
-    post<{ started: boolean; running: boolean; detail?: string }>('/api/agent/warmup', {}),
+    post<{ ok: boolean; running: boolean; success?: boolean | null; detail?: string; started_at?: number | null; finished_at?: number | null}>('/api/agent/warmup', {}),
   createSession: (projectId: string, title = '') =>
     post<{ session: AgentSession }>(`/api/projects/${projectId}/agent/sessions`, { title }),
   listSessions: (projectId: string) =>
