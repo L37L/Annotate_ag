@@ -356,6 +356,23 @@ baseline（仅第一次）
   → 写 benchmarks/baseline.json
 ```
 
+逐步评测（`scripts/fixed_sample_eval.py`，2026-12-08）：
+
+```text
+build（一次性）
+  → 8 个代表类 × 16 张，按项目图片短边分 3 层、seed=2026
+  → benchmarks/fixed_sample_v1.json（清单固定，不再变化）
+  → 项目「固定抽样 v1」（索引同一棵回归图片树）
+
+run（每步改动前后）
+  → base / tiling / tiling_before / agent profile
+  → 非 agent profile 先跑一次 probe 生成复核校准（与 Agent 建任务同源）
+  → 每个类只对清单里的 16 张建任务，参数来自 profile（不走 Agent 规划）
+  → compare：Δpred、pred/GT、precision、marginal precision（Δmatched/Δpred）、
+    重复对、复核召回@10/20/30% 预算
+  → data/benchmarks/fixed_samples/<label>.json
+```
+
 ---
 
 ## 5. 关键设计决策
@@ -380,6 +397,8 @@ baseline（仅第一次）
 | 导入类别不按行号硬猜 | 源标注 ID 可能是全局编号（真实例子：`class.txt` 9 个名称，标注 ID 为 1/9/10/32）；按行号会把 boat 错标成 pontoon、把其余叫成 class_9。解析时先用实际 ID 校验名称文件，对不上就只给候选；映射建议按名称/同义词 + 本项目历史导入，并拒绝 `class_<id>` 占位名 | 用户需要为每个源 ID 确认一次；标准 YOLO 数据集仍自动匹配 |
 | LLM 只依赖 OpenAI 兼容协议 | DeepSeek 与 vLLM/SGLang 共用一份 provider；本地部署只需换 base_url/model，不写第二套客户端 | 各家差异（是否校验 key、是否支持 JSON/`tool_choice`、请求体扩展字段）需要配置开关 |
 | 对比决策批量化 | 10~100 条差异逐条 resolve 会重复读 mask、重复统计、重复收尾；改为单事务批量后 100 条从 3.1s 降到 41ms | 单条失败需要显式回退 pending，事务内要逐条判 rowcount |
+| 整图保存单事务 | 旧实现先软删旧标注、再逐条插入（每条独立事务），中途失败会让用户丢标注；改为「软删 + 全部插入 + 状态更新」一个事务，失败整体回滚，mask 文件在提交后才重建 | 保存期间持有图片写锁，单图耗时略增（毫秒级） |
+| 导出图片跟随 image_mode | COCO/LabelMe 以前只写 JSON；现在 `copy`/`symlink` 时真正落盘并用 `unique_stems` 去重（同名图片追加 `image_id`），`file_name`/`imagePath` 指向导出目录内的真实文件 | 平铺导出可能多占磁盘（copy）或依赖原图路径（symlink） |
 | 完成对比删候选留记录 | 候选行 + mask 是临时推理产物；收尾时删除可释放磁盘，`comparison_item` 保留最终状态与统计供回看 | 已关闭对比不能再展开候选几何 |
 | 完成对比三选一 | 未处理差异不能静默丢；默认保留原标注最安全，也允许用户一次全部采用新推理 | 多一个弹窗 |
 | 顶栏只保留高频入口 | 隐藏画布、检查重复、新建对比都不再是独立按钮；检查在导出时自动做 | 功能仍保留在 Agent/导出流程里 |
@@ -414,6 +433,9 @@ baseline（仅第一次）
 | 同一会话单轮互斥 | 一轮 Agent 可能跑几十秒，重复点发送/确认会让两个循环交错写消息历史；进程内非阻塞锁在第二个请求时直接回 409 | 多进程部署时进程内锁不够，需要换成数据库租约 |
 | job 尝试次数上限 | 租约过期无条件回收会让毒任务无限重派；达到 `job_max_attempts` 后标 failed 并收尾任务，手动重试清零 attempts | 正常的超长任务必须按时心跳，否则可能被计为一次失败尝试 |
 | 中断的 tool_call 补结果 | assistant tool_calls 与 tool 结果分两步落库；中断后补 `interrupted=true` 的 tool 消息，既让历史合法，也告诉模型“不知道成功与否” | awaiting_confirm 的 pending tool_call 是正常未闭合状态，修复时必须排除 |
+| 计划协议在工具层强制 | 本地小模型会跳过 probe 直接编造统计建任务；把「先 probe、开分块先 compare_tiling」做成 `create_task` 的硬校验，比只写在提示词里可靠；缺省参数取 probe 推荐值，偏离给警告 | 不 probe 的模型无法建任务（有意取舍：宁可不建，也不建无依据任务） |
+| 分块只对小目标、并做跨 tile 合并 | 大区域开分块会把一块水面拆成 2~4 条（gqyyz/water 精确率 .97→.31）；probe 用「框短边/图像短边」否决大目标，worker 用跨 tile mask 交集合并碎片（同 tile 或 mask 无交集不合并） | 合并阈值需按场景调；密集小目标可能依赖默认 0.15 |
+| 复核加数量与重复信号 | 城市类误检分数常在 0.9+，灰区信号抓不到；每图检出数相对 probe 均值、同图近重复框是更直接的多检证据。只改复核分，不改检测 | 需要 probe 校准值；旧任务或没有 probe 的任务不会触发数量信号 |
 
 ---
 

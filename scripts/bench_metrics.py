@@ -278,10 +278,32 @@ def pixel_counts(
     return {"tp": tp, "fp": fp, "fn": fn, **prf(tp, fp, fn)}
 
 
+def duplicate_pairs(
+    preds: Sequence[Instance], iou_threshold: float = 0.5,
+) -> int:
+    """同图同类里近重复预测的对数（bbox IoU 超过阈值）。
+
+    这是「多检」的直接度量：NMS 应该消掉大部分重复，但阈值边缘的重复会留下来。
+    """
+    count = 0
+    for i in range(len(preds)):
+        a = preds[i]
+        if a.bbox is None:
+            continue
+        for j in range(i + 1, len(preds)):
+            b = preds[j]
+            if b.bbox is None or a.class_name != b.class_name:
+                continue
+            if bbox_iou(a.bbox, b.bbox) > iou_threshold:
+                count += 1
+    return count
+
+
 def class_image_metrics(
     class_name: str, preds: Sequence[Instance], gts: Sequence[Instance],
     *, match_iou: float = 0.5, perfect_iou: float = 0.9,
     pixel: dict[str, Any] | None = None,
+    dup_iou: float = 0.5,
 ) -> dict[str, Any]:
     """一张图、一个类别的实例/像素指标。"""
     m = match_instances(preds, gts, match_iou=match_iou, perfect_iou=perfect_iou)
@@ -294,6 +316,7 @@ def class_image_metrics(
         "add": m["add"],
         "delete": m["delete"],
         "matched": m["matched"],
+        "dup_pairs": duplicate_pairs(preds, dup_iou),
     }
     if pixel is not None:
         out["pixel"] = {
@@ -304,7 +327,9 @@ def class_image_metrics(
     return out
 
 
-_SUM_KEYS = ("gt", "pred", "perfect", "adjust", "add", "delete", "matched")
+_SUM_KEYS = (
+    "gt", "pred", "perfect", "adjust", "add", "delete", "matched", "dup_pairs",
+)
 
 
 def _wrong_count(row: dict[str, Any]) -> int:
@@ -365,6 +390,7 @@ def summarize_rows(
         "pixel": pixel,
         "error_images": error_images,
         "severe_error_images": severe_error_images,
+        "dup_images": sum(1 for r in rows if int(r.get("dup_pairs", 0)) > 0),
     }
 
 
@@ -413,6 +439,7 @@ def merge_summaries(
         "severe_error_images": sum(
             int(s.get("severe_error_images", 0) or 0) for s in summaries
         ),
+        "dup_images": sum(int(s.get("dup_images", 0) or 0) for s in summaries),
     }
 
 
@@ -422,7 +449,7 @@ def _empty_summary() -> dict[str, Any]:
         "images": 0, "images_with_gt": 0, "images_zero_pred_with_gt": 0,
         "zero_rate": None, "recall": None, "precision": None,
         "correction_rate": None, "pixel": None,
-        "error_images": 0, "severe_error_images": 0,
+        "error_images": 0, "severe_error_images": 0, "dup_images": 0,
     }
 
 

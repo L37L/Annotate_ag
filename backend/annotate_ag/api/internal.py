@@ -230,6 +230,9 @@ def submit_result(body: ResultIn) -> dict:
         zero_suspicious_absence_rate=float(
             cfg.get("verify.zero_suspicious_absence_rate", 0.2)
         ),
+        count_high_factor=float(cfg.get("verify.count_high_factor", 2.0)),
+        count_high_min_extra=float(cfg.get("verify.count_high_min_extra", 3)),
+        dup_iou=float(cfg.get("verify.dup_iou", 0.5)),
     )
     signals["review_threshold"] = review_threshold
     if should_enqueue(signals, review_threshold):

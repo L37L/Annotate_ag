@@ -61,7 +61,7 @@ def main() -> int:
     print("[0] 工具定义")
     schemas = tool_schemas()
     names = [s["function"]["name"] for s in schemas]
-    check("工具定义可生成", len(schemas) == 25, f"{len(schemas)} 个：{', '.join(names)}")
+    check("工具定义可生成", len(schemas) == 26, f"{len(schemas)} 个：{', '.join(names)}")
     for required in ("list_annotations", "list_zero_detection_images",
                      "verify_annotation", "list_review_queue",
                      "flag_for_review", "delete_annotations",
@@ -225,6 +225,16 @@ def main() -> int:
                   f"剩余 {len(remaining)}")
 
             reg.ctx.draft_spec = {"images": {"source": td}}
+            # create_task 现在强制要求先 probe；这里直接写入一份最小统计。
+            reg.ctx.probe_cache[("water", False)] = {
+                "prompt": "water", "confidence": 0.35, "tiling": False,
+                "sampled": 6, "images_with_zero_detection": 0, "zero_rate": 0.0,
+                "mean_per_image": 1.0, "total_detections": 6,
+                "threshold_scan": [
+                    {"threshold": 0.35, "zero_rate": 0.0,
+                     "total_detections": 6, "mean_per_image": 1.0},
+                ],
+            }
             r = reg.execute("create_task", {
                 "prompt": "water", "class_name": "水",
                 "image_ids": [images[2]["id"]],

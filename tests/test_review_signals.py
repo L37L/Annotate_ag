@@ -112,12 +112,67 @@ def _fake_det(**kwargs):
 
 def test_clip_low_only_counts_scored_detections():
     dets = [
-        _fake_det(clip_score=0.10),
-        _fake_det(clip_score=0.90),
-        _fake_det(clip_score=0.0),
+        _fake_det(bbox=[0, 0, 50, 50], clip_score=0.10),
+        _fake_det(bbox=[100, 0, 150, 50], clip_score=0.90),
+        _fake_det(bbox=[200, 0, 250, 50], clip_score=0.0),
     ]
     signals = basic_signals(dets, None, 0.35, 3, clip_low=0.18)
     assert signals["clip_scored"] == 2
     assert signals["clip_low_count"] == 1
+    assert signals["dup_pairs"] == 0
     assert signals["review_score"] == 0.5
     assert "裁剪-概念相似度低" in signals["reason"]
+
+
+def test_count_high_flags_over_detection():
+    """城市类误检分数常在 0.9+：灰区抓不到，但数量远高于 probe 均值。"""
+    dets = [_fake_det(bbox=[i * 60, 0, i * 60 + 40, 40]) for i in range(9)]
+    cal = {"expected_mean_per_image": 2.0}
+    signals = basic_signals(dets, None, 0.35, 9, calibration=cal)
+    assert signals["count_high"] == 1
+    assert signals["expected_mean_per_image"] == 2.0
+    assert signals["review_score"] == 0.5
+    assert should_enqueue(signals, 0.5)
+    assert "远高于探测均值" in signals["reason"]
+
+    # 数量接近均值：不触发
+    normal = basic_signals(dets[:4], None, 0.35, 4, calibration=cal)
+    assert normal["count_high"] == 0
+    assert not should_enqueue(normal, 0.5)
+
+    # 旧任务没有校准值：行为不变
+    uncalibrated = basic_signals(dets, None, 0.35, 9)
+    assert uncalibrated["count_high"] == 0
+    assert uncalibrated["expected_mean_per_image"] is None
+
+
+def test_dup_pairs_flags_near_duplicate_boxes():
+    dets = [
+        _fake_det(bbox=[0, 0, 100, 100]),
+        _fake_det(bbox=[2, 2, 98, 98]),       # IoU > 0.5
+        _fake_det(bbox=[200, 0, 260, 60]),    # 独立目标
+    ]
+    signals = basic_signals(dets, None, 0.35, 3)
+    assert signals["dup_pairs"] == 1
+    assert "近重复检出" in signals["reason"]
+
+    nested = [
+        _fake_det(bbox=[0, 0, 200, 200]),
+        _fake_det(bbox=[40, 40, 120, 120]),   # 完全落在里面：包含度=1
+    ]
+    assert basic_signals(nested, None, 0.35, 2)["dup_pairs"] == 1
+
+    spread = [
+        _fake_det(bbox=[0, 0, 50, 50]),
+        _fake_det(bbox=[60, 0, 110, 50]),
+    ]
+    clean = basic_signals(spread, None, 0.35, 2)
+    assert clean["dup_pairs"] == 0
+    assert clean["review_score"] == 0.0
+
+    # 不同类别的框重叠是正常的（多类别任务），不算近重复
+    mixed = [
+        {"bbox": [0, 0, 100, 100], "score": 0.9, "class_id": 1},
+        {"bbox": [2, 2, 98, 98], "score": 0.9, "class_id": 2},
+    ]
+    assert basic_signals(mixed, None, 0.35, 2)["dup_pairs"] == 0

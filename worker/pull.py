@@ -251,6 +251,7 @@ class JobPuller(threading.Thread):
                     tiling=method.tiling.model_dump(),
                     nms_iou=method.nms_iou,
                     nms_containment=method.nms_containment,
+                    nms_seam_containment=method.nms_seam_containment,
                     precision=precision,
                     refine_crop_count=refine_crops,
                 )
@@ -268,6 +269,7 @@ class JobPuller(threading.Thread):
                             tiling=method.tiling.model_dump(),
                             nms_iou=method.nms_iou,
                             nms_containment=method.nms_containment,
+                            nms_seam_containment=method.nms_seam_containment,
                             precision=precision,
                             refine_crop_count=refine_crops,
                         )

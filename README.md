@@ -20,7 +20,7 @@ YOLO / COCO / VOC / LabelMe 数据集。
 3. 生成一张**探测拼图**，连同可编辑的计划卡片一起给人确认；
 4. 人点头后，拆成按图的任务下发给 GPU worker 并行标注；
 5. 结果落库，低置信/零检出/极小目标的图进入**复核队列**；
-6. 按需导出（单文件夹或 train/val/test 划分；5 种格式）。
+6. 按需导出（单文件夹或 train/val/test 划分；5 种格式；可选复制或软链接原图）。
 
 Agent 还支持：重复/嵌套标注分析与清理（人工标注优先保留）、主提示词零检出时用同义词
 兜底、以及逐检出裁剪放大的「精确边缘」模式（更慢，但 mask 更贴合）。
@@ -312,7 +312,7 @@ Agent 面板会明确提示，**纯人工标注完全不受影响**。
 | 命令 | 验证内容 | 是否需要 GPU | 上次结果 |
 |---|---|---|---|
 | `./scripts/doctor.sh` | 环境、配置、GPU 映射、依赖 | 否 | 13 通过 |
-| `./scripts/run_tests.sh` | 单测 + 导出回读：RLE / 划分 / YOLO/COCO/VOC/LabelMe / 路径沙箱 / 幂等与重试 / LLM provider / 会话摘要 | 否 | **242 通过 / 0 失败**（2026-12-07） |
+| `./scripts/run_tests.sh` | 单测 + 导出回读：RLE / 划分 / YOLO/COCO/VOC/LabelMe（含图片落盘与重名去重） / 标注保存原子性 / 路径沙箱 / 幂等与重试 / LLM provider / 会话摘要 / 分块后处理 / 分层抽样 | 否 | **273 通过 / 0 失败**（2026-12-08） |
 | `./scripts/smoke_sam3.sh` | SAM3 真实推理，产出叠加图供肉眼确认 | **是** | 通过 |
 | `./scripts/smoke_sam3.sh <图> <词> --via-worker` | 走 worker HTTP 的推理 + RLE 往返 | **是** | 通过 |
 | `./scripts/smoke_tools.py` | Agent 工具层（25 工具、标注检索、复核、删除确认） | 探测需要 | **42/42** |
@@ -324,6 +324,7 @@ Agent 面板会明确提示，**纯人工标注完全不受影响**。
 | `python scripts/perf_probe.py` | 图库接口在直连 / Vite 代理 / 隧道下的 TTFB、总耗时、`Server-Timing` | 否 | 新增 |
 | `scripts/smoke_import_compare.py` | 导入→对比→决策→收尾→候选清理→导出 | 否（隔离临时库） | **29/29** |
 | `scripts/bench_regression.py` | 固定回归集 450 张 / 8 类：纯 SAM3 基线或 Agent 候选 | **是** | 见 [benchmarks.md](docs/spec/benchmarks.md) |
+| `scripts/fixed_sample_eval.py` | 8 类 × 16 张固定抽样，逐步比较改动前后的 pred / 精确率 / 边际精度 / 重复对 / 复核召回 | **是** | 见 `data/benchmarks/fixed_samples/` |
 | `./scripts/e2e_test.py` | 端到端：索引→标注→复核→导出 | **是** | **25/25** |
 
 端到端那一条是最有说服力的：它指向一个真实文件夹（LLVIP 3463 张），跑完整的
@@ -362,6 +363,27 @@ Cityscapes 和 buoy 开了 tiling，召回 +0.034 但预测数 +36%、精确率 
 buoy 的修正率从 0.669 涨到 0.897。
 完整分类别表、tiling 的收益/代价分析、复核短板和每次运行历史见
 [docs/spec/benchmarks.md](docs/spec/benchmarks.md)。
+
+### 逐步固定抽样评测（2026-12-08）
+
+每改一个会影响标注行为的步骤，都在同一批 **8 类 × 16 张**（按短边分 3 层、seed=2026）
+上比较，重点看多检：pred、pred/GT、precision、边际精度（Δmatched/Δpred）、
+重复对和复核召回。清单只建一次，之后不再变化：
+
+```bash
+# 只建一次固定清单
+python scripts/fixed_sample_eval.py build
+
+# 每步改动前后（直接建任务，不走 Agent）
+python scripts/fixed_sample_eval.py run --label step0_base --profile base
+python scripts/fixed_sample_eval.py run --label step2_after --profile tiling
+python scripts/fixed_sample_eval.py compare --old step0_base --new step3_after
+```
+
+profile：`base`（全部类别，conf 0.35 / tiling 关）、`tiling`（water/boat/buoy，
+tiling 开 + 跨 tile seam 合并）、`tiling_before`（同 tiling，seam 关，用于前后对照）、
+`agent`（Agent 对话决定参数）。非 agent profile 会先跑一次 probe 生成复核校准值，
+让复核信号也可测。结果 JSON 写到 `data/benchmarks/fixed_samples/`。
 
 ### Cityscapes val 人工标注评测（2026-10-27，历史）
 
@@ -511,6 +533,10 @@ Annotate_ag/
     坐标还停在原图尺度，所有框会画到画布外，看起来像「一个框都没检出」。
 
 14. **字体要有中文**。DejaVu 不含 CJK 字形，界面文案会全渲染成方框。
+
+另外两条容易踩的坑：**整图保存**必须把「软删旧标注 + 插入新标注」放在一个
+事务里，否则中途失败会让用户丢标注；**导出 COCO/LabelMe** 时 `copy`/`symlink`
+必须真的把图片落盘，并对不同子目录的同名文件去重，否则数据集缺图或互相覆盖。
 
 ### Agent
 

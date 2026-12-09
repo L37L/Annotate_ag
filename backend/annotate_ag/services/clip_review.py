@@ -66,6 +66,7 @@ def _recompute_review(
         "bbox": _annotation_box(a),
         "score": float(a.get("score") or 0.0),
         "clip_score": float(a.get("clip_score") or 0.0),
+        "class_id": int(a.get("class_id", -1)),
     } for a in own]
     cfg = get_config()
     signals = basic_signals(
@@ -78,6 +79,9 @@ def _recompute_review(
         zero_suspicious_absence_rate=float(
             cfg.get("verify.zero_suspicious_absence_rate", 0.2)
         ),
+        count_high_factor=float(cfg.get("verify.count_high_factor", 2.0)),
+        count_high_min_extra=float(cfg.get("verify.count_high_min_extra", 3)),
+        dup_iou=float(cfg.get("verify.dup_iou", 0.5)),
     )
     signals["review_threshold"] = review_threshold
     if not should_enqueue(signals, review_threshold):
@@ -112,12 +116,16 @@ def rescore_task_clip(task_id: str, *, limit: int | None = None) -> dict[str, An
     classes = {c["name"]: c for c in repo.list_classes(str(task["project_id"]))}
     class_ids: set[int] = set()
     class_prompts: dict[int, str] = {}
+    class_negatives: dict[int, list[str]] = {}
     for cls in spec.classes:
         row = classes.get(cls.name)
         if row is None:
             continue
         class_ids.add(int(row["id"]))
         class_prompts[int(row["id"])] = cls.name_en or cls.name
+        class_negatives[int(row["id"])] = [
+            str(t).strip() for t in cls.negative_en if str(t).strip()
+        ]
     if not class_ids:
         return {
             "available": True, "task_id": task_id, "scored": 0, "updated": 0,
@@ -160,10 +168,11 @@ def rescore_task_clip(task_id: str, *, limit: int | None = None) -> dict[str, An
         chunk = selected[start:start + BATCH_SIZE]
         items = []
         for image, ann, prompt in chunk:
+            negs = class_negatives.get(int(ann["class_id"])) or NEGATIVE_TEXTS
             items.append({
                 "image_path": str(image["abs_path"]),
                 "box": _annotation_box(ann),
-                "texts": [prompt, *NEGATIVE_TEXTS],
+                "texts": [prompt, *negs],
             })
         result = vision.score_batch(items)
         if not result.get("available"):

@@ -700,49 +700,85 @@ def annotations_equal(image_id: int, items: Sequence[dict[str, Any]]) -> bool:
 def replace_annotations(image_id: int, items: Sequence[dict[str, Any]]) -> int:
     """整图替换：把该图现有标注软删除，再写入新的一批。
 
-    前端的保存语义是「这张图的标注现在长这样」，整图替换比逐条 diff 简单可靠，
-    也天然避免了逐条版本冲突。
+    **软删 + 全部插入 + 状态更新必须在同一个事务里完成。** 旧实现先软删、
+    再逐条插入（每条一个事务），插入中途失败就会留下「旧标注已删、新标注只有
+    一半」的状态，用户会直接丢标注。
 
     mask 压缩：交互式 SAM 辅助每点一次就会往 mask 文件里追加一批结果，
     用户不采用的那些会变成孤儿。保存时按「本次提交实际引用的 mask」重建文件，
-    顺带把旧下标重映射到新下标，避免 mask 文件无限增长。
+    顺带把旧下标重映射到新下标，避免 mask 文件无限增长。mask 文件在数据库
+    提交成功后才写——事务回滚时旧标注仍然指向原来的 mask 文件。
     """
-    items = _compact_masks(image_id, items)
-    delete_annotations_for_image(image_id)
-    n = 0
-    for it in items:
-        add_annotation(
-            image_id, int(it["class_id"]), it["bbox"],
-            polygon=it.get("polygon"), mask_index=int(it.get("mask_index", -1)),
-            area=float(it.get("area", 0.0)), score=float(it.get("score", 0.0)),
-            clip_score=float(it.get("clip_score", 0.0)),
-            source=str(it.get("source", "manual")), model=str(it.get("model", "")),
-            prompt=str(it.get("prompt", "")),
-            import_id=it.get("import_id"), external_id=it.get("external_id"),
-            external_class=it.get("external_class"),
-        )
-        n += 1
-    # 有任何人工标注就标记为 manual
-    if n:
-        set_image_status(image_id, "manual")
+    img = get_image(image_id)
+    if img is None:
+        # 保持旧行为：插入会因外键约束失败
+        return _write_replacement(image_id, list(items))
+
+    project_id = str(img["project_id"])
+    with locked_image(project_id, image_id):
+        prepared, masks = _prepare_compact_masks(project_id, image_id, items)
+        n = _write_replacement(image_id, prepared)
+        if masks is not None:
+            write_masks(project_id, image_id, masks)
     return n
 
 
-def _compact_masks(
-    image_id: int, items: Sequence[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """只保留本次提交引用到的 mask，并重映射 mask_index。"""
-    img = get_image(image_id)
-    if img is None:
-        return list(items)
-    project_id = img["project_id"]
+def _write_replacement(image_id: int, items: Sequence[dict[str, Any]]) -> int:
+    """在一个写事务里完成整图替换；任何一步失败都整体回滚。"""
+    ts = db.now()
+    with db.transaction(immediate=True) as conn:
+        conn.execute(
+            "UPDATE annotation SET deleted_at = ?, updated_at = ? "
+            "WHERE image_id = ? AND deleted_at IS NULL",
+            (ts, ts, image_id),
+        )
+        for it in items:
+            _insert_annotation_row(conn, image_id, it, ts)
+        if items:
+            # 有任何人工标注就标记为 manual
+            conn.execute("UPDATE image SET status = 'manual' WHERE id = ?", (image_id,))
+    return len(items)
+
+
+def _insert_annotation_row(
+    conn, image_id: int, it: dict[str, Any], ts: float,
+) -> None:
+    """在给定事务连接里插入一条标注。"""
+    x1, y1, x2, y2 = (float(v) for v in it["bbox"][:4])
+    conn.execute(
+        "INSERT INTO annotation (image_id, class_id, bbox_x1, bbox_y1, bbox_x2, "
+        "bbox_y2, polygon_json, mask_index, area, score, clip_score, source, "
+        "model, prompt, import_id, external_id, external_class, version, "
+        "created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        (
+            image_id, int(it["class_id"]), x1, y1, x2, y2,
+            json.dumps(it.get("polygon") or [], ensure_ascii=False),
+            int(it.get("mask_index", -1)), float(it.get("area", 0.0)),
+            float(it.get("score", 0.0)), float(it.get("clip_score", 0.0)),
+            str(it.get("source", "manual")), str(it.get("model", "")),
+            str(it.get("prompt", "")), it.get("import_id"),
+            it.get("external_id"), it.get("external_class"), ts, ts,
+        ),
+    )
+
+
+def _prepare_compact_masks(
+    project_id: str, image_id: int, items: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict] | None]:
+    """计算压紧后的 mask 列表，但**不落盘**。
+
+    返回 `(重映射后的 items, 待写入的 mask 列表)`；第二个元素为 None 表示
+    这张图没有 mask 文件，不需要写。调用方应在数据库事务提交后再写文件，
+    避免回滚后旧标注指向压紧后的新下标。
+    """
     with locked_masks(project_id, image_id):
         masks = read_masks(project_id, image_id)
         if not masks:
             return [
                 {**it, "mask_index": -1} if int(it.get("mask_index", -1)) >= 0 else it
                 for it in items
-            ]
+            ], None
 
         mapping: dict[int, int] = {}
         compact: list[dict] = []
@@ -756,9 +792,7 @@ def _compact_masks(
                 out.append({**it, "mask_index": mapping[old]})
             else:
                 out.append({**it, "mask_index": -1} if old >= 0 else it)
-
-        write_masks(project_id, image_id, compact)
-        return out
+        return out, compact
 
 
 # --------------------------------------------------------------------------- #
@@ -768,12 +802,14 @@ def _compact_masks(
 def compact_masks_for_image(project_id: str, image_id: int) -> int:
     """按当前未删除标注重建 mask 文件，并同步更新 DB 里的 mask_index。
 
-    只用于导入替换/删除批次后的清理。不能裸调 `_compact_masks()`：
+    只用于导入替换/删除批次后的清理。不能裸调 `_prepare_compact_masks()`：
     它只返回重映射后的 items，不负责更新数据库行。
     """
     with locked_image(project_id, image_id):
         anns = list_annotations(image_id)
-        compacted = _compact_masks(image_id, anns)
+        compacted, masks = _prepare_compact_masks(project_id, image_id, anns)
+        if masks is not None:
+            write_masks(project_id, image_id, masks)
         # 按 id 写回当前下标；即使下标没变，UPDATE 也是幂等的。
         updates = [
             (int(it["mask_index"]), int(it["id"]))

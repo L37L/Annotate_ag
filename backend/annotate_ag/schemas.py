@@ -24,6 +24,12 @@ class ClassSpec(BaseModel):
         default_factory=list,
         description="同义词，用于零检出二遍重扫，如 ['boat','vessel']",
     )
+    # SAM3 的文本接口只有单个正向 prompt，没有文本负向输入；这些词用于 CLIP
+    # 打分时算 margin = pos - max(neg)，进入 probe 选词与复核补分，不改变推理。
+    negative_en: list[str] = Field(
+        default_factory=list,
+        description="CLIP 负向词，如 ['road','sidewalk']；留空用全局背景负词",
+    )
     color: str = "#22d3ee"
 
     @field_validator("name")
@@ -79,6 +85,14 @@ class MethodSpec(BaseModel):
         0.85, ge=0.0, le=1.0,
         description="包含度阈值：交并比不高但一个小框大部分落在另一个框里时也去重",
     )
+    # 分块专用：来自不同 tile 的两条检出，只要 mask 交集 / 较小 mask 面积
+    # 超过这个值就合并。大区域（水面/道路）在相邻块里各有一份，IoU 与包含度
+    # 都低于常规阈值，单靠 nms_iou/nms_containment 会把一块留成 2~4 条碎片。
+    # 相邻的两个不同目标通常没有像素交集，不会被误并。设为 1.0 关闭该合并。
+    nms_seam_containment: float = Field(
+        0.15, ge=0.0, le=1.0,
+        description="跨 tile 碎片合并阈值：mask 交集 / 较小 mask 面积",
+    )
     tiling: TilingSpec = Field(default_factory=TilingSpec)
     smooth_level: Literal["none", "low", "medium", "high", "ultra"] = "medium"
     max_polygon_points: int = Field(200, ge=3, le=2000)
@@ -126,6 +140,10 @@ class ReviewCalibration(BaseModel):
     )
     score_gray_floor: float | None = Field(
         default=None, description="probe 原始分的低分位；低于它算灰区分数",
+    )
+    expected_mean_per_image: float | None = Field(
+        default=None,
+        description="probe 在任务阈值下的每图平均检出数；实际检出远高于它说明可能多检",
     )
     probe_n: int = 0
     probe_zero_rate: float | None = None

@@ -339,6 +339,42 @@ def sample_refs(refs: list[ImageRef], n: int, *, seed: int | None = 0) -> list[I
     return rng.sample(refs, n)
 
 
+def sample_refs_stratified(
+    refs: list[ImageRef], n: int, *, seed: int = 0, strata: int = 3,
+) -> list[ImageRef]:
+    """按图像短边分层抽样：每层都有名额，覆盖尺寸的两端。
+
+    纯随机抽样在文件夹里小图占多数时，很可能抽不到大图；而 probe 的结论
+    （零检出率、目标相对尺寸、是否该分块）恰恰对图幅敏感。这里按短边排序
+    均分 strata 层，按名额轮转分配后在每层内用 ``Random(f"{seed}:{层号}")``
+    抽样，结果按 ``rel_path`` 排序，保证两次调用完全一致。
+    """
+    n = max(1, int(n))
+    if n >= len(refs):
+        return sorted(refs, key=lambda r: r.rel_path)
+    import random
+
+    strata = max(1, min(int(strata), n, len(refs)))
+    ordered = sorted(
+        refs, key=lambda r: (min(int(r.width or 0), int(r.height or 0)), r.rel_path),
+    )
+    groups: list[list[ImageRef]] = [[] for _ in range(strata)]
+    for i, ref in enumerate(ordered):
+        groups[min(strata - 1, i * strata // len(ordered))].append(ref)
+
+    quota = [n // strata + (1 if i < n % strata else 0) for i in range(strata)]
+    picked: list[ImageRef] = []
+    for gi, group in enumerate(groups):
+        take = min(quota[gi], len(group))
+        if take:
+            picked.extend(random.Random(f"{seed}:{gi}").sample(group, take))
+    if len(picked) < n:
+        chosen = {r.rel_path for r in picked}
+        rest = [r for group in groups for r in group if r.rel_path not in chosen]
+        picked.extend(random.Random(f"{seed}:topup").sample(rest, n - len(picked)))
+    return sorted(picked, key=lambda r: r.rel_path)
+
+
 # --------------------------------------------------------------------------- #
 # 派生文件（缩略图 / 拼图 / 金字塔）
 # --------------------------------------------------------------------------- #

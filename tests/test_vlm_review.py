@@ -184,4 +184,5 @@ def test_tool_schemas_include_vlm_review():
 
     names = [s["function"]["name"] for s in tool_schemas()]
     assert "vlm_review_task" in names
-    assert len(names) == 25
+    assert "probe_variants" in names
+    assert len(names) == 26

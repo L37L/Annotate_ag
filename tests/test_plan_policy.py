@@ -24,6 +24,7 @@ POLICY = {
     "max_score_drop": 0.10,
     "max_clip_margin_drop": 0.05,
     "max_low_margin_rate_increase": 0.25,
+    "max_box_ratio_for_tiling": 0.15,
     "zero_rate_target": 0.10,
     "gray_quantile": 0.10,
     "small_box_quantile": 0.10,
@@ -107,6 +108,44 @@ def test_tiling_advice_accepts_clear_gain_without_inflation():
     assert advice["metrics"]["zero_gain"] == 0.25
 
 
+def test_tiling_advice_rejects_already_large_targets():
+    """水面这类大区域：即使零检出有改善，目标本身已够大，分块只会拆碎。"""
+    off = {
+        "total_detections": 103, "zero_rate": 0.5,
+        "median_of_medians_score": 0.90, "clip_margin_median": 0.10,
+        "low_clip_margin_count": 1, "clip_scored": 20,
+        "box_min_side_ratio_p50": 0.42,
+    }
+    on = {
+        "total_detections": 277, "zero_rate": 0.05,
+        "median_of_medians_score": 0.88, "clip_margin_median": 0.08,
+        "low_clip_margin_count": 2, "clip_scored": 28,
+        "box_min_side_ratio_p50": 0.60,
+    }
+    advice = _tiling_advice(off, on, POLICY)
+    assert advice["enabled"] is False
+    assert "目标短边" in advice["reason"]
+    assert advice["metrics"]["box_min_side_ratio_p50"] == 0.42
+
+
+def test_tiling_advice_allows_small_targets():
+    off = {
+        "total_detections": 20, "zero_rate": 0.30,
+        "median_of_medians_score": 0.70, "clip_margin_median": 0.10,
+        "low_clip_margin_count": 1, "clip_scored": 20,
+        "box_min_side_ratio_p50": 0.04,
+    }
+    on = {
+        "total_detections": 28, "zero_rate": 0.05,
+        "median_of_medians_score": 0.66, "clip_margin_median": 0.08,
+        "low_clip_margin_count": 2, "clip_scored": 28,
+        "box_min_side_ratio_p50": 0.07,
+    }
+    advice = _tiling_advice(off, on, POLICY)
+    assert advice["enabled"] is True
+    assert advice["metrics"]["box_min_side_ratio_p50"] == 0.04
+
+
 def test_review_calibration_uses_probe_distribution():
     stats = {
         "confidence": 0.35,
@@ -121,6 +160,28 @@ def test_review_calibration_uses_probe_distribution():
     assert cal["small_box_px"] == 12.5
     assert cal["score_gray_floor"] == 0.40
     assert cal["probe_n"] == 12
+
+
+def test_review_calibration_expected_mean_near_task_threshold():
+    stats = {
+        "confidence": 0.35,
+        "sampled": 12,
+        "mean_per_image": 2.0,
+        "threshold_scan": [
+            {"threshold": 0.35, "zero_rate": 0.1, "mean_per_image": 2.0},
+            {"threshold": 0.50, "zero_rate": 0.3, "mean_per_image": 0.8},
+        ],
+    }
+    assert _review_calibration(stats, POLICY, threshold=0.5)[
+        "expected_mean_per_image"
+    ] == 0.8
+    assert _review_calibration(stats, POLICY, threshold=0.35)[
+        "expected_mean_per_image"
+    ] == 2.0
+    # 没有 threshold_scan 时用顶层均值
+    assert _review_calibration(
+        {"sampled": 12, "mean_per_image": 1.5}, POLICY, threshold=0.5,
+    )["expected_mean_per_image"] == 1.5
 
 
 def test_review_calibration_gray_floor_clamped_and_empty():

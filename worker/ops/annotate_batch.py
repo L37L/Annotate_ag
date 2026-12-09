@@ -151,16 +151,38 @@ def _merge_into(base: Detection, other: Detection) -> None:
     base.meta["merged"] = merged
 
 
+def _tile_box(det: Detection) -> tuple | None:
+    box = det.meta.get("tile_box") if det.meta else None
+    if not box:
+        return None
+    try:
+        return tuple(float(v) for v in box[:4])
+    except (TypeError, ValueError):
+        return None
+
+
+def _cross_tile(a: Detection, b: Detection) -> bool:
+    """两条检出是否来自不同的 tile（同一目标的碎片通常跨块）。"""
+    ta, tb = _tile_box(a), _tile_box(b)
+    return ta is not None and tb is not None and ta != tb
+
+
 def nms(
     detections: list[Detection],
     iou_threshold: float = 0.6,
     containment_threshold: float = 0.85,
     merge: bool = True,
+    seam_containment: float | None = None,
 ) -> list[Detection]:
     """按分数从高到低贪心抑制重复检出。
 
     判重同时看 IoU 与包含度；命中重复时默认把 mask 取并集（merge=True），
     而不是简单丢掉低分那份——后者会留下被分块边界裁掉一角的 mask。
+
+    ``seam_containment`` 是分块专用的补充阈值：不同 tile 的两条检出只要
+    mask 有交集、且交集 / 较小 mask 面积超过它，就视为同一目标被切碎。
+    大区域（水面）在相邻块里各有一份，IoU 和包含度都低于常规阈值，
+    单靠 0.6/0.85 会把一块水面留成 2~4 条。
     """
     if not detections:
         return []
@@ -170,7 +192,17 @@ def nms(
         duplicate_of: Detection | None = None
         for k in kept:
             iou, contain = _overlap_stats(det, k)
-            if iou > iou_threshold or contain > containment_threshold:
+            duplicated = iou > iou_threshold or contain > containment_threshold
+            if (
+                not duplicated
+                and seam_containment is not None
+                and det.mask is not None and k.mask is not None
+                and det.mask.shape == k.mask.shape
+                and _cross_tile(det, k)
+                and contain >= float(seam_containment)
+            ):
+                duplicated = True
+            if duplicated:
                 duplicate_of = k
                 break
         if duplicate_of is not None:
@@ -202,6 +234,7 @@ def annotate_image(
     tiling: dict[str, Any] | None = None,
     nms_iou: float = 0.6,
     nms_containment: float = 0.85,
+    nms_seam_containment: float = 0.15,
     precision: str = "standard",
     refine_crop_count: int = 0,
 ) -> tuple[list[Detection], dict[str, Any]]:
@@ -252,16 +285,20 @@ def annotate_image(
             crop = image.crop((x0, y0, x1, y1))
             part = adapter.annotate(crop, text=text, confidence=confidence, label=label)
             for d in part:
-                all_dets.append(_remap(d, x0, y0, width, height))
+                all_dets.append(_remap(
+                    d, x0, y0, width, height, tile_box=(x0, y0, x1, y1),
+                ))
 
         dets = nms(
             all_dets, iou_threshold=nms_iou,
             containment_threshold=nms_containment, merge=True,
+            seam_containment=nms_seam_containment,
         )
         times.update({
             "tiles": len(tiles),
             "raw_detections": len(all_dets),
             "after_nms": len(dets),
+            "nms_seam_containment": nms_seam_containment,
         })
 
     if precision == "precise" and dets:
@@ -397,7 +434,10 @@ def refine_detection_edges(
     }
 
 
-def _remap(det: Detection, dx: int, dy: int, full_w: int, full_h: int) -> Detection:
+def _remap(
+    det: Detection, dx: int, dy: int, full_w: int, full_h: int,
+    *, tile_box: tuple[int, int, int, int] | None = None,
+) -> Detection:
     """把块内坐标映射回全图坐标，并把 mask 贴进全图尺寸的数组。"""
     x1, y1, x2, y2 = det.bbox
     bbox = (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
@@ -415,10 +455,12 @@ def _remap(det: Detection, dx: int, dy: int, full_w: int, full_h: int) -> Detect
         if src_h > 0 and src_w > 0:
             full_mask[tgt_y0:tgt_y1, tgt_x0:tgt_x1] = det.mask[:src_h, :src_w]
 
+    meta = {**det.meta, "tile": [dx, dy]}
+    if tile_box is not None:
+        meta["tile_box"] = [int(v) for v in tile_box]
     return Detection(
         bbox=bbox, score=det.score, mask=full_mask, label=det.label,
-        source=det.source, presence=det.presence,
-        meta={**det.meta, "tile": [dx, dy]},
+        source=det.source, presence=det.presence, meta=meta,
     )
 
 

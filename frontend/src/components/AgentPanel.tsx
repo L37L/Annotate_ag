@@ -1495,7 +1495,12 @@ function PlanCard({
   useEffect(() => setShowOther(false), [pending.tool_call_id])
   const spec = (pending.spec ?? {}) as {
     images?: { source?: string; limit?: number }
-    classes?: { name: string; name_en: string; synonyms_en?: string[] }[]
+    classes?: {
+      name: string
+      name_en: string
+      synonyms_en?: string[]
+      negative_en?: string[]
+    }[]
     method?: {
       prompt?: string
       confidence?: number
@@ -1514,6 +1519,9 @@ function PlanCard({
   )
   const [synonyms, setSynonyms] = useState(
     (spec.classes?.[0]?.synonyms_en ?? []).join(', '),
+  )
+  const [negatives, setNegatives] = useState(
+    (spec.classes?.[0]?.negative_en ?? []).join(', '),
   )
 
   const stats: ProbeStats | null = pending.probe_stats ?? null
@@ -1538,6 +1546,10 @@ function PlanCard({
         name: className,
         name_en: prompt,
         synonyms_en: synonyms
+          .split(/[,，;；]/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        negative_en: negatives
           .split(/[,，;；]/)
           .map((s) => s.trim())
           .filter(Boolean),
@@ -1619,7 +1631,45 @@ function PlanCard({
             />
           </label>
         )}
+        {!comparison && (
+          <label style={{ gridColumn: 'span 2' }}>
+            负向词（逗号分隔；只影响 CLIP 复核分，不改变检出）
+            <input
+              value={negatives}
+              placeholder="road, sidewalk"
+              onChange={(e) => setNegatives(e.target.value)}
+            />
+          </label>
+        )}
       </div>
+
+      {(pending.warnings?.length || pending.recommendation) && (
+        <div className="plan-advice">
+          {pending.recommendation && (
+            <div className="muted small">
+              探测建议：阈值 <strong>{pending.recommendation.confidence.toFixed(2)}</strong>
+              ，分块 <strong>{pending.recommendation.tiling ? '开' : '关'}</strong>
+              {' '}
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => {
+                  setConfidence(pending.recommendation!.confidence)
+                  setTiling(pending.recommendation!.tiling)
+                }}
+              >
+                按建议重置
+              </button>
+              <div className="muted small">{pending.recommendation.reason}</div>
+            </div>
+          )}
+          {(pending.warnings ?? []).map((w) => (
+            <div key={w} className="warn small">
+              ⚠ {w}
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="plan-meta">
         {comparison ? (

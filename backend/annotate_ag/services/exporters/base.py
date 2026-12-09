@@ -84,6 +84,29 @@ class ExportResult:
         }
 
 
+def unique_stems(images: Sequence[ExportImage]) -> dict[int, str]:
+    """给每张图一个在导出目标里唯一的文件名主干（不含扩展名）。
+
+    项目允许不同子目录出现同名文件（`a/x.png` 与 `b/x.png`）。COCO/LabelMe
+    这类把图片扁平放到导出目录（或按主干命名 JSON）的格式，直接用 `stem`
+    会互相覆盖；冲突时追加 `image_id` 保证唯一。
+    """
+    used: set[str] = set()
+    out: dict[int, str] = {}
+    for img in images:
+        stem = Path(img.rel_path).stem or "image"
+        name = stem
+        if name in used:
+            name = f"{stem}_{img.image_id}"
+        n = 2
+        while name in used:
+            name = f"{stem}_{img.image_id}_{n}"
+            n += 1
+        used.add(name)
+        out[img.image_id] = name
+    return out
+
+
 @dataclass
 class ExportContext:
     """writer 拿到的一切。"""

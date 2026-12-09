@@ -322,6 +322,14 @@ export interface AgentPending {
   /** 最近一次探测的拼图与统计，供确认卡片展示 */
   probe_sheet_url?: string | null
   probe_stats?: ProbeStats | null
+  /** probe 驱动的参数建议（缺省参数自动采用它） */
+  recommendation?: {
+    confidence: number
+    tiling: boolean
+    reason: string
+  } | null
+  /** 显式覆盖建议值时的提示（例如阈值偏离过大） */
+  warnings?: string[]
   tool_name?: string
   tool_call_id?: string
 }

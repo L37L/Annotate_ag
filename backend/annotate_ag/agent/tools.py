@@ -87,6 +87,7 @@ _TOOL_ORDER = (
     "read_annotation_file",
     "probe_prompt",
     "compare_tiling",
+    "probe_variants",
     "recommend_params",
     "name_crop",
     "inspect_image",
@@ -162,6 +163,11 @@ def tool_schemas() -> list[dict[str, Any]]:
                     "type": "array", "items": {"type": "number"},
                     "description": "要比较的置信度档位，如 [0.35, 0.45, 0.5]；最多 5 档",
                 },
+                "negatives": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "CLIP 负向词，如 ['road','sidewalk']；留空用背景负词。"
+                                   "只影响 margin 证据，不改变 SAM3 检出",
+                },
             },
             required=["prompt"],
         ),
@@ -180,6 +186,32 @@ def tool_schemas() -> list[dict[str, Any]]:
                 },
             },
             required=["prompt"],
+        ),
+        tool_schema(
+            "probe_variants",
+            "同一批分层抽样图依次试跑 2~4 个提示词变体（如 water/sea/river），"
+            "返回每个变体的零检出率、每图检出数、CLIP margin、presence，"
+            "并按确定性规则推荐一个。用于「说法会影响检出」的类别；推荐变体作为"
+            "主提示词，其余可作为 create_task 的 synonyms。每个变体都会写入 probe 缓存。",
+            {
+                "prompt": {"type": "string", "description": "主提示词"},
+                "variants": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "2~4 个候选说法（可包含主词），如 ['water','sea','river']",
+                },
+                "n": {"type": "integer", "description": "抽样张数，默认 12"},
+                "confidence": {"type": "number", "description": "置信度阈值，默认 0.35"},
+                "tiling": {"type": "boolean", "description": "是否在分块模式下比较"},
+                "thresholds": {
+                    "type": "array", "items": {"type": "number"},
+                    "description": "要比较的置信度档位，如 [0.35, 0.45, 0.5]",
+                },
+                "negatives": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "CLIP 负向词，如 ['road','sidewalk']；留空用背景负词",
+                },
+            },
+            required=["prompt", "variants"],
         ),
         tool_schema(
             "recommend_params",
@@ -453,19 +485,28 @@ def tool_schemas() -> list[dict[str, Any]]:
         tool_schema(
             "create_task",
             "生成一张「标注计划卡片」等用户确认。**不会立刻开工**——用户在前端点头后"
-            "任务才真正创建。调用前应先用 probe_prompt 确认提示词有效。"
+            "任务才真正创建。**必须先对同一个提示词调用过 probe_prompt**；开启分块还"
+            "必须先 compare_tiling 且建议为 enabled=true，否则工具会拒绝。"
+            "confidence/tiling 留空时自动采用 probe 推荐值。"
             "调用后请把「要处理多少张图、什么提示词、什么阈值」清楚地告诉用户。",
             {
                 "prompt": {"type": "string", "description": "英文提示词"},
                 "class_name": {"type": "string", "description": "中文类别名，用于显示与导出"},
-                "confidence": {"type": "number", "description": "置信度阈值"},
+                "confidence": {
+                    "type": "number",
+                    "description": "置信度阈值；留空=按 probe 推荐（推荐值会在计划卡片上标出）",
+                },
                 "limit": {"type": "integer", "description": "最多处理多少张；不填则全部"},
                 "image_ids": {
                     "type": "array", "items": {"type": "integer"},
                     "description": "只处理这些图片 id（局部补跑，如漏标的那几张）；"
                                    "给了就忽略 limit",
                 },
-                "tiling": {"type": "boolean", "description": "是否启用分块放大"},
+                "tiling": {
+                    "type": "boolean",
+                    "description": "是否启用分块；留空=按 compare_tiling 建议。"
+                                   "true 必须已有 compare_tiling 且建议开启",
+                },
                 "precision": {
                     "type": "string",
                     "enum": ["fast", "standard", "precise"],
@@ -474,6 +515,11 @@ def tool_schemas() -> list[dict[str, Any]]:
                 "synonyms": {
                     "type": "array", "items": {"type": "string"},
                     "description": "英文同义词；主提示词零检出的图会用它们兜底重跑",
+                },
+                "negatives": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "CLIP 负向词（如 road/sidewalk）；只影响复核补分与 "
+                                   "probe margin，不改变 SAM3 推理",
                 },
             },
             required=["prompt", "class_name"],
@@ -567,6 +613,7 @@ class ToolRegistry:
             "read_annotation_file": self._read_annotation_file,
             "probe_prompt": self._probe_prompt,
             "compare_tiling": self._compare_tiling,
+            "probe_variants": self._probe_variants,
             "recommend_params": self._recommend_params,
             "name_crop": self._name_crop,
             "inspect_image": self._inspect_image,
@@ -968,7 +1015,8 @@ class ToolRegistry:
 
     def _probe_prompt(self, prompt: str, n: int = 12, confidence: float = 0.35,
                       tiling: bool = False,
-                      thresholds: list[float] | None = None) -> dict[str, Any]:
+                      thresholds: list[float] | None = None,
+                      negatives: list[str] | None = None) -> dict[str, Any]:
         """抽样试跑并把**数字**返回给模型、**拼图**留给用户看。
 
         这是「DeepSeek 看不见图」这一约束下最重要的设计：
@@ -976,6 +1024,10 @@ class ToolRegistry:
 
         ``thresholds`` 不增加推理次数：取其中最低值与 ``confidence`` 的较小者
         只跑一次，再按分数分档统计。分块与全图的分数分布不同，必须分别探测。
+
+        ``negatives`` 只用于 CLIP 打分：margin = pos - max(neg)。SAM3 的文本
+        接口没有负向输入，所以负词不改变检出，只改变「这条检出有多像目标
+        而不是背景里常见的东西」这一证据。
         """
         source = (self.ctx.draft_spec.get("images") or {}).get("source")
         if not source:
@@ -991,7 +1043,9 @@ class ToolRegistry:
             raise ToolError(f"文件夹里没有图片：{source}")
 
         n = max(1, min(int(n), 32))
-        sampled = storage.sample_refs(refs, n, seed=0)
+        # 按图幅分层抽样：纯随机在“小图占多数”的文件夹里抽不到大图，
+        # 而 probe 的零检出率/目标相对尺寸恰恰对图幅敏感。
+        sampled = storage.sample_refs_stratified(refs, n, seed=0)
         scan_thresholds = _normalize_thresholds(thresholds)
         scan_min = min([float(confidence), *scan_thresholds]) if scan_thresholds \
             else float(confidence)
@@ -1042,6 +1096,9 @@ class ToolRegistry:
                 hs = [float(b[3]) - float(b[1]) for b in boxes]
                 box_mins.extend(min(w, h) for w, h in zip(ws, hs) if w > 0 and h > 0)
 
+                short_side = int(min(ref.width, ref.height)) if (
+                    getattr(ref, "width", 0) and getattr(ref, "height", 0)
+                ) else None
                 per_image.append({
                     "name": ref.rel_path,
                     "count": len(kept),
@@ -1050,6 +1107,7 @@ class ToolRegistry:
                     "score_max": round(max(scores), 3) if scores else None,
                     "box_w_median": round(sorted(ws)[len(ws) // 2], 1) if ws else None,
                     "box_h_median": round(sorted(hs)[len(hs) // 2], 1) if hs else None,
+                    "image_short_side": short_side,
                     "presence": data.get("presence"),
                 })
 
@@ -1067,6 +1125,8 @@ class ToolRegistry:
         # 「背景/其他物体/空场景」算 margin。视觉服务没启动时静默跳过。
         clip_by_rel: dict[str, list[tuple[float, float]]] = {}
         viz_map = {abs_path: viz for abs_path, viz in sheet_items if viz}
+        neg_texts = [str(t).strip() for t in (negatives or []) if str(t).strip()]
+        neg_texts = neg_texts or ["background or other object", "empty scene"]
         try:
             vision = get_vision_client()
             if vision.available() and viz_map:
@@ -1077,25 +1137,38 @@ class ToolRegistry:
                         batch.append({
                             "image_path": abs_path,
                             "box": item["bbox"],
-                            "texts": [prompt, "background or other object", "empty scene"],
+                            "texts": [prompt, *neg_texts],
                         })
                         order.append((abs_path, i))
-                if batch:
-                    res = vision.score_batch(batch)
-                    if res.get("available"):
-                        for (abs_path, i), item_res in zip(order, res.get("results") or []):
-                            scores = {s["text"]: float(s["score"])
-                                      for s in (item_res.get("scores") or [])}
-                            pos = scores.get(prompt)
-                            if pos is None:
-                                continue
-                            neg = max(scores.get("background or other object", 0.0),
-                                      scores.get("empty scene", 0.0))
-                            viz_map[abs_path][i]["clip_score"] = round(pos, 4)
-                            viz_map[abs_path][i]["clip_margin"] = round(pos - neg, 4)
-                            rel = abs_to_rel.get(abs_path)
-                            if rel:
-                                clip_by_rel.setdefault(rel, []).append((pos, pos - neg))
+                # 分批打分：一次请求塞进 12 张图的全部检出（密集场景可能上百个
+                # 裁剪）会超过视觉客户端 120s 超时，导致整批 margin 全部丢失。
+                # 每批 32 个裁剪，单批失败只影响这一批。
+                chunk_size = 32
+                for start in range(0, len(batch), chunk_size):
+                    part = batch[start:start + chunk_size]
+                    part_order = order[start:start + chunk_size]
+                    try:
+                        res = vision.score_batch(part)
+                    except Exception:  # noqa: BLE001 - 单批失败不影响其它批
+                        logger.debug("probe embedding 分批打分失败（跳过该批）",
+                                     exc_info=True)
+                        continue
+                    if not res.get("available"):
+                        continue
+                    for (abs_path, i), item_res in zip(part_order, res.get("results") or []):
+                        scores = {s["text"]: float(s["score"])
+                                  for s in (item_res.get("scores") or [])}
+                        pos = scores.get(prompt)
+                        if pos is None:
+                            continue
+                        neg = max(
+                            (scores.get(t, 0.0) for t in neg_texts), default=0.0,
+                        )
+                        viz_map[abs_path][i]["clip_score"] = round(pos, 4)
+                        viz_map[abs_path][i]["clip_margin"] = round(pos - neg, 4)
+                        rel = abs_to_rel.get(abs_path)
+                        if rel:
+                            clip_by_rel.setdefault(rel, []).append((pos, pos - neg))
         except Exception:  # noqa: BLE001 - 视觉打分失败不影响探测
             logger.debug("probe embedding 打分失败（忽略）", exc_info=True)
 
@@ -1115,12 +1188,45 @@ class ToolRegistry:
                     if p.get("clip_score_median") is not None]
         all_margin = [p["clip_margin_median"] for p in per_image
                       if p.get("clip_margin_median") is not None]
+        all_presence = [
+            float(p["presence"]) for p in per_image
+            if p.get("presence") is not None
+        ]
+        # 目标尺寸相对图像短边的比例：判断分块是否有意义（大目标分块只会拆碎）
+        short_sides: list[int] = []
+        ratios: list[float] = []
+        for p in per_image:
+            ss = p.get("image_short_side")
+            if ss:
+                short_sides.append(int(ss))
+            bw, bh = p.get("box_w_median"), p.get("box_h_median")
+            if ss and bw and bh:
+                ratios.append(min(float(bw), float(bh)) / float(ss))
+
+        def _short_side(r: Any) -> int:
+            return min(int(getattr(r, "width", 0) or 0),
+                       int(getattr(r, "height", 0) or 0))
+
+        sampled_sides = sorted(s for s in (_short_side(r) for r in sampled) if s)
+        pool_sides = sorted(s for s in (_short_side(r) for r in refs) if s)
 
         stats = {
             "prompt": prompt,
             "confidence": confidence,
             "tiling": tiling,
             "sampled": len(per_image),
+            "sample_summary": {
+                "n": len(sampled),
+                "strata": max(1, min(3, n, len(refs))),
+                "short_side_min": sampled_sides[0] if sampled_sides else None,
+                "short_side_median": (
+                    sampled_sides[len(sampled_sides) // 2] if sampled_sides else None
+                ),
+                "short_side_max": sampled_sides[-1] if sampled_sides else None,
+                "pool_short_side_median": (
+                    pool_sides[len(pool_sides) // 2] if pool_sides else None
+                ),
+            },
             "total_detections": total_det,
             "images_with_zero_detection": zero,
             "zero_rate": round(zero / len(per_image), 3) if per_image else None,
@@ -1136,6 +1242,11 @@ class ToolRegistry:
                 round(sorted(all_margin)[len(all_margin) // 2], 4)
                 if all_margin else None
             ),
+            "clip_negatives": neg_texts,
+            "presence_median": (
+                round(sorted(all_presence)[len(all_presence) // 2], 4)
+                if all_presence else None
+            ),
             "low_clip_margin_count": (
                 sum(1 for m in all_margin if m < 0.03) if all_margin else 0
             ),
@@ -1144,7 +1255,12 @@ class ToolRegistry:
                 [0.1, 0.25, 0.5, 0.75, 0.9],
             ),
             "box_min_side_quantiles": _quantiles(box_mins, [0.1, 0.25, 0.5]),
-            "per_image": per_image,
+            "box_min_side_ratio_p50": (
+                round(sorted(ratios)[len(ratios) // 2], 3) if ratios else None
+            ),
+            "image_short_side_median": (
+                sorted(short_sides)[len(short_sides) // 2] if short_sides else None
+            ),
         }
         if scan_thresholds:
             stats["threshold_scan"] = _threshold_scan(scores_by_image, scan_thresholds)
@@ -1153,8 +1269,6 @@ class ToolRegistry:
                 "阈值统计来自一次推理（最低阈值）的分数后过滤；"
                 "NMS 之后的计数是近似值，用于比较档位，不是精确任务结果。"
             )
-        self.ctx.probe_cache[(prompt, bool(tiling))] = dict(stats)
-
         # 拼图：给人看的。模型看不到图，必须让用户在确认卡片里能扫一眼。
         sheet_url = None
         if sheet_items:
@@ -1180,6 +1294,11 @@ class ToolRegistry:
         )
         if errors:
             stats["errors"] = errors[:5]
+        # per_image 放最后：本地 provider 会把过长的工具结果截断（默认 3000
+        # 字符），threshold_scan / contact_sheet_url / note 必须排在它前面，
+        # 否则小模型只能看到前几张图的明细，看不到阈值对照和拼图地址。
+        stats["per_image"] = per_image
+        self.ctx.probe_cache[(prompt, bool(tiling))] = dict(stats)
         return stats
 
     def _compare_tiling(self, prompt: str, n: int = 12, confidence: float = 0.35,
@@ -1204,12 +1323,62 @@ class ToolRegistry:
             ),
         }
 
-    def _recommend_params(self, prompt: str) -> dict[str, Any]:
-        """读取该 prompt 最近的 probe 统计，给出参数建议与复核校准值。"""
+    def _probe_variants(
+        self, prompt: str, variants: list[str], n: int = 12,
+        confidence: float = 0.35, tiling: bool = False,
+        thresholds: list[float] | None = None,
+        negatives: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """同一批分层样本依次试跑 2~4 个提示词变体，确定性地选一个。"""
+        names: list[str] = []
+        for v in [prompt, *(variants or [])]:
+            v = str(v).strip()
+            if v and v not in names:
+                names.append(v)
+        if len(names) < 2:
+            raise ToolError("至少给两个不同的变体（主提示词 + 1 个同义说法）")
+        names = names[:4]
+
+        rows: dict[str, dict[str, Any]] = {}
+        for text in names:
+            stats = self._probe_prompt(
+                text, n=n, confidence=confidence, tiling=tiling,
+                thresholds=thresholds, negatives=negatives,
+            )
+            rows[text] = {
+                "zero_rate": stats.get("zero_rate"),
+                "mean_per_image": stats.get("mean_per_image"),
+                "clip_margin_median": stats.get("clip_margin_median"),
+                "clip_score_median": stats.get("clip_score_median"),
+                "presence_median": stats.get("presence_median"),
+                "sampled": stats.get("sampled"),
+            }
+
+        chosen, reason = _choose_variant(rows)
+        return {
+            "prompt": prompt,
+            "variants": rows,
+            "recommended": chosen,
+            "reason": reason,
+            "negatives": [
+                str(t).strip() for t in (negatives or []) if str(t).strip()
+            ],
+            "note": (
+                "推荐规则：先剔除零检出率 >50% 或零检出的变体；剩余按 CLIP margin "
+                "高者优先、零检出率低者次之。推荐变体用作主提示词，其余可作为 "
+                "create_task 的 synonyms；每个变体都已写入 probe 缓存。"
+            ),
+        }
+
+    def _recommend_for(self, prompt: str) -> dict[str, Any]:
+        """基于 probe_cache 的确定性建议（create_task 与 recommend_params 共用）。"""
         off = self.ctx.probe_cache.get((prompt, False))
         on = self.ctx.probe_cache.get((prompt, True))
         if off is None and on is None:
-            raise ToolError("还没有这个提示词的 probe 统计，请先调用 probe_prompt/compare_tiling")
+            raise ToolError(
+                "还没有这个提示词的 probe 统计。先调用 "
+                f"probe_prompt(prompt={prompt!r}, thresholds=[0.35, 0.45, 0.5])"
+            )
         policy = _plan_policy()
         if off is not None and on is not None:
             advice = _tiling_advice(off, on, policy)
@@ -1242,9 +1411,25 @@ class ToolRegistry:
             "reason": f"{confidence['reason']}；tiling：{advice['reason']}",
             "review_calibration": calibration,
             "alternatives": alternatives,
+            "advice": advice,
+            "probe": chosen or {},
+            "has_off": off is not None,
+            "has_on": on is not None,
+        }
+
+    def _recommend_params(self, prompt: str) -> dict[str, Any]:
+        """读取该 prompt 最近的 probe 统计，给出参数建议与复核校准值。"""
+        rec = self._recommend_for(prompt)
+        return {
+            "prompt": prompt,
+            "confidence": rec["confidence"],
+            "tiling": rec["tiling"],
+            "reason": rec["reason"],
+            "review_calibration": rec["review_calibration"],
+            "alternatives": rec["alternatives"],
             "note": (
-                "把这些值写进 create_task；复核校准值由 create_task 自动带入，"
-                "不要手抄。若候选档位差距大，请用 ask_human 让人选。"
+                "把这些值写进 create_task；缺省时 create_task 会自动采用这些值，"
+                "复核校准值也会自动带入，不要手抄。若候选档位差距大，请用 ask_human 让人选。"
             ),
         }
 
@@ -1569,9 +1754,11 @@ class ToolRegistry:
     # 动作类
     # ------------------------------------------------------------------ #
 
-    def _create_task(self, prompt: str, class_name: str, confidence: float = 0.35,
-                     limit: int | None = None, tiling: bool = False,
+    def _create_task(self, prompt: str, class_name: str,
+                     confidence: float | None = None,
+                     limit: int | None = None, tiling: bool | None = None,
                      name_en: str = "", synonyms: list[str] | None = None,
+                     negatives: list[str] | None = None,
                      precision: str = "standard",
                      image_ids: list[int] | None = None) -> dict[str, Any]:
         """**不直接建任务**，而是生成一张「计划确认卡片」等用户点头。
@@ -1582,6 +1769,10 @@ class ToolRegistry:
         由前端渲染成卡片（含探测拼图），用户确认后才真正执行——
         真正的执行在 loop 的确认环节（见 agent/loop.py 的 confirm 处理）。
 
+        **协议强制**：必须有同一 prompt（且 tiling 档位一致）的 probe 记录；
+        开启分块还必须先 compare_tiling 且建议 enabled=true。缺省参数自动采用
+        probe 推荐值，显式偏离会在计划卡片上给出警告。
+
         ``image_ids`` 用于「只补跑漏标的那几张」，避免为了 1 张图重跑全量。
         """
         from ..schemas import TaskSpec
@@ -1591,6 +1782,43 @@ class ToolRegistry:
             raise ToolError("还不知道要标注哪个文件夹，请先用 folder_stats 确认路径，"
                             "或用 ask_human 问用户")
 
+        rec = self._recommend_for(prompt)  # 没有任何 probe 时会抛 ToolError
+        if tiling is None:
+            tiling = bool(rec["tiling"])
+        tiling = bool(tiling)
+        warnings: list[str] = []
+        if tiling:
+            if not (rec["has_off"] and rec["has_on"]):
+                raise ToolError(
+                    "开启分块前必须先调用 compare_tiling（同一批图开/关各跑一次）；"
+                    "当前缺少对照结果。"
+                )
+            advice = rec["advice"]
+            if not advice.get("enabled"):
+                raise ToolError(
+                    f"compare_tiling 不建议开启分块：{advice.get('reason')}。"
+                    "如需强制开启，请先让用户确认风险，并用 tiling=false 复测。"
+                )
+
+        probe = self.ctx.probe_cache.get((prompt, tiling))
+        if probe is None:
+            raise ToolError(
+                f"没有 prompt={prompt!r}、tiling={tiling} 的 probe 记录。"
+                f"先调用 probe_prompt(prompt={prompt!r}, tiling={str(tiling).lower()},"
+                " thresholds=[0.35, 0.45, 0.5])"
+            )
+
+        if confidence is None:
+            confidence = float(rec["confidence"])
+        else:
+            delta = float(confidence) - float(rec["confidence"])
+            if abs(delta) >= 0.05:
+                warnings.append(
+                    f"置信度 {float(confidence):.2f} 与 probe 建议 "
+                    f"{float(rec['confidence']):.2f} 相差 {delta:+.2f}"
+                )
+        confidence = float(confidence)
+
         subset = [int(i) for i in (image_ids or [])][:500]
         images: dict[str, Any] = {"source": source}
         if subset:
@@ -1599,13 +1827,11 @@ class ToolRegistry:
             images["limit"] = limit
 
         verification: dict[str, Any] = {"enabled": True, "level": "basic"}
-        probe = self.ctx.probe_cache.get((prompt, bool(tiling)))
-        if probe is not None:
-            calibration = _review_calibration(
-                probe, _plan_policy(), threshold=float(confidence),
-            )
-            if any(v is not None for v in calibration.values()):
-                verification["review"] = calibration
+        calibration = _review_calibration(
+            probe, _plan_policy(), threshold=confidence,
+        )
+        if any(v is not None for v in calibration.values()):
+            verification["review"] = calibration
 
         spec = {
             "intent": "annotate",
@@ -1615,12 +1841,15 @@ class ToolRegistry:
                 "name": class_name,
                 "name_en": name_en or prompt,
                 "synonyms_en": [s for s in (synonyms or []) if s.strip()],
+                "negative_en": [
+                    str(s).strip() for s in (negatives or []) if str(s).strip()
+                ],
             }],
             "method": {
                 "type": "text_prompt",
                 "prompt": prompt,
-                "confidence": float(confidence),
-                "tiling": {"enabled": bool(tiling)},
+                "confidence": confidence,
+                "tiling": {"enabled": tiling},
                 "precision": precision if precision in
                 ("fast", "standard", "precise") else "standard",
             },
@@ -1646,6 +1875,19 @@ class ToolRegistry:
             "action": "create_task",
             "spec": spec,
             "preview": preview,
+            "recommendation": {
+                "confidence": float(rec["confidence"]),
+                "tiling": bool(rec["tiling"]),
+                "reason": rec["reason"],
+            },
+            "probe": {
+                "sampled": probe.get("sampled"),
+                "zero_rate": probe.get("zero_rate"),
+                "mean_per_image": probe.get("mean_per_image"),
+                "confidence": probe.get("confidence"),
+                "tiling": tiling,
+            },
+            "warnings": warnings,
             "note": "已生成计划，等待用户确认。请把要处理多少张图、用什么提示词和阈值"
                     "清楚地告诉用户，并提醒他查看探测拼图。",
         }
@@ -1888,6 +2130,7 @@ _PLAN_POLICY_DEFAULTS: dict[str, float] = {
     "gray_quantile": 0.10,
     "small_box_quantile": 0.10,
     "gray_band_max": 0.20,
+    "max_box_ratio_for_tiling": 0.15,
 }
 
 
@@ -2001,6 +2244,51 @@ def _recommend_confidence(
     }
 
 
+def _choose_variant(rows: dict[str, dict[str, Any]]) -> tuple[str, str]:
+    """从 probe_variants 的统计里确定性地选一个提示词。"""
+    def zero(r: dict[str, Any]) -> float:
+        value = r.get("zero_rate")
+        return float(value) if value is not None else 1.0
+
+    def mean(r: dict[str, Any]) -> float:
+        value = r.get("mean_per_image")
+        return float(value) if value is not None else 0.0
+
+    usable = {k: v for k, v in rows.items() if mean(v) > 0 and zero(v) <= 0.5}
+    if not usable:
+        best = sorted(rows, key=lambda k: (zero(rows[k]), k))[0]
+        return best, (
+            "所有变体零检出率都偏高或没有检出；选零检出率最低的一个，"
+            "建议让用户确认说法，或换一个类别/说法重新探测"
+        )
+
+    with_margin = {
+        k: v for k, v in usable.items() if v.get("clip_margin_median") is not None
+    }
+    if with_margin:
+        best = sorted(
+            with_margin,
+            key=lambda k: (
+                -float(with_margin[k]["clip_margin_median"]), zero(with_margin[k]), k,
+            ),
+        )[0]
+        r = with_margin[best]
+        return best, (
+            f"CLIP margin 中位数最高（{float(r['clip_margin_median']):.3f}），"
+            f"零检出率 {zero(r):.0%}、每图 {mean(r):.1f} 个"
+        )
+
+    means = sorted(mean(v) for v in usable.values())
+    median = means[len(means) // 2] or 1.0
+    pool = {k: v for k, v in usable.items() if mean(v) <= 1.5 * median} or usable
+    best = sorted(pool, key=lambda k: (zero(pool[k]), mean(pool[k]), k))[0]
+    r = pool[best]
+    return best, (
+        f"CLIP 不可用；选零检出率最低（{zero(r):.0%}）且每图检出 "
+        f"{mean(r):.1f} 个（未明显多检）的变体"
+    )
+
+
 def _tiling_advice(
     off: dict[str, Any], on: dict[str, Any], policy: dict[str, float],
 ) -> dict[str, Any]:
@@ -2033,12 +2321,14 @@ def _tiling_advice(
         (on_low or 0.0) - (off_low or 0.0)
         if off_low is not None or on_low is not None else 0.0
     )
+    ratio_p50 = off.get("box_min_side_ratio_p50")
     metrics = {
         "det_inflation": round(inflation, 3),
         "zero_gain": round(zero_gain, 3),
         "score_drop": round(score_drop, 3),
         "clip_margin_drop": round(margin_drop, 3),
         "low_margin_rate_increase": round(low_rate_increase, 3),
+        "box_min_side_ratio_p50": ratio_p50,
         "off_total": int(off_total),
         "on_total": int(on_total),
     }
@@ -2047,6 +2337,14 @@ def _tiling_advice(
         failures.append(f"零检出改善 {zero_gain:+.3f} < {policy['min_zero_gain']:.2f}")
     if inflation > float(policy["max_det_inflation"]):
         failures.append(f"检出膨胀 {inflation:.2f}x > {policy['max_det_inflation']:.2f}x")
+    if (
+        ratio_p50 is not None
+        and float(ratio_p50) >= float(policy["max_box_ratio_for_tiling"])
+    ):
+        failures.append(
+            f"目标短边中位数已达图像短边的 {float(ratio_p50):.0%} "
+            f"≥ {policy['max_box_ratio_for_tiling']:.0%}，分块无收益且易产生碎片"
+        )
     if score_drop > float(policy["max_score_drop"]):
         failures.append(f"分数下降 {score_drop:.3f} > {policy['max_score_drop']:.2f}")
     if margin_drop > float(policy["max_clip_margin_drop"]):
@@ -2097,10 +2395,28 @@ def _review_calibration(
             gray_floor = round(
                 min(float(score_p), base + float(policy["gray_band_max"])), 4,
             )
+
+    # 每图平均检出数：取 threshold_scan 里最接近任务阈值的那一档，
+    # 没有扫描结果时退回 stats 顶层（probe 默认阈值的值）。
+    expected_mean = stats.get("mean_per_image")
+    scan = stats.get("threshold_scan") or []
+    if base_threshold is not None and scan:
+        nearest = min(
+            scan, key=lambda r: abs(float(r.get("threshold") or 0) - float(base_threshold)),
+        )
+        expected_mean = nearest.get("mean_per_image", expected_mean)
+    try:
+        expected_mean_f = (
+            round(float(expected_mean), 4) if expected_mean is not None else None
+        )
+    except (TypeError, ValueError):
+        expected_mean_f = None
+
     return {
         "expected_absence_rate": absence,
         "small_box_px": small_box_px,
         "score_gray_floor": gray_floor,
+        "expected_mean_per_image": expected_mean_f,
         "probe_n": n,
         "probe_zero_rate": stats.get("zero_rate"),
     }

@@ -1026,18 +1026,32 @@ export default function AnnotationCanvas({
         <Layer listening={!readOnly && !spaceDown && (tool === 'select' || tool === 'box')}>
           {annotations.map((a) =>
             a.polygon.length >= 3 ? (
-              <PolygonShape
-                key={a.uid}
-                annotation={a}
-                color={colorOf(a.classId)}
-                selected={selected.includes(a.uid)}
-                scale={scale}
-                draggable={tool === 'select'}
-                onStartMove={(e) => beginShapeDrag(a.uid, 'polygon-move', e)}
-                onStartVertex={(e, index) => beginShapeDrag(a.uid, 'vertex', e, { vertexIndex: index })}
-                onDeleteVertex={(e, index) => deletePolygonVertex(a.uid, index, e)}
-                onSelect={(additive) => select([a.uid], additive)}
-              />
+              <Group key={a.uid}>
+                {/* 多边形/mask 标注也把检测框画出来：细虚线、不接收事件，
+                    仅用于看检测范围；多边形本身仍是可编辑主体。 */}
+                <Rect
+                  x={a.bbox[0]}
+                  y={a.bbox[1]}
+                  width={Math.max(0, a.bbox[2] - a.bbox[0])}
+                  height={Math.max(0, a.bbox[3] - a.bbox[1])}
+                  stroke={colorOf(a.classId)}
+                  strokeWidth={(selected.includes(a.uid) ? 1.5 : 1) / scale}
+                  dash={[6 / scale, 4 / scale]}
+                  opacity={selected.includes(a.uid) ? 1 : 0.8}
+                  listening={false}
+                />
+                <PolygonShape
+                  annotation={a}
+                  color={colorOf(a.classId)}
+                  selected={selected.includes(a.uid)}
+                  scale={scale}
+                  draggable={tool === 'select'}
+                  onStartMove={(e) => beginShapeDrag(a.uid, 'polygon-move', e)}
+                  onStartVertex={(e, index) => beginShapeDrag(a.uid, 'vertex', e, { vertexIndex: index })}
+                  onDeleteVertex={(e, index) => deletePolygonVertex(a.uid, index, e)}
+                  onSelect={(additive) => select([a.uid], additive)}
+                />
+              </Group>
             ) : (
               <BoxShape
                 key={a.uid}

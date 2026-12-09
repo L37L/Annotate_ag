@@ -15,7 +15,14 @@ import json
 from pathlib import Path
 
 from ...utils import rle as rle_utils
-from .base import ExportAnnotation, ExportContext, ExportImage, FormatWriter, register
+from .base import (
+    ExportAnnotation,
+    ExportContext,
+    ExportImage,
+    FormatWriter,
+    register,
+    unique_stems,
+)
 
 
 @register
@@ -25,6 +32,7 @@ class CocoWriter(FormatWriter):
 
     def write(self, ctx: ExportContext) -> None:
         splits = self._splits_for(ctx)
+        file_names = self._place_images(ctx)
 
         for split in splits:
             subset = [img for img in ctx.images if (img.split or "") == split] \
@@ -33,12 +41,31 @@ class CocoWriter(FormatWriter):
                 continue
             name = f"instances_{split}.json" if split else "instances.json"
             self._write_json(ctx, subset, ctx.out_dir / "annotations" / name,
-                             split_name=split or "all")
+                             split_name=split or "all", file_names=file_names)
 
         # 合并版：方便肉眼检查与快速统计
         self._write_json(ctx, list(ctx.images),
                          ctx.out_dir / "annotations" / "instances_all.json",
-                         split_name="all")
+                         split_name="all", file_names=file_names)
+
+    def _place_images(self, ctx: ExportContext) -> dict[int, str]:
+        """按 image_mode 把图片放到 `images/`，返回 image_id -> file_name。
+
+        不同子目录可能有同名文件，扁平导出前先用 unique_stems 去重，
+        file_name 必须和实际落盘的文件一致，否则训练脚本会找不到图。
+        """
+        if ctx.options.image_mode == "none":
+            return {img.image_id: img.rel_path for img in ctx.images}
+
+        stems = unique_stems(ctx.images)
+        img_dir = ctx.out_dir / "images"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        names: dict[int, str] = {}
+        for img in ctx.images:
+            fname = f"{stems[img.image_id]}{Path(img.rel_path).suffix}"
+            ctx.place_image(img, img_dir / fname)
+            names[img.image_id] = f"images/{fname}"
+        return names
 
     # ------------------------------------------------------------------ #
 
@@ -53,7 +80,8 @@ class CocoWriter(FormatWriter):
         return {int(c["id"]): i + 1 for i, c in enumerate(ctx.classes)}
 
     def _write_json(self, ctx: ExportContext, images: list[ExportImage],
-                    out_path: Path, *, split_name: str) -> None:
+                    out_path: Path, *, split_name: str,
+                    file_names: dict[int, str]) -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         cat_map = self._category_map(ctx)
 
@@ -63,8 +91,9 @@ class CocoWriter(FormatWriter):
         dropped = 0
 
         for img in images:
-            # COCO 的 file_name 是相对路径；这里保留原相对路径的目录结构
-            file_name = img.rel_path
+            # file_name 相对导出根目录：导出图片时指向 images/ 下实际文件，
+            # 不导出图片时保留项目内的相对路径。
+            file_name = file_names.get(img.image_id, img.rel_path)
             coco_images.append({
                 "id": img.image_id,
                 "file_name": file_name,

@@ -249,6 +249,25 @@ def test_marginal_precision():
     assert bm.marginal_precision(10, 10, 50, 100) is None
 
 
+def test_duplicate_pairs_detects_overlap_only_same_class():
+    preds = [
+        _box(0, 0, 10, 10, name="car"),
+        _box(1, 0, 11, 10, name="car"),     # IoU 9/11 > 0.5
+        _box(40, 40, 50, 50, name="car"),   # 与上面都不重叠
+        _box(1, 0, 11, 10, name="person"),  # 同类名才算重复
+    ]
+    assert bm.duplicate_pairs(preds) == 1
+    assert bm.duplicate_pairs(preds, iou_threshold=0.9) == 0
+
+
+def test_class_image_metrics_includes_dup_pairs():
+    preds = [_box(0, 0, 10, 10, "car"), _box(1, 0, 11, 10, "car")]
+    row = bm.class_image_metrics("car", preds, [])
+    assert row["pred"] == 2 and row["dup_pairs"] == 1
+    s = bm.summarize_rows([row])
+    assert s["dup_pairs"] == 1 and s["dup_images"] == 1
+
+
 def test_merge_summaries():
     a = bm.summarize_rows([
         {"gt": 2, "pred": 2, "matched": 2, "perfect": 2, "adjust": 0,

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Image as KonvaImage, Label, Layer, Line, Rect, Stage, Tag, Text,
+  Group, Image as KonvaImage, Label, Layer, Line, Rect, Stage, Tag, Text,
 } from 'react-konva'
 import type Konva from 'konva'
 import type { ReactNode } from 'react'
@@ -266,12 +266,31 @@ export default function SplitCanvas({
       shadowBlur: selected ? 10 : 0,
     }
     const pts = shape.polygon?.flat?.() ?? []
+    const [x1, y1, x2, y2] = shape.bbox
+    const hasBox = (x2 ?? 0) > (x1 ?? 0) && (y2 ?? 0) > (y1 ?? 0)
     let body: ReactNode
     if (pts.length >= 6) {
-      body = <Line key={`${pane.key}-${shape.key}`} points={pts} closed {...common} />
+      // 多边形/mask 之外再画一圈检测框：细虚线、不填充，便于看检测范围。
+      body = (
+        <Group key={`${pane.key}-${shape.key}`}>
+          {hasBox && (
+            <Rect
+              x={x1}
+              y={y1}
+              width={x2 - x1}
+              height={y2 - y1}
+              stroke={shape.color}
+              strokeWidth={(selected ? 2 : 1) / view.scale}
+              dash={[6 / view.scale, 4 / view.scale]}
+              opacity={selected ? 1 : 0.8}
+              listening={false}
+            />
+          )}
+          <Line points={pts} closed {...common} />
+        </Group>
+      )
     } else {
-      const [x1, y1, x2, y2] = shape.bbox
-      if ((x2 ?? 0) <= (x1 ?? 0) || (y2 ?? 0) <= (y1 ?? 0)) return null
+      if (!hasBox) return null
       body = (
         <Rect
           key={`${pane.key}-${shape.key}`}

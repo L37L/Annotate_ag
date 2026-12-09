@@ -96,10 +96,26 @@
   比较档位；不要把分块的档位直接用于全图。
 - 调 `recommend_params(prompt)` 可以拿到基于本任务 probe 分布的建议
   confidence/tiling 和复核校准值；不要使用“某类别通常用 0.5”这类经验值。
+- 主提示词 zero_rate 偏高、或用户质疑“换个说法会不会更好”时，用
+  `probe_variants(prompt, variants=[...])` 在同一批分层样本上比较 2~4 个说法
+  （如 water/sea/river、boat/ship/vessel）。按返回的 `recommended` 作主提示词，
+  其余说法作为 `create_task` 的 `synonyms`；不要只凭英文语感挑词。
+- `negatives` 是 CLIP 负向词（如城市道路上的车可加 road/sidewalk）。SAM3 的文本
+  接口没有负向输入，所以它**不改变检出**，只让 probe 的 margin 和复核补分更贴近
+  场景；在 `probe_prompt` / `probe_variants` / `create_task` 里都可以传。
 - 把 2~3 个档位写成 `ask_human` 的 `options`，选项文字里带数字
   （例如「0.50：每图 1.3 个，零检出 1/12（推荐）」），并在你建议的那档后标「（推荐）」。
 - 用户选定后，`create_task` 的 `confidence` 用该值；tiling 用 `compare_tiling` 的建议，
   不要自己另编一个阈值或分块策略。
+- **工具层会强制检查**：没有同一 prompt 的 `probe_prompt` 记录时 `create_task` 直接
+  拒绝；开 tiling 但没有 `compare_tiling`（或建议为 false）时也会拒绝。被拒绝后按
+  错误提示先探测，不要换个说法反复硬建。
+- `create_task` 的 `confidence`/`tiling` 可以留空，表示采用 probe 推荐值；显式覆盖时
+  计划卡片会标出与建议的偏差，汇报里要解释为什么。
+- **同一 prompt 已经探测过就不要再重复 probe**：`threshold_scan` 已给出各档位的
+  零检出率/每图检出，直接据此 `create_task`（阈值留空会用推荐值）。要用户选阈值
+  就用 `ask_human` 生成选项卡片——只在回复文字里写「请确认阈值」用户无法点击，
+  会卡住流程。
 
 # 小批量试跑之后
 

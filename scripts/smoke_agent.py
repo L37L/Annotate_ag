@@ -43,6 +43,31 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
     return ok
 
 
+def seed_probe(session_id: str, prompt: str = "person") -> None:
+    """落一条 probe 工具消息。
+
+    ``create_task`` 现在强制要求同一 prompt 已有 probe 记录（工具层校验，
+    不依赖模型自觉）。脚本化 provider 不真正调用 probe，所以直接写一条
+    带统计的工具消息，由 AgentLoop._restore_probe_cache 恢复。
+    """
+    payload = {
+        "prompt": prompt, "confidence": 0.35, "tiling": False,
+        "sampled": 12, "images_with_zero_detection": 1, "zero_rate": 0.083,
+        "mean_per_image": 1.2, "total_detections": 14,
+        "score_quantiles": {"p10": 0.42}, "box_min_side_quantiles": {"p10": 18},
+        "threshold_scan": [
+            {"threshold": 0.35, "zero_rate": 0.083, "total_detections": 14,
+             "mean_per_image": 1.2},
+            {"threshold": 0.45, "zero_rate": 0.083, "total_detections": 9,
+             "mean_per_image": 0.75},
+        ],
+    }
+    repo.append_message(
+        session_id, "tool", json.dumps(payload, ensure_ascii=False),
+        name="probe_prompt",
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 脚本化 provider
 # --------------------------------------------------------------------------- #
@@ -162,6 +187,7 @@ def main() -> int:
         # ------------------------------------------------------------ #
         print("\n[5] create_task 必须先挂起等确认（不能直接建任务）")
         sid = repo.create_session(pid, "确认流程")["id"]
+        seed_probe(sid)
         before_tasks = len(repo.list_tasks(pid, limit=999))
         p = ScriptedProvider([
             tool_call("folder_stats", {"path": args.folder}, "c1"),
@@ -201,6 +227,7 @@ def main() -> int:
         # ------------------------------------------------------------ #
         print("\n[7] 用户拒绝 → 不建任务")
         sid = repo.create_session(pid, "拒绝流程")["id"]
+        seed_probe(sid)
         p = ScriptedProvider([
             tool_call("folder_stats", {"path": args.folder}, "c1"),
             tool_call("create_task",
@@ -217,6 +244,7 @@ def main() -> int:
         # ------------------------------------------------------------ #
         print("\n[7b] 计划卡片「其他」→ 不建任务，意见回灌模型")
         sid = repo.create_session(pid, "其他意见")["id"]
+        seed_probe(sid)
         p = ScriptedProvider([
             tool_call("folder_stats", {"path": args.folder}, "c1"),
             tool_call("create_task",

@@ -71,7 +71,13 @@
 - `Enter` 采用 SAM 结果、`Esc` 清除；`←/→` 切队列、`Ctrl+S` 保存；
 - 拖拽/缩放/拖顶点统一由 Stage 级指针状态机处理；一次手势只产生一个撤销点；
 - 多边形整体移动和顶点移动都会同步重算 bbox；指针移出控制点也能继续拖动；
+- 有 polygon/mask 的标注也会把检测框画出来：复核页编辑画布、工作台只读预览和
+  对比页统一用类别色细虚线画 bbox（不填充、不接收事件），编辑仍以多边形/顶点为准；
+  纯框标注按原样显示实线框（auto 为虚线）；
 - 普通复核项可编辑后保存；对比项在对比未收尾前保持只读逐实例决策；
+- 整图保存是原子操作：`PUT /images/{id}/annotations` 在一个事务里软删旧标注
+  并写入全部新标注，任何一步失败都整体回滚，原有标注不会丢；mask 文件在
+  事务提交成功后才重建；
 - 任意图片都能直接编辑：工作台选中图片后顶栏显示「编辑当前图」，画布右下角
   有「编辑此图」浮动按钮；没被收进复核队列的图片走 `?image=<id>` 直接编辑模式，
   不创建复核项。直接编辑保存后停留当前图，点「完成编辑」回工作台；
@@ -89,11 +95,11 @@
 
 ### 2.4 Agent
 
-25 个工具，分五类：
+26 个工具，分五类：
 
 | 类别 | 工具 |
 |---|---|
-| 目录/探测 | folder_stats、list_images_sample、read_annotation_file、probe_prompt、compare_tiling、recommend_params |
+| 目录/探测 | folder_stats、list_images_sample、read_annotation_file、probe_prompt、compare_tiling、probe_variants、recommend_params |
 | 视觉 | name_crop、inspect_image、score_crop、verify_annotation、vlm_review_task |
 | 查询/复查 | list_annotations、list_zero_detection_images、list_tasks、get_task_status、analyze_annotations、dedupe_annotations、list_review_queue |
 | 对比 | list_imports、create_comparison |
@@ -103,6 +109,22 @@
 `probe_prompt` 的 `thresholds` 与 `compare_tiling`/`recommend_params` 只使用本任务
 probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值写进
 `verification.review`。`vlm_review_task` 可对已完成任务做有预算的 VLM 抽查。
+
+规划协议由工具层强制（不依赖模型自觉）：
+
+- 没有同一 `(prompt, tiling)` 的 probe 记录时，`create_task` 直接拒绝；
+- 开启分块必须已有 `compare_tiling` 的 off/on 两份统计且建议 `enabled=true`，
+  否则拒绝并提示先对照；
+- `confidence`/`tiling` 留空即采用 probe 推荐值；显式偏离阈值 ≥0.05 时计划卡片
+  显示警告，并给出「按建议重置」按钮；
+- `compare_tiling` 有「目标已足够大」的否决项：probe 的
+  `box_min_side_ratio_p50` ≥ `agent.plan_policy.max_box_ratio_for_tiling`
+  （默认 0.15）时不开分块——大区域（水面/道路）分块只会拆成碎片；
+- probe 抽样按图像短边分 3 层（固定 seed），同一文件夹的重复 probe 与
+  `compare_tiling` 两侧使用同一批图；统计返回 `sample_summary`；
+- `probe_variants` 在同一批图上比较 2~4 个说法，按零检出率/每图检出/CLIP margin
+  确定性推荐；`negatives`（CLIP 负向词）可出现在 probe 与 `create_task` 里，
+  写入 `ClassSpec.negative_en`，只影响 margin 证据与复核补分，不改变 SAM3 检出。
 
 体验与回答：
 
@@ -135,7 +157,15 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 ### 2.5 复核与质量
 
 - 复核原因：灰区分数（probe 分位）、相对极小目标（probe 框分位/图像比例）、
-  异常长宽比、clip 相似度低、零检出（仅当 probe 显示该类别通常存在）、Agent 视觉标记；
+  异常长宽比、clip 相似度低、零检出（仅当 probe 显示该类别通常存在）、
+  检出数远高于 probe 每图均值、同图同类近重复框、Agent 视觉标记；
+- 多检信号：`count_high` 在每图检出数 ≥ max(`count_high_factor` × probe 均值,
+  probe 均值 + `count_high_min_extra`) 时触发（默认 2.0 / 3）；`dup_pairs` 统计
+  同图同类 bbox IoU > `dup_iou`（默认 0.5）或包含度 > 0.9 的对数。两者只抬复核分，
+  不改检测结果；旧任务没有 `expected_mean_per_image` 校准值时不触发 `count_high`；
+- 分块结果在 worker 内做跨 tile seam 合并：不同 tile、mask 交集 / 较小 mask
+  面积 ≥ `method.nms_seam_containment`（默认 0.15）的碎片并成一条，mask 取并集；
+  相邻但无像素交集的目标不受影响；
 - 普通复核项显示 mask + bbox/polygon；对比项同时显示 baseline/candidate 的
   mask + bbox/polygon（mask 缺失时降级为轮廓）；
 - 复核页只展示人类可读的 `reason`（如“1 个灰区分数目标、1 个极小目标”），
@@ -214,6 +244,11 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 
 支持单文件夹或 train/val/test 划分。
 
+图片处理：`copy` 复制原图、`symlink` 软链接、`none` 只写标注。五种格式共用
+同一套落盘逻辑；COCO 的 `file_name` 与 LabelMe 的 `imagePath` 始终指向导出
+目录里的真实文件。不同子目录的同名图片（`a/x.png`、`b/x.png`）会去重
+（冲突时追加 `image_id`），不会互相覆盖。
+
 ---
 
 ## 3. 测试体系
@@ -224,8 +259,9 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 |---|---|
 | `test_rle.py` | COCO RLE 编解码、Fortran 顺序 |
 | `test_split.py` | 小数据集划分、稀有类分层 |
-| `test_exporters.py` | YOLO/COCO/VOC/LabelMe 产物与退化/越界/负样本 |
+| `test_exporters.py` | YOLO/COCO/VOC/LabelMe 产物与退化/越界/负样本；COCO/LabelMe 图片落盘、`file_name`/`imagePath`、同名图片去重、`image_mode=none` 只写 JSON |
 | `test_export_roundtrip.py` | 真实 DB 快照导出回读：活动/软删标注、polygon/bbox/mask、五种格式、split |
+| `test_annotation_save.py` | 整图保存原子性：插入中途失败时原标注完整保留；成功替换时旧行仍是软删除 |
 | `test_sandbox.py` | 路径沙箱、索引、目录图片计数、超上限拒绝 |
 | `test_quality.py` | 重复/嵌套、mask 优先 |
 | `test_vision.py` | 视觉客户端、工具降级、annotation_id |
@@ -236,12 +272,14 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_comparison_actions.py` | 五种决策、重复/非法动作、stale baseline、批量 resolve-all（多候选一次写入）、finalize（保留原/全部采用新、候选清理、missing 保留）、recompute、cancel/retry/delete、迟到回传 |
 | `test_bench_metrics.py` | 回归指标：PRF/IoU、贪心实例匹配、语义连通域、YOLO GT、零检出、复核命中/召回、严重错误图、复核召回@预算、边际精度、修正率 |
 | `test_bench_plan.py` | 回归流程：抽样确定性、Agent 计划校验与回答规则、任务复用按图片集匹配、基线状态比较、复核策略版本/设备差异、历史行、复核按 task 过滤 |
-| `test_plan_policy.py` | probe 驱动的阈值/分块/复核校准纯函数（无类别常量） |
-| `test_probe_tools.py` | probe threshold_scan、compare_tiling、recommend_params、create_task 附带 verification.review |
+| `test_plan_policy.py` | probe 驱动的阈值/分块/复核校准纯函数（无类别常量）；大目标分块否决、期望每图均值取最近阈值档 |
+| `test_probe_tools.py` | probe threshold_scan、compare_tiling、recommend_params、create_task 附带 verification.review；协议强制（无 probe/无 compare_tiling 拒绝、缺省用推荐值、偏离给警告）；probe_variants 选优与 negatives |
+| `test_tiling_postprocess.py` | 跨 tile seam 合并（相邻 tile 碎片合并、同 tile 不合并、无交集不合并）、`_remap` 记录 tile_box、annotate_image 端到端 |
+| `test_storage_sampling.py` | 分层抽样覆盖尺寸两端、n 超出池、极小 n、确定性、旧 `sample_refs` 不变 |
 | `test_device_selection.py` | 多卡 auto 选空闲、dtype 回退、exclude、CUDA_VISIBLE_DEVICES 映射、load failover |
 | `test_vlm_review.py` | VLM 抽查预算/候选、只写复核证据不删标注、零检出整图检查、幂等/force、Agent 工具 |
 | `test_vision_pixels.py` | VLM 输入像素预算：大图等比缩小、小图不动、消息只改图片内容 |
-| `test_review_signals.py` | 零检出门控、相对极小目标、灰区分数、入队阈值 |
+| `test_review_signals.py` | 零检出门控、相对极小目标、灰区分数、入队阈值、数量异常、同图近重复（同类才计数） |
 | `test_review_clip.py` | clip 补分、复核重算、已处理项不重开、Vision 不可用降级 |
 | `test_agent_comparison.py` | Agent `list_imports` / `create_comparison` 计划、确认后真正建对比任务、类别颜色修复 |
 | `test_reliability.py` | 确认幂等键重放、pending 原子认领、job 最大尝试次数与手动重试归零、中断的 tool_call 自动补结果且不误伤等待确认的卡片 |
@@ -265,12 +303,13 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `scripts/eval_cityscapes_val.py` | Cityscapes 人工标注评测（历史） | API |
 | `scripts/eval_gqyyz_water.py` | gqyyz「水」评测（历史） | API |
 | `scripts/bench_regression.py` | 固定回归集 v1：build / 纯 SAM3 baseline / Agent 候选 | API + worker + Agent |
+| `scripts/fixed_sample_eval.py` | 逐步评测：8 类 × 16 张固定抽样，base / tiling（含 seam 前后）/ agent profile；输出 Δpred、marginal precision、重复对、复核召回 | API + worker |
 
 ### 3.3 测试矩阵
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要 | **242 通过 / 0 失败**（2026-12-07） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/分层抽样 | **273 通过 / 0 失败**（2026-12-08） |
 | 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-12-02） |
 | 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 38/38（2026-12-03，需离线模型缓存） |
 | 工具 | `python scripts/smoke_tools.py` | 25 工具、探测、复核、删除、对比工具定义 | 42/42（2026-11-24） |

@@ -114,6 +114,23 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | R38 | 长会话滚动摘要 | 较早消息异步压缩成摘要，最近 `summary_keep_recent` 条保留原文，Mem0 继续存长期事实；按 user 消息边界切分，不拆开 tool_call/tool 结果；摘要注入系统提示词（项目上下文之后、Mem0 之前）。`list_messages` 返回最近 N 条而不是最旧 N 条。摘要失败保留旧摘要，`_trim_history` 仍作最后防线；可用 `agent.history.summary_enabled: false` 关闭 |
 | R39 | 慢请求可定位 | 所有 HTTP 响应带 `Server-Timing: app;dur=<ms>` 与 `X-Response-Time-ms`；超过 `app.slow_request_ms`（默认 800ms）记 warning。`scripts/perf_probe.py` 对比直连/Vite 代理/隧道，区分服务端处理与网络传输；`GET /projects/{id}/images` 支持 `warmup=0` 避免诊断触发缩略图预热 |
 
+### 3.10 数据安全与导出完整性（2026-12-08）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R40 | 整图保存是原子的 | `PUT /images/{id}/annotations` 的「软删旧标注 + 写入全部新标注 + 更新图片状态」必须在一个 SQLite 事务里完成：任何一步失败都整体回滚，原有标注原样保留，绝不出现「旧标注已删、新标注只写一半」。mask 文件在事务提交成功后再重建，回滚时旧标注仍指向原 mask |
+| R41 | 导出图片跟随 image_mode | COCO 与 LabelMe 在 `copy`/`symlink` 时必须把图片真正放到导出目录：COCO 的 `file_name`、LabelMe 的 `imagePath` 指向导出目录内的真实文件；`none` 只写 JSON。不同子目录的同名图片（`a/x.png`、`b/x.png`）必须去重（冲突时追加 `image_id`），不能互相覆盖 |
+
+### 3.11 规划协议与多检控制（2026-12-08）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R42 | 计划协议由工具层强制执行 | `create_task` 必须有同一 `(prompt, tiling)` 的 probe 记录；开启分块还必须已有 `compare_tiling` 的 off/on 两份统计且建议 `enabled=true`，否则直接拒绝并提示先探测。`confidence`/`tiling` 留空时采用 probe 推荐值；显式偏离 ≥0.05 时在计划卡片给出警告。计划返回 `recommendation` 与 probe 摘要（样本数/零检出率/每图检出），前端显示「按建议重置」 |
+| R43 | 分块只在小目标、有收益时开启 | probe 增加「框短边中位数 / 图像短边」统计；该比例 ≥ `agent.plan_policy.max_box_ratio_for_tiling`（默认 0.15）时 `compare_tiling` 一律否决分块（大区域分块只会产生碎片）。worker 侧对分块结果做跨 tile seam 合并：不同 tile 的两条检出若 mask 交集 / 较小 mask 面积 ≥ `method.nms_seam_containment`（默认 0.15）则合并为一条，相邻的不同目标（无像素交集）不受影响 |
+| R44 | 复核信号覆盖多检 | `basic_signals` 增加 `count_high`（每图检出数 ≥ max(factor × probe 均值, probe 均值 + min_extra)，默认 2.0 / 3）与 `dup_pairs`（同图同类近重复框对数，IoU > 0.5 或包含度 > 0.9）。二者不改变检测结果，只提高可疑图片的复核分；旧任务没有校准值时行为不变。阈值在 `verify.count_high_factor` / `count_high_min_extra` / `dup_iou` 可调 |
+| R45 | probe 抽样覆盖尺寸两端 | `probe_prompt` 按图像短边分 3 层抽样（`seed` 固定），统计返回 `sample_summary`（抽样短边 min/中位/max 与全池中位）。同一文件夹的重复 probe（含 `compare_tiling` 的两次）使用同一确定性样本；纯随机抽样不得成为默认 |
+| R46 | 提示词变体与 CLIP 负向 margin | `probe_variants` 在同一批分层样本上比较 2~4 个说法，返回每变体的零检出率/每图检出/CLIP margin/presence，并确定性推荐（先剔除零检出率 >50% 或零检出者，再按 margin 高、零检出低排序）。`probe_prompt` / `probe_variants` / `create_task` 接受 `negatives`，CLIP margin = pos − max(负词)；负词写入 `ClassSpec.negative_en`，复核补分优先使用，SAM3 文本接口不接受负向输入、检出不变。probe 的 CLIP 打分按每批 32 个裁剪发送，单批超时/失败只影响该批，不丢整图 margin |
+
 ---
 
 ## 4. 非目标

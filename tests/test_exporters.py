@@ -223,6 +223,52 @@ def test_coco_no_split_writes_single_file(tmp_path, images):
     assert (tmp_path / "out" / "annotations" / "instances_all.json").exists()
 
 
+def test_coco_copies_images_and_records_their_paths(tmp_path, images):
+    """选了复制/软链接就必须真的导出图片，file_name 指向导出目录内的文件。"""
+    export_dataset(
+        out_dir=tmp_path / "out", classes=CLASSES, images=images,
+        options=ExportOptions(fmt="coco", split=SplitOptions(mode="none")),
+    )
+    data = json.loads(
+        (tmp_path / "out" / "annotations" / "instances.json").read_text()
+    )
+    names = {d["file_name"] for d in data["images"]}
+    assert names == {f"images/img{i}.png" for i in range(3)}
+    for name in names:
+        assert (tmp_path / "out" / name).is_file(), f"{name} 没有真正导出"
+
+
+def test_coco_same_stem_images_do_not_overwrite(tmp_path, images):
+    """a/x.png 与 b/x.png 是两张不同的图，导出后不能只剩一张。"""
+    images[1].rel_path = "sub/img0.png"
+    export_dataset(
+        out_dir=tmp_path / "out", classes=CLASSES, images=images,
+        options=ExportOptions(fmt="coco", split=SplitOptions(mode="none")),
+    )
+    out = tmp_path / "out"
+    data = json.loads((out / "annotations" / "instances.json").read_text())
+    names = [d["file_name"] for d in data["images"]]
+    assert len(set(names)) == 3, f"同名图片被覆盖：{names}"
+    assert all((out / n).is_file() for n in names)
+    assert len(list((out / "images").glob("*.png"))) == 3
+
+
+def test_coco_image_mode_none_writes_json_only(tmp_path, images):
+    export_dataset(
+        out_dir=tmp_path / "out", classes=CLASSES, images=images,
+        options=ExportOptions(fmt="coco", split=SplitOptions(mode="none"),
+                              image_mode="none"),
+    )
+    data = json.loads(
+        (tmp_path / "out" / "annotations" / "instances.json").read_text()
+    )
+    # 不导出图片时保持原来的相对路径语义
+    assert {d["file_name"] for d in data["images"]} == {
+        f"img{i}.png" for i in range(3)
+    }
+    assert not (tmp_path / "out" / "images").exists()
+
+
 # --------------------------------------------------------------------------- #
 # 其它格式与通用行为
 # --------------------------------------------------------------------------- #
@@ -257,6 +303,49 @@ def test_labelme_json(tmp_path, images):
     assert data["shapes"][0]["shape_type"] == "polygon"
     assert len(data["shapes"][0]["points"]) == 4
     assert data["imageData"] is None   # 不内嵌图像，否则 JSON 会膨胀几十倍
+
+
+def test_labelme_copies_images_next_to_json(tmp_path, images):
+    """LabelMe 打开数据集时要能直接找到图，imagePath 必须指向真实文件。"""
+    export_dataset(
+        out_dir=tmp_path / "out", classes=CLASSES, images=images,
+        options=ExportOptions(fmt="labelme", split=SplitOptions(mode="none")),
+    )
+    out = tmp_path / "out"
+    assert (out / "img0.png").is_file()
+    data = json.loads((out / "img0.json").read_text())
+    assert data["imagePath"] == "img0.png"
+    assert (out / data["imagePath"]).is_file()
+
+
+def test_labelme_same_stem_images_do_not_overwrite(tmp_path, images):
+    """两个子目录里的 img0.png 会压成同一个 JSON/图片名，必须能区分开。"""
+    images[1].rel_path = "sub/img0.png"
+    export_dataset(
+        out_dir=tmp_path / "out", classes=CLASSES, images=images,
+        options=ExportOptions(fmt="labelme", split=SplitOptions(mode="none")),
+    )
+    out = tmp_path / "out"
+    stems = sorted(
+        p.stem for p in out.glob("*.json") if p.name != "dataset_stats.json"
+    )
+    assert stems == ["img0", "img0_2", "img2"]
+    for stem in stems:
+        data = json.loads((out / f"{stem}.json").read_text())
+        assert (out / data["imagePath"]).is_file(), f"{stem} 的图片没导出"
+
+
+def test_labelme_image_mode_none_keeps_source_basename(tmp_path, images):
+    images[0].rel_path = "sub/photo.png"   # JSON 名用 photo，图片本身叫 img0.png
+    export_dataset(
+        out_dir=tmp_path / "out", classes=CLASSES, images=images,
+        options=ExportOptions(fmt="labelme", split=SplitOptions(mode="none"),
+                              image_mode="none"),
+    )
+    out = tmp_path / "out"
+    data = json.loads((out / "photo.json").read_text())
+    assert data["imagePath"] == "img0.png"   # 不复制时仍指向原图文件名
+    assert not (out / "img0.png").exists()
 
 
 def test_only_verified_filters_auto(tmp_path, images):
