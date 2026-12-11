@@ -25,7 +25,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import sys
 import threading
@@ -34,9 +33,8 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 
-from .base import Adapter, Detection, PromptSpec, pick_dtype, to_torch_dtype
+from .base import Adapter, Detection, pick_dtype, to_torch_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -66,17 +64,6 @@ def load_image_rgb(path: str | Path):
     with Image.open(path) as im:
         im = ImageOps.exif_transpose(im)
         return im.convert("RGB")
-
-
-def image_sha1(path: str | Path, chunk: int = 1 << 20) -> str:
-    h = hashlib.sha1()
-    with open(path, "rb") as f:
-        while True:
-            b = f.read(chunk)
-            if not b:
-                break
-            h.update(b)
-    return h.hexdigest()
 
 
 def _disable_activation_checkpointing() -> None:

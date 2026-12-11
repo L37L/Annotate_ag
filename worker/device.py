@@ -433,28 +433,7 @@ def pick_device_for_load(
     return chosen
 
 
-def check_free_vram(gpu: GpuInfo, need_gb: float,
-                    min_free_after_gb: float = 1.5) -> None:
-    """加载模型前的显存预检。
-
-    宁可明确拒绝并给出可操作的报错，也不要 OOM 崩掉——在共享机器上，
-    OOM 会连带影响同机的其他任务。
-    """
-    if gpu.free_gb - need_gb < min_free_after_gb:
-        raise DeviceError(
-            f"显存不足：{gpu.name} 当前空闲 {gpu.free_gb:.1f}GB，"
-            f"需要约 {need_gb:.1f}GB，并预留 {min_free_after_gb:.1f}GB 余量。\n"
-            f"可尝试：换一张卡（设备选择支持名称子串，如 device: \"2080\"）、"
-            f"关闭其他占用显存的程序，或调小 batch_size。"
-        )
-
-
 def device_string(gpu: GpuInfo) -> str:
     return f"cuda:{gpu.index}"
 
 
-def describe_all() -> str:
-    gpus = list_gpus()
-    if not gpus:
-        return "没有可用的 CUDA 设备"
-    return "\n".join(g.describe() for g in gpus)

@@ -11,35 +11,6 @@ import type { Rle } from '../api/types'
  * （`i = y * width + x`）。搞反了 mask 会看起来像被转置——必须在解码时换过来。
  */
 
-export interface DecodedMask {
-  width: number
-  height: number
-  /** 行优先的 0/1 掩码，长度 width*height */
-  data: Uint8Array
-}
-
-export function decodeRleMask(rle: Rle): DecodedMask {
-  const [height, width] = rle.size
-  const data = new Uint8Array(width * height)
-
-  let pos = 0
-  let value = 0
-  for (const run of rle.counts) {
-    if (value === 1) {
-      const end = Math.min(pos + run, width * height)
-      for (let i = pos; i < end; i++) {
-        const x = Math.floor(i / height)
-        const y = i % height
-        data[y * width + x] = 1
-      }
-    }
-    pos += run
-    value ^= 1
-  }
-
-  return { width, height, data }
-}
-
 /** 裁剪后的 mask canvas：绘制到画布的 (x, y)，尺寸为 width×height。 */
 export interface MaskCanvas {
   canvas: HTMLCanvasElement
@@ -171,25 +142,12 @@ export function maskToCanvas(
   return { canvas, x: x0, y: y0, width: cropW, height: cropH }
 }
 
-export function hexToRgb(hex: string): [number, number, number] {
+function hexToRgb(hex: string): [number, number, number] {
   const h = hex.replace('#', '')
   const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h
   const n = Number.parseInt(full, 16)
   if (Number.isNaN(n)) return [136, 136, 136]
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
-}
-
-/** 点是否在多边形内（射线法）。用于点选时判断点到了哪个标注。 */
-export function pointInPolygon(px: number, py: number, poly: number[][]): boolean {
-  let inside = false
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const [xi, yi] = poly[i]
-    const [xj, yj] = poly[j]
-    const intersect =
-      yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi
-    if (intersect) inside = !inside
-  }
-  return inside
 }
 
 /** 多边形面积（鞋带公式）。 */

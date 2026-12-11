@@ -15,7 +15,7 @@ for path in (ROOT, ROOT / "backend"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-import pytest
+import pytest  # noqa: E402
 
 from annotate_ag.agent import tools as tools_module  # noqa: E402
 from annotate_ag.agent.tools import ToolContext, ToolRegistry  # noqa: E402

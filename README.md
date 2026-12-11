@@ -125,6 +125,11 @@ python scripts/smoke_memory.py
 - 想换更便宜的摘要模型可设 `agent.history.summary_provider`，或完全关闭
   `summary_enabled`。阈值都在 `configs/default.yaml` 的 `agent.history` 段。
 
+单轮 Agent 会话还有预算：`agent.max_tokens`（默认 12 万）、`agent.max_tool_calls`
+（40）、`agent.max_seconds`（900 秒）；超限会停止并返回明确原因，未执行的工具调用
+补成结构化错误。单次工具另受 `agent.tool_deadline_seconds`（900 秒）约束，
+probe/export/VLM 在步骤之间检查，不杀线程。全部设为 0 可关闭限制。
+
 ```bash
 # 单测
 pytest tests/test_session_summary.py tests/test_migration.py -q
@@ -325,7 +330,7 @@ Agent 面板会明确提示，**纯人工标注完全不受影响**。
 | `scripts/smoke_import_compare.py` | 导入→对比→决策→收尾→候选清理→导出 | 否（隔离临时库） | **29/29** |
 | `scripts/bench_regression.py` | 固定回归集 450 张 / 8 类：纯 SAM3 基线或 Agent 候选 | **是** | 见 [benchmarks.md](docs/spec/benchmarks.md) |
 | `scripts/fixed_sample_eval.py` | 8 类 × 16 张固定抽样，逐步比较改动前后的 pred / 精确率 / 边际精度 / 重复对 / 复核召回 / s/图 | **是** | 见 `data/benchmarks/fixed_samples/` |
-| `scripts/profile_annotation.py` | 单图推理耗时拆解（encode / text / grounding / 后处理 / NMS / 序列化），支持多提示词复用 encoder | **是** | 见 [benchmarks.md §3](docs/spec/benchmarks.md) |
+| `scripts/profile_annotation.py` | 单图推理耗时拆解（encode / text / grounding / 后处理 / NMS / 序列化），支持多提示词复用 encoder | **是** | 见 [benchmarks.md 耗时板](docs/spec/benchmarks.md) |
 | `./scripts/e2e_test.py` | 端到端：索引→标注→复核→导出 | **是** | **25/25** |
 
 端到端那一条是最有说服力的：它指向一个真实文件夹（LLVIP 3463 张），跑完整的
@@ -609,6 +614,8 @@ Annotate_ag/
 | TTA 自一致性、零检出二遍 | 复核管线目前只落了结构性检查 |
 | 导出端到端验证 | 已覆盖：`test_export_roundtrip.py` 从真实 DB 快照回读 YOLO/COCO/VOC/LabelMe/split |
 | 多类别的逐类阈值 | 已支持：计划卡片每行可设 `confidence`/`nms_*`，留空继承任务级；未显式给 confidence 时用该类 probe 建议。tiling 仍是任务级 |
+| 类别名称修改 | 已支持：工作台图例双击改名（全项目同步，旧名留作 synonyms，未完成任务 spec 同步）；导出页可另设输出类别名，不改项目数据 |
+| Agent 预算与工具超时 | 已支持：`agent.max_tokens/max_tool_calls/max_seconds` 限制单轮会话；`agent.tool_deadline_seconds` 约束单次工具，长任务在图片/条目之间检查；worker 不可达返回结构化错误。配置为 0 表示不限制 |
 | stuff/语义类标注 | 数据模型是实例式的；道路/建筑/天空只能当大实例画，没有语义分割专用模式 |
 | Agent 流式输出 | `/messages` 仍是同步返回；有耗时计时和「停止」按钮，但不逐 token 推送 |
 | 应用层鉴权 | API 只监听 127.0.0.1；远程请走 SSH 隧道，见上方安全边界 |

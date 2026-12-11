@@ -12,7 +12,7 @@ import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .split import SplitOptions, class_distribution
 
@@ -54,6 +54,9 @@ class ExportOptions:
     only_verified: bool = False         # 只导出人工确认过的（训练集质量）
     include_empty: bool = True          # 是否导出无标注的图（当背景负样本）
     clean: bool = True                  # 导出前清空目标目录
+    # 可选的取消/超时检查：每张图写盘前后调用一次；抛异常即中止导出。
+    # 只在进程内使用（Agent 工具），不参与任何序列化。
+    should_stop: Callable[[], None] | None = None
 
     def validate(self) -> None:
         if self.fmt not in FORMATS:
@@ -140,6 +143,10 @@ class ExportContext:
 
     def place_image(self, img: ExportImage, dst: Path) -> bool:
         """按 image_mode 把原图放到目标位置。"""
+        # 导出可能持续几分钟；每张图写盘前检查一次 deadline/取消。
+        # 不杀线程，已写完的文件保持完整，未处理的图不再开始。
+        if self.options.should_stop is not None:
+            self.options.should_stop()
         dst.parent.mkdir(parents=True, exist_ok=True)
         if self.options.image_mode == "none":
             return False
@@ -197,6 +204,8 @@ def export_dataset(
     dropped_empty = 0
     dropped_unverified = 0
     for img in images:
+        if options.should_stop is not None:
+            options.should_stop()
         anns = list(img.annotations)
         if options.only_verified:
             anns = [a for a in anns if a.source in ("manual", "edited", "verified", "imported")]

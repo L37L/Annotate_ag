@@ -70,7 +70,8 @@ class BaseMemory:
     def get_all(self, *, user_id: str, limit: int = 100) -> list[MemoryItem]:
         return []
 
-    def delete(self, memory_id: str) -> bool:
+    def delete(self, memory_id: str, *, user_id: str) -> bool:
+        """删除前必须校验该记忆属于 user_id，避免跨项目误删。"""
         return False
 
     def reset(self, *, user_id: str) -> bool:
@@ -210,7 +211,7 @@ class Mem0Memory(BaseMemory):
                 result = self._memory.get_all(user_id=uid)
         return _normalize_items(result)[:limit]
 
-    def delete(self, memory_id: str) -> bool:
+    def _delete_unchecked(self, memory_id: str) -> bool:
         with self._lock:
             try:
                 self._memory.delete(memory_id)
@@ -218,6 +219,18 @@ class Mem0Memory(BaseMemory):
             except Exception:  # noqa: BLE001 - 删除失败如实返回
                 logger.warning("删除 Mem0 记忆失败 id=%s", memory_id, exc_info=True)
                 return False
+
+    def delete(self, memory_id: str, *, user_id: str) -> bool:
+        """只删除属于 user_id 的记忆；id 来自别的项目时返回 False。"""
+        if not memory_id:
+            return False
+        owned = {item.id for item in self.get_all(user_id=user_id, limit=1000)}
+        if memory_id not in owned:
+            logger.warning(
+                "拒绝删除不属于 %s 的记忆 id=%s", user_id, memory_id,
+            )
+            return False
+        return self._delete_unchecked(memory_id)
 
     def reset(self, *, user_id: str) -> bool:
         """只清空指定用户的记忆。
@@ -233,7 +246,9 @@ class Mem0Memory(BaseMemory):
                 break
             removed = 0
             for item in items:
-                if item.id and self.delete(item.id):
+                # items 已经来自 get_all(user_id=target)，无需再查一次归属；
+                # 逐条重查会让 reset 的复杂度变成 O(n²)。
+                if item.id and self._delete_unchecked(item.id):
                     removed += 1
             if removed == 0:
                 ok = False
@@ -364,13 +379,6 @@ def get_memory_if_ready() -> BaseMemory | None:
     后续轮次自然恢复。
     """
     return _MEMORY
-
-
-def reset_memory_singleton() -> None:
-    """测试用：下次 get_memory() 重新按配置构造。"""
-    global _MEMORY
-    with _MEMORY_LOCK:
-        _MEMORY = None
 
 
 # --------------------------------------------------------------------------- #

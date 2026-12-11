@@ -78,7 +78,7 @@ def main() -> int:
     adapter.load()
     model = adapter.model
     processor = adapter.processor
-    print(f"模型参数 dtype 统计: ", end="")
+    print("模型参数 dtype 统计: ", end="")
     from collections import Counter
     print(Counter(p.dtype for p in model.parameters()))
 

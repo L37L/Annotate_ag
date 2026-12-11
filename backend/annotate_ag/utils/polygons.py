@@ -113,28 +113,6 @@ def mask_to_polygon(mask: np.ndarray, level: str = "medium") -> list[list[float]
     return simplified.tolist()
 
 
-def mask_to_polygons_multi(mask: np.ndarray, level: str = "medium",
-                           min_area: float = 16.0) -> list[list[list[float]]]:
-    """提取 mask 的**全部**外部轮廓（不合并）。
-
-    SAM3 偶尔会给出带孔洞或不连通的 mask。导出时如果只取最大轮廓会丢面积，
-    这里把所有面积达标的轮廓都返回，由调用方决定用单多边形还是多段。
-    """
-    if mask.dtype != np.uint8:
-        mask = (mask > 0).astype(np.uint8) * 255
-    smoothed = smooth_mask(mask, level)
-    contours, _ = cv2.findContours(smoothed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_TC89_KCOS)
-
-    out: list[list[list[float]]] = []
-    for c in sorted(contours, key=cv2.contourArea, reverse=True):
-        if cv2.contourArea(c) < min_area:
-            continue
-        pts = simplify_polygon(c.reshape(-1, 2), _SIMPLIFY_EPS.get(level, 0.001))
-        if len(pts) >= _MIN_POINTS:
-            out.append(pts.tolist())
-    return out
-
-
 def smooth_polygon(polygon: list | np.ndarray, level: str = "medium") -> list[list[float]]:
     """对已有多边形做平滑。
 

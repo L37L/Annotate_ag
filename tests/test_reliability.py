@@ -48,6 +48,43 @@ def test_idempotency_key_replays_first_response(tmp_project_db):
     assert idempotency.begin(failed, "agent_confirm") == ("new", None)
 
 
+def test_idempotency_stale_running_recovered(tmp_project_db):
+    """占坑后进程崩溃：超过 agent.confirm_stale_seconds 的 running 可以被重新占坑。"""
+    from annotate_ag import db
+    from annotate_ag.services import idempotency
+
+    key = "agent_confirm:s1:stale"
+    assert idempotency.begin(key, "agent_confirm") == ("new", None)
+    # 没过期：仍然视为另一个请求正在执行
+    assert idempotency.begin(key, "agent_confirm") == ("running", None)
+
+    # 模拟 begin 后进程被 kill -9：updated_at 停在很久以前
+    db.update(
+        "idempotency_key", {"updated_at": db.now() - 1000},
+        "key = ?", (key,),
+    )
+    assert idempotency.begin(key, "agent_confirm") == ("new", None)
+    # 回收后这次占坑是活的，重试仍返回 running
+    assert idempotency.begin(key, "agent_confirm") == ("running", None)
+
+    # 完成后照常重放
+    idempotency.finish(key, {"ok": True})
+    assert idempotency.begin(key, "agent_confirm") == ("done", {"ok": True})
+
+
+def test_idempotency_fresh_running_not_recovered(tmp_project_db):
+    from annotate_ag import db
+    from annotate_ag.services import idempotency
+
+    key = "agent_confirm:s1:fresh"
+    assert idempotency.begin(key, "agent_confirm") == ("new", None)
+    db.update(
+        "idempotency_key", {"updated_at": db.now() - 10},
+        "key = ?", (key,),
+    )
+    assert idempotency.begin(key, "agent_confirm") == ("running", None)
+
+
 def test_confirm_endpoint_replays_without_executing_twice(tmp_project_db, monkeypatch):
     """同一张卡片超时重试：第二次直接返回第一次的响应，不再执行。"""
     from annotate_ag.agent.loop import LoopResult
@@ -188,7 +225,7 @@ def test_claim_job_limit_zero_means_unlimited(tmp_project_db):
 
     repo = tmp_project_db["repo"]
     project_id = tmp_project_db["project"]["id"]
-    task_id = _make_task(repo, project_id, tmp_project_db["image_ids"][0])
+    _make_task(repo, project_id, tmp_project_db["image_ids"][0])
 
     job = repo.claim_job("worker-1", lease_seconds=-1, max_attempts=0)
     assert job is not None

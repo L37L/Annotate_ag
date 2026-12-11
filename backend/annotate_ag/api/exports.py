@@ -31,11 +31,15 @@ class ExportIn(BaseModel):
     image_ids: list[int] | None = None
     # 只预览不落盘
     dry_run: bool = False
+    # 导出时的类别名覆盖：class_id -> 输出名；只影响本次导出，不改项目数据。
+    class_names: dict[int, str] = Field(default_factory=dict)
 
 
 def _build_snapshot(project_id: str, image_ids: list[int] | None = None,
                     only_verified: bool = False,
-                    include_empty: bool = True) -> tuple[list[ExportImage], list[dict]]:
+                    include_empty: bool = True,
+                    class_names: dict[int, str] | None = None,
+                    ) -> tuple[list[ExportImage], list[dict]]:
     """从数据库构造导出快照（与 DB 解耦，便于测试与复用）。
 
     **过滤必须在这里做完，不能留给导出器。** 否则划分会按「未过滤的全集」计算，
@@ -47,6 +51,13 @@ def _build_snapshot(project_id: str, image_ids: list[int] | None = None,
         raise HTTPException(status_code=404, detail="项目不存在")
 
     classes = repo.list_classes(project_id)
+    if class_names:
+        # 导出名只作用于本次导出（训练集命名习惯常与项目内显示名不同），
+        # 不回写 class_label，也不影响复核/工作台。
+        classes = [
+            {**c, "name": str(class_names.get(int(c["id"])) or c["name"])}
+            for c in classes
+        ]
     rows = repo.list_images(project_id, ids=image_ids, limit=200000)
     if not rows:
         raise HTTPException(status_code=400, detail="项目里还没有图片，请先索引目录")
@@ -100,7 +111,8 @@ def preview_export(project_id: str, body: ExportIn) -> dict:
     """
     images, classes = _build_snapshot(project_id, body.image_ids,
                                       body.export.only_verified,
-                                      body.export.include_empty)
+                                      body.export.include_empty,
+                                      body.class_names)
 
     items = [(img.image_id, [a.class_id for a in img.annotations]) for img in images]
     result = assign_splits(
@@ -222,7 +234,8 @@ def _run_export(project_id: str, body: ExportIn) -> dict:
 
     images, classes = _build_snapshot(project_id, body.image_ids,
                                       body.export.only_verified,
-                                      body.export.include_empty)
+                                      body.export.include_empty,
+                                      body.class_names)
     if not images:
         raise HTTPException(
             status_code=400,

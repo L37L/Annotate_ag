@@ -189,7 +189,7 @@ def test_resolve_actions_update_annotations_and_review(tmp_project_db):
         "polygon": _rect(30, 10, 110, 50), "mask_index": -1,
         "area": 3200, "score": 0.9,
     }])[0]
-    cand = comparison_store.get_candidate(cand_id)
+    comparison_store.get_candidate(cand_id)
     item_id = comparison_store.add_item(comp["id"], image_id, {
         "diff_type": "modified", "iou": 0.6, "iou_kind": "polygon",
         "baseline_annotation_id": baseline_id, "baseline_class_id": water["id"],

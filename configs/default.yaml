@@ -161,6 +161,22 @@ agent:
   # 也可以手动 POST /api/agent/warmup（首次 probe 会等待 1~2 分钟）。
   warmup_on_startup: false
 
+  # 幂等占坑的 stale 回收：begin() 后进程崩溃（kill -9/重启），
+  # 超过这么多秒的 running 记录允许被同一个键重新占坑。0=不回收。
+  confirm_stale_seconds: 300
+
+  # 单轮会话预算（按一条用户消息到 Agent 回复结束计）。0=不限制。
+  # 超限时会干净停止：未执行的工具调用也会补齐成结构化错误，历史保持合法。
+  max_tokens: 120000      # 本轮累计 prompt+completion token
+  max_tool_calls: 40      # 本轮累计工具调用次数
+  max_seconds: 900        # 本轮墙钟时间（秒）
+
+  # 工具调用的 HTTP 超时与整体 deadline。长任务（probe/export/VLM）在步骤
+  # 之间检查 deadline，不杀线程；单次请求另受 connect/read 超时约束。
+  tool_http_connect_timeout_seconds: 10
+  tool_http_read_timeout_seconds: 300
+  tool_deadline_seconds: 900   # 单次工具调用整体时限；0=不限制
+
   # 长会话的滚动摘要：较早的消息异步压缩成摘要，最近若干条保留原文。
   # 原文仍完整存在数据库里；Mem0 继续负责跨会话长期事实。
   history:

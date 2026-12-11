@@ -1,6 +1,6 @@
 # Annotate_ag 需求文档
 
-> 版本：0.2.11（2026-12-11）
+> 版本：0.2.12（2026-12-11）
 > 一句话：用自然语言驱动 SAM3，完成图像检测/分割标注、复核与导出的视觉标注工作台。
 
 ---
@@ -52,7 +52,7 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | R11 | 视觉能力 | embedding 打分、VLM 场景描述/命名/标注查验、零检出/低分复查 |
 | R12 | 长期记忆 | Mem0 跨会话记住项目偏好/事实；不可用时自动降级 |
 | R13 | 质量复查工具 | 按分数/面积检索标注、列出零检出、送复核、按图补跑 |
-| R14 | 多类别任务 | 引擎支持逐类推理并复用 image encoder；Agent/计划卡片/API 均可创建多类任务，每类独立提示词，每一类都需 probe；每类可独立设置 confidence/NMS（留空继承任务级），计划卡片展示逐类建议与偏差警告；tiling 仍为任务级 |
+| R14 | 多类别任务 | 引擎支持逐类推理并复用 image encoder；Agent/计划卡片/API 均可创建多类任务，每类独立提示词，每一类都需 probe；每类可独立设置 confidence/NMS（留空继承任务级），计划卡片展示逐类建议与偏差警告；类别名可在工作台图例双击修改并全项目同步，导出时可另设输出类别名；tiling 仍为任务级 |
 
 ### 3.3 P2：后续扩展
 
@@ -143,6 +143,15 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 |---|---|---|
 | R48 | 每类可独立设置 confidence / NMS | `ClassSpec` 增加可选 `confidence` / `nms_iou` / `nms_containment` / `nms_seam_containment`，`None` 继承 `MethodSpec`；worker 按类解析并传入 `annotate_image`，同义词兜底同样生效；`job.result_json.timings.class_params` 记录每类有效值，worker 额外返回 `class_presence`。Agent/计划卡片逐类可编辑，缺省 confidence 用该类 probe 建议，`method.confidence` 写各类最小值仅作旧消费方兼容；逐类复核校准写入 `classes[].review`，复核分按类计算后取最大值合并、计数信号求和。旧任务/旧 spec 行为不变，对比任务仍使用任务级参数 |
 
+### 3.14 会话/工具/记忆加固与类别改名（2026-12-11）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R49 | Agent 会话预算与工具时限 | 单轮会话累计 `prompt+completion` token、工具调用数、墙钟，分别受 `agent.max_tokens` / `max_tool_calls` / `max_seconds` 限制（0=不限）；超限后停止并返回明确原因 `stop_reason`，把当前回复里未执行的 tool_call 全部补成结构化错误，历史保持合法。每次工具调用另受 `agent.tool_deadline_seconds` 整体时限约束；probe/export/VLM 在步骤之间检查 deadline，不杀线程；HTTP 请求有显式 connect/read 超时，worker 不可达时返回结构化 `{ok:false,error}`；VLM 超时返回部分结果并标 `stopped=deadline` |
+| R50 | 类别改名全项目同步、导出名可改 | `PATCH /api/projects/{project_id}/classes/{class_id}` 修改名称/英文名/颜色/同义词；同项目类别名唯一，旧名自动进入 `synonyms`，运行中 worker 的旧 `class_name` 仍归到同一类别；pending/running 任务的 `spec_json` 同步替换类别名。工作台图例双击可改名；导出 `ExportIn.class_names` 支持 class_id→输出名覆盖，只影响本次 `classes.txt`/`categories`/各类 writer，不改项目数据 |
+| R51 | 幂等 stale-running 回收 | `idempotency.begin()` 读到 `running` 且 `updated_at` 超过 `agent.confirm_stale_seconds`（默认 300s）时，在同一事务内删除并重新占坑；进程 kill -9/重启后同一确认卡片可在 5 分钟内恢复，正常 running 仍返回 409 |
+| R52 | 长期记忆的两个安全边界 | 模型调用失败（`out.error` 非空或失败前缀文案）的回合不写 Mem0；`delete_agent_memory` 删除前用当前项目的 `memory_user_id` 校验 `memory_id` 归属，A 项目不能删 B 项目记忆 |
+
 ---
 
 ## 4. 非目标
@@ -164,7 +173,7 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | SQLite 单机数据库 | 适合中小规模；多写进程会锁 |
 | 图片按本地路径索引 | 换机器/换路径要重新索引；网页不能直接上传 |
 | 公网部署需要额外门卫 | 代码没有应用层登录，必须由 Caddy/Nginx 做 TLS + 鉴权 |
-| 单类提示词为主 | 多类别可用 API，但计划卡片默认单类 |
+| 类别名可变但历史任务保留原名 | 改名会同步未完成任务并把旧名留作同义词；已完成任务的 spec/历史记录不回溯改名 |
 
 ---
 

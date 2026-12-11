@@ -4,6 +4,7 @@ import { api } from '../../api/client'
 import type { ClassLabel, EditAnnotation } from '../../api/types'
 import { useEditor } from '../../store/editorStore'
 import AnnotationCanvas from './AnnotationCanvas'
+import LegendName from './LegendName'
 import SplitCanvas, { type SplitPane, type SplitShape } from './SplitCanvas'
 
 function classColor(classes: ClassLabel[], classId: number): string {
@@ -11,7 +12,11 @@ function classColor(classes: ClassLabel[], classId: number): string {
 }
 
 /** 工作台只读预览：模型标注与导入标注都存在时，自动切成上下对照。 */
-export default function WorkspaceSplitCanvas() {
+export default function WorkspaceSplitCanvas({
+  onRenameClass,
+}: {
+  onRenameClass?: (classId: number, name: string) => void
+} = {}) {
   const image = useEditor((s) => s.image)
   const annotations = useEditor((s) => s.annotations)
   const masks = useEditor((s) => s.masks)
@@ -75,7 +80,13 @@ export default function WorkspaceSplitCanvas() {
 
   // 只有导入标签、没有模型标注时没有对照意义，保持原来的整图只读预览。
   if (!image || !split.enabled) {
-    return <AnnotationCanvas readOnly showLegend />
+    return (
+      <AnnotationCanvas
+        readOnly
+        showLegend
+        onRenameClass={onRenameClass}
+      />
+    )
   }
 
   return (
@@ -97,7 +108,11 @@ export default function WorkspaceSplitCanvas() {
               {legend.map((item) => (
                 <li key={item.id}>
                   <span className="canvas-legend-swatch" style={{ background: item.color }} />
-                  <span className="canvas-legend-name" title={item.name}>{item.name}</span>
+                  <LegendName
+                    classId={item.id}
+                    name={item.name}
+                    onRename={onRenameClass}
+                  />
                   <span className="canvas-legend-count">{item.count}</span>
                 </li>
               ))}

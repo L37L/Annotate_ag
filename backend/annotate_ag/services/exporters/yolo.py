@@ -27,7 +27,6 @@ class _YoloCommon:
     """detect / segment 共用的写盘逻辑。"""
 
     def _write_yolo(self, ctx: ExportContext, *, segment: bool) -> None:
-        opts = ctx.options
         splits = _splits_for(ctx)
         label_dir_names: list[str] = []
 

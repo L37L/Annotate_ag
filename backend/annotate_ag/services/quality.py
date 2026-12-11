@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -430,12 +430,3 @@ def dedupe(
     result["dry_run"] = dry_run
     result["removed"] = removed
     return result
-
-
-def analyze_images(
-    project_id: str,
-    image_ids: Iterable[int],
-    **kwargs: Any,
-) -> dict[str, Any]:
-    """只分析指定的几张图（供前端「本图整理」用）。"""
-    return analyze(project_id, image_ids=list(image_ids), **kwargs)

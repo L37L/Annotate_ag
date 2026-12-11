@@ -253,7 +253,6 @@ class TaskSpec(BaseModel):
 
     def summary(self) -> dict[str, Any]:
         """给前端确认卡片与 LLM 汇报用的简明摘要。"""
-        c = self.primary_class()
         return {
             "intent": self.intent,
             "classes": [c.name for c in self.classes],

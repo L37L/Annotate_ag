@@ -398,6 +398,31 @@ def add_class(project_id: str, body: ClassIn) -> dict:
     return {"class": c}
 
 
+class ClassPatch(BaseModel):
+    name: str | None = None
+    name_en: str | None = None
+    color: str | None = None
+    synonyms: list[str] | None = None
+
+
+@router.patch("/projects/{project_id}/classes/{class_id}")
+def patch_class(project_id: str, class_id: int, body: ClassPatch) -> dict:
+    """改名/改英文名/颜色/同义词；改名会同步未完成任务。"""
+    if repo.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    current = repo.get_class(class_id)
+    if current is None or str(current["project_id"]) != project_id:
+        raise HTTPException(status_code=404, detail="类别不存在")
+    try:
+        c = repo.update_class(
+            class_id, name=body.name, name_en=body.name_en,
+            color=body.color, synonyms=body.synonyms,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"class": c}
+
+
 @router.delete("/classes/{class_id}")
 def delete_class(class_id: int) -> dict:
     if not repo.delete_class(class_id):

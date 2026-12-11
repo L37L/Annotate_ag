@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import datetime
 from typing import Any
 
@@ -278,8 +279,13 @@ def review_task_vlm(
     task_id: str, *, force: bool = False,
     max_detections: int | None = None,
     max_zero_images: int | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
-    """对一个已完成任务做有预算的 VLM 抽查；只写复核证据，不改标注。"""
+    """对一个已完成任务做有预算的 VLM 抽查；只写复核证据，不改标注。
+
+    ``deadline`` 是 time.monotonic() 口径的整体时限（Agent 工具传入）。
+    到达后不再开始新的图片，返回已完成的部分结果，并把 stopped 标成 deadline。
+    """
     cfg = get_config()
     task = repo.get_task(task_id)
     if task is None:
@@ -375,8 +381,12 @@ def review_task_vlm(
         checked = zero_checked = upserts = 0
         errors: list[str] = []
         unavailable = False
+        stopped = ""
 
         for item in candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                stopped = "deadline"
+                break
             image = item["image"]
             ann = item["ann"]
             mask_rle = None
@@ -407,8 +417,11 @@ def review_task_vlm(
             ):
                 upserts += 1
 
-        if not unavailable:
+        if not unavailable and not stopped:
             for zero in zero_images:
+                if deadline is not None and time.monotonic() >= deadline:
+                    stopped = "deadline"
+                    break
                 image = zero["image"]
                 result = vision.verify(
                     image_path=str(image["abs_path"]), box=None,
@@ -431,9 +444,10 @@ def review_task_vlm(
                     ):
                         upserts += 1
 
+        failed = unavailable or bool(stopped)
         payload = {
-            "state": "partial" if unavailable and (checked or zero_checked) else (
-                "failed" if unavailable else "done"
+            "state": "partial" if failed and (checked or zero_checked) else (
+                "failed" if failed else "done"
             ),
             "started_at": started,
             "finished_at": _now(),
@@ -442,6 +456,7 @@ def review_task_vlm(
             "zero_checked": zero_checked,
             "review_upserts": upserts,
             "errors": errors[:5],
+            "stopped": stopped or None,
             **budget,
         }
         _set_stats(task_id, payload)

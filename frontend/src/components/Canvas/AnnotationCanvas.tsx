@@ -20,6 +20,7 @@ import {
 } from '../../utils/imageCache'
 import { maskToCanvas, type MaskCanvas } from '../../utils/rle'
 import BoxShape from './BoxShape'
+import LegendName from './LegendName'
 import PolygonShape from './PolygonShape'
 import {
   fitView,
@@ -227,7 +228,13 @@ export default function AnnotationCanvas({
   readOnly = false,
   showLegend = false,
   onSaved,
-}: { readOnly?: boolean; showLegend?: boolean; onSaved?: () => void } = {}) {
+  onRenameClass,
+}: {
+  readOnly?: boolean
+  showLegend?: boolean
+  onSaved?: () => void
+  onRenameClass?: (classId: number, name: string) => void
+} = {}) {
   const stageRef = useRef<Konva.Stage | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
 
@@ -1267,7 +1274,11 @@ export default function AnnotationCanvas({
             {legend.map((item) => (
               <li key={item.id}>
                 <span className="canvas-legend-swatch" style={{ background: item.color }} />
-                <span className="canvas-legend-name" title={item.name}>{item.name}</span>
+                <LegendName
+                  classId={item.id}
+                  name={item.name}
+                  onRename={onRenameClass}
+                />
                 <span className="canvas-legend-count">{item.count}</span>
               </li>
             ))}

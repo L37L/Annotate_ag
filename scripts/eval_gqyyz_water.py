@@ -21,7 +21,6 @@ import argparse
 import json
 import sys
 import time
-from collections import defaultdict
 from pathlib import Path
 
 import cv2
@@ -293,7 +292,7 @@ def main() -> int:
         cv2.imwrite(str(viz_dir / f"{Path(name).stem}_eval.jpg"), canvas)
 
     md = []
-    md.append(f"# gqyyz test2「水」自动标注评测\n")
+    md.append("# gqyyz test2「水」自动标注评测\n")
     md.append(f"- 项目：`{args.project_id}`")
     md.append(f"- 官方标注：`{gt_dir}`（值 {WATER_GT_VALUE} = water）")
     md.append(f"- 图片：{summary['images_evaluated']}/{summary['images_total']} 张（缺 GT {summary['images_missing_gt']}）")

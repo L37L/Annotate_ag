@@ -17,7 +17,6 @@ YOLO 数据集**。
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 from pathlib import Path
@@ -187,15 +186,12 @@ def main() -> int:
     check("有图片带上了标注", len(annotated) > 0,
           f"{len(annotated)}/{len(images)} 张有标注")
 
-    total_ann = 0
-    masks_ok = 0
     if annotated:
         iid = annotated[0]["id"]
         r = cli.get(f"{args.api}/api/images/{iid}/annotations")
         data = r.json()
         anns = data["annotations"]
         masks = data["masks"]
-        total_ann = len(anns)
         check("GET /images/{id}/annotations", len(anns) > 0, f"{len(anns)} 条")
         if anns:
             a = anns[0]
@@ -211,7 +207,6 @@ def main() -> int:
             check("多边形已提取", len(a.get("polygon_json") or []) >= 3,
                   f"{len(a.get('polygon_json') or [])} 个顶点")
             check("mask RLE 已存储", len(masks) > 0, f"{len(masks)} 个 mask")
-            masks_ok = len(masks)
 
     # ---------------------------------------------------------------- #
     print("\n[6] 导出 YOLO（train/val/test 划分）")

@@ -386,6 +386,13 @@ code, pre, kbd {
   box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.08);
 }
 .canvas-legend-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.canvas-legend-name-editable { pointer-events: auto; cursor: text; border-radius: 3px; }
+.canvas-legend-name-editable:hover { background: rgba(37, 99, 235, 0.08); }
+.canvas-legend-input {
+  flex: 1 1 auto; min-width: 0; pointer-events: auto;
+  font: inherit; font-size: 11px; padding: 0 3px;
+  border: 1px solid #2563eb; border-radius: 3px; background: #fff; color: var(--text);
+}
 .canvas-legend-count { color: var(--text-dim); font-size: 10px; flex: 0 0 auto; }
 
 /* ---------------- 侧栏面板 ---------------- */
@@ -691,6 +698,9 @@ code, pre, kbd {
 
 .export-layout { display: grid; grid-template-columns: 400px 1fr; gap: 20px; align-items: start; }
 .export-options { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+.export-class-names { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.export-class-name-row { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(120px, 1.2fr); align-items: center; gap: 8px; }
+.export-class-name-row input { width: 100%; }
 .export-options .field label:first-child { font-size: 12px; font-weight: 600; color: var(--text-dim); }
 .option-list { display: flex; flex-direction: column; gap: 4px; }
 .option-list.inline { flex-direction: row; flex-wrap: wrap; }

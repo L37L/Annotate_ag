@@ -428,11 +428,6 @@ def get_provider(name: str | None = None) -> LLMProvider:
     return provider
 
 
-def reset_providers() -> None:
-    """测试用：清掉缓存的 provider（改了配置后强制重建）。"""
-    _PROVIDERS.clear()
-
-
 def tool_schema(
     name: str,
     description: str,

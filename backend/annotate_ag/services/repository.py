@@ -12,11 +12,9 @@ import logging
 import os
 import threading
 import uuid
-from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from .. import db
-from ..utils import rle as rle_utils
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +167,86 @@ def delete_class(class_id: int) -> bool:
     with db.transaction() as conn:
         cur = conn.execute("DELETE FROM class_label WHERE id = ?", (class_id,))
         return cur.rowcount > 0
+
+
+def update_class(class_id: int, *, name: str | None = None,
+                 name_en: str | None = None,
+                 color: str | None = None,
+                 synonyms: Sequence[str] | None = None) -> dict[str, Any]:
+    """修改类别属性；改名会同步到未完成任务，并把旧名留作同义词。
+
+    旧名进 synonyms 是兼容「worker 已经按旧 spec 在跑」的关键：
+    结果回传时带的 class_name 还是旧名，`find_or_create_class` 会通过
+    同义词命中同一行，不会新建一个重复类别。
+    """
+    row = get_class(class_id)
+    if row is None:
+        raise ValueError(f"类别不存在：{class_id}")
+    project_id = str(row["project_id"])
+    old_name = str(row["name"])
+    values: dict[str, Any] = {}
+
+    if name is not None:
+        new_name = str(name).strip()
+        if not new_name:
+            raise ValueError("类别名不能为空")
+        if new_name != old_name:
+            for other in list_classes(project_id):
+                if int(other["id"]) != int(class_id) and str(other["name"]) == new_name:
+                    raise ValueError(f"项目里已经有类别「{new_name}」")
+            values["name"] = new_name
+            syn = [str(s) for s in (row.get("synonyms_json") or []) if str(s).strip()]
+            if old_name not in syn:
+                syn.append(old_name)
+            values["synonyms_json"] = json.dumps(syn, ensure_ascii=False)
+
+    if name_en is not None:
+        values["name_en"] = str(name_en).strip()
+    if color is not None:
+        values["color"] = str(color).strip()
+    if synonyms is not None:
+        syn = [str(s).strip() for s in synonyms if str(s).strip()]
+        if values.get("name") and old_name not in syn:
+            syn.append(old_name)
+        values["synonyms_json"] = json.dumps(syn, ensure_ascii=False)
+
+    if values:
+        db.update("class_label", values, "id = ?", (int(class_id),))
+        if "name" in values:
+            rename_class_in_open_tasks(project_id, old_name, str(values["name"]))
+    return get_class(class_id)  # type: ignore[return-value]
+
+
+def rename_class_in_open_tasks(project_id: str, old_name: str, new_name: str) -> int:
+    """把尚未完成任务的 spec_json 里的旧类别名改成新名。
+
+    已完成任务保留历史原样；running 任务可能已被 worker 取走 spec，
+    但结果映射靠 synonyms 仍会落到改名后的类别。
+    """
+    changed = 0
+    rows = db.query_all(
+        "SELECT id, spec_json FROM task "
+        "WHERE project_id = ? AND state IN ('pending', 'running')",
+        (project_id,),
+    )
+    for row in rows:
+        try:
+            spec = json.loads(row["spec_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        hit = False
+        for cls in spec.get("classes") or []:
+            if str(cls.get("name") or "") == old_name:
+                cls["name"] = new_name
+                hit = True
+        if not hit:
+            continue
+        db.update(
+            "task", {"spec_json": json.dumps(spec, ensure_ascii=False)},
+            "id = ?", (row["id"],),
+        )
+        changed += 1
+    return changed
 
 
 def find_or_create_class(project_id: str, name: str, name_en: str = "") -> dict[str, Any]:
@@ -364,10 +442,6 @@ def set_image_thumbnails(items: Sequence[tuple[int, str]]) -> None:
             "UPDATE image SET thumb_path = ? WHERE id = ?",
             [(str(path), int(image_id)) for image_id, path in items],
         )
-
-
-def set_image_sha1(image_id: int, sha1: str) -> None:
-    db.update("image", {"sha1": sha1}, "id = ?", (image_id,))
 
 
 def set_image_split(image_id: int, split: str) -> None:
@@ -617,11 +691,6 @@ def restore_annotation(annotation_id: int) -> bool:
                      "id = ?", (annotation_id,)) > 0
 
 
-def delete_annotations_for_image(image_id: int) -> int:
-    return db.update("annotation", {"deleted_at": db.now(), "updated_at": db.now()},
-                     "image_id = ? AND deleted_at IS NULL", (image_id,))
-
-
 def _norm_bbox(value: Sequence[float]) -> tuple[float, ...]:
     return tuple(round(float(v), 3) for v in value[:4])
 
@@ -856,24 +925,6 @@ def write_masks(project_id: str, image_id: int, masks: Sequence[dict]) -> str:
         )
         os.replace(tmp, path)
     return str(path)
-
-
-def append_mask(project_id: str, image_id: int, mask_rle: dict) -> int:
-    """追加一个 mask，返回它的下标（写进 annotation.mask_index）。"""
-    with locked_masks(project_id, image_id):
-        masks = read_masks(project_id, image_id)
-        masks.append(mask_rle)
-        write_masks(project_id, image_id, masks)
-        return len(masks) - 1
-
-
-def load_annotation_masks(project_id: str, image_id: int,
-                          annotations: Sequence[dict[str, Any]]) -> None:
-    """给标注对象挂上 rle 字段（就地修改），供导出使用。"""
-    masks = read_masks(project_id, image_id)
-    for ann in annotations:
-        idx = int(ann.get("mask_index", -1))
-        ann["rle"] = masks[idx] if 0 <= idx < len(masks) else None
 
 
 # --------------------------------------------------------------------------- #
@@ -1652,13 +1703,6 @@ def message_chars_after(session_id: str, after_id: int = 0) -> int:
         "SELECT COALESCE(SUM(LENGTH(content) + LENGTH(tool_calls_json)), 0) "
         "FROM agent_message WHERE session_id = ? AND id > ?",
         (session_id, after_id), default=0,
-    ))
-
-
-def latest_message_id(session_id: str) -> int:
-    return int(db.query_scalar(
-        "SELECT COALESCE(MAX(id), 0) FROM agent_message WHERE session_id = ?",
-        (session_id,), default=0,
     ))
 
 

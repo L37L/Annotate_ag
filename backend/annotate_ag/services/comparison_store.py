@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 from .. import db
 
@@ -31,13 +31,6 @@ def create_comparison(project_id: str, *, import_id: str | None, name: str,
 def get_comparison(comparison_id: str) -> dict[str, Any] | None:
     return db.row_to_dict(
         db.query_one("SELECT * FROM comparison WHERE id = ?", (comparison_id,)),
-        json_fields=["class_ids_json", "stats_json"],
-    )
-
-
-def get_comparison_by_task(task_id: str) -> dict[str, Any] | None:
-    return db.row_to_dict(
-        db.query_one("SELECT * FROM comparison WHERE task_id = ?", (task_id,)),
         json_fields=["class_ids_json", "stats_json"],
     )
 
@@ -181,14 +174,6 @@ def get_item(item_id: int) -> dict[str, Any] | None:
         db.query_one("SELECT * FROM comparison_item WHERE id = ?", (item_id,)),
         json_fields=["baseline_bbox_json", "baseline_polygon_json"],
     )
-
-
-def update_item(item_id: int, **fields: Any) -> bool:
-    allowed = {"state", "resolved_annotation_id", "resolved_at"}
-    values = {k: v for k, v in fields.items() if k in allowed}
-    if not values:
-        return False
-    return db.update("comparison_item", values, "id = ?", (item_id,)) > 0
 
 
 def reset_stuck_items(comparison_id: str) -> int:

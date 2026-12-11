@@ -73,7 +73,7 @@ def test_null_memory_is_noop():
     assert mem.add("x", user_id="u") == []
     assert mem.search("x", user_id="u") == []
     assert mem.get_all(user_id="u") == []
-    assert mem.delete("1") is False
+    assert mem.delete("1", user_id="u") is False
     assert mem.reset(user_id="u") is False
 
 

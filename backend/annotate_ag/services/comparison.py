@@ -21,7 +21,7 @@ from ..utils import polygons as poly_utils
 from ..utils import rle as rle_utils
 from . import comparison_store, import_store, repository as repo, storage
 from . import quality
-from .tasks import TaskError, create_annotation_task, task_status
+from .tasks import TaskError, create_annotation_task
 
 logger = logging.getLogger(__name__)
 

@@ -144,9 +144,3 @@ export function cancelPrefetch(src: string | null | undefined): void {
   queued.delete(src)
 }
 
-/** 清空缓存（切换项目时可用，避免把上个项目的图留在内存里）。 */
-export function clearImageCache(): void {
-  cache.clear()
-  prefetchQueue.length = 0
-  queued.clear()
-}

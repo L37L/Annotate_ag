@@ -177,6 +177,15 @@ export const api = {
     request<{ classes: ClassLabel[] }>(`/api/projects/${projectId}/classes`),
   addClass: (projectId: string, body: { name: string; name_en?: string; color?: string }) =>
     post<{ class: ClassLabel }>(`/api/projects/${projectId}/classes`, body),
+  updateClass: (
+    projectId: string,
+    classId: number,
+    body: { name?: string; name_en?: string; color?: string; synonyms?: string[] },
+  ) =>
+    request<{ class: ClassLabel }>(`/api/projects/${projectId}/classes/${classId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
   deleteClass: (classId: number) => del<{ ok: boolean }>(`/api/classes/${classId}`),
 
   // ---------------- 图片 ----------------
@@ -317,11 +326,23 @@ export const api = {
     ),
 
   // ---------------- 导出 ----------------
-  previewExport: (projectId: string, body: { export: ExportSpecPayload; only_verified?: boolean; image_ids?: number[] }) =>
-    post<ExportPreview>(`/api/projects/${projectId}/export/preview`, body),
+  previewExport: (
+    projectId: string,
+    body: {
+      export: ExportSpecPayload
+      only_verified?: boolean
+      image_ids?: number[]
+      class_names?: Record<number, string>
+    },
+  ) => post<ExportPreview>(`/api/projects/${projectId}/export/preview`, body),
   runExport: (
     projectId: string,
-    body: { export: ExportSpecPayload; output_name?: string; image_ids?: number[] },
+    body: {
+      export: ExportSpecPayload
+      output_name?: string
+      image_ids?: number[]
+      class_names?: Record<number, string>
+    },
     idempotencyKey?: string,
   ) =>
     request<ExportResult>(`/api/projects/${projectId}/export`, {

@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.2.11（2026-12-11）
+> 版本：0.2.12（2026-12-11）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -442,6 +442,10 @@ run（每步改动前后）
 | 文本路径只编码、不提前 grounding | `Sam3Processor.set_text_prompt` 内部会跑一次 `_forward_grounding`，适配器随后再跑一次拿 presence，第一次结果被覆盖；改为 `_encode_text`（只跑 `forward_text`）+ `_grounding`，每次标注只 grounding 一次。自实现失败时先设阈值、再直接调库的 `_forward_grounding`（文本特征已编码好，不重复编码），回退再失败则向上抛（OOM 不能被吞成「成功但 0 检出」） | 依赖上游 `backbone.forward_text` 与 `_forward_grounding` 接口；回退路径只重跑 grounding（仅异常时） |
 | 多类别计划走独立 `classes` 数组 | `create_task` 支持单类 `prompt/class_name` 与多类 `classes` 二选一；每个类别都必须有 probe，开分块时每类都要有 `compare_tiling`；`ClassSpec` 可选 `confidence`/`nms_*`，`None` 继承 `MethodSpec`，worker 按类解析并传给 `annotate_image`（含同义词兜底）；未显式给 confidence 时用该类 probe 建议，`method.confidence` 写各类最小值仅作兼容；复核校准逐类写入 `classes[].review`，复核分按类计算后取最大值合并、计数求和，spec 仍是一个 job 多类、每条 detection 带 `class_name` | 逐类阈值让不同分数分布的类别各用各的松紧；旧任务无逐类字段时自动回退；tiling/precision 仍为任务级，对比任务不在本次范围 |
 | 多类别 tiling 按 tile 复用编码 | `annotate_image` 的 tiling 分支把 `cache_key` 扩成 `#tile{x0}_{y0}_{x1}_{y1}` 传给 `adapter.annotate`；同一张图的多类任务首类编码每个 tile，后续类别命中 LRU | 默认 `feature_cache_size: 12` 覆盖 2×2/3×3；4×4+ 会 LRU 抖动 |
+| 幂等占坑可回收 | `begin()` 用 `BEGIN IMMEDIATE` 完成「TTL 清理 → 回读 running → 超过 `agent.confirm_stale_seconds` 删除并重占」；删除条件带 `updated_at`，避免误删并发重建的活记录 | 只回收 running，`done` 仍原样重放；stale=0 可关闭回收 |
+| 会话预算与工具 deadline 分层 | 会话层累计 token/工具数/墙钟，超限停止并补齐未执行 tool_call；工具层每次调用设置 `ToolContext.deadline`，probe/export/VLM 在图片/条目之间检查；单次 HTTP 另有 connect/read 超时 | 不杀线程（Python 线程无法安全终止）；单次 VLM/HTTP 由 client timeout 兜底；补历史保证下一次模型请求合法 |
+| 记忆写入与删除都带边界 | 失败回合（`out.error` 非空/失败前缀）不写 Mem0；删除前 `get_all(user_id)` 校验 id 归属；`reset` 逐条删指定 user，不用 Mem0 全局 reset | `get_all` 有 1000 条上限；更老记忆会拒绝删除，可先提高上限或分页 |
+| 类别改名以 synonyms 兼容在跑任务 | `update_class` 改 `class_label.name`，把旧名追加进 `synonyms_json`，并同步 pending/running 任务的 `spec_json`；worker 旧 `class_name` 经 `find_or_create_class` 的同义词匹配回到同一行 | 已完成任务保留原 spec/历史；导出名覆盖只在 `ExportIn.class_names`，不回写项目 |
 
 ---
 

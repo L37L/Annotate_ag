@@ -19,6 +19,7 @@ import contextlib
 import json
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -125,6 +126,8 @@ class LoopResult:
     tool_trace: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, int] = field(default_factory=dict)
     error: str = ""
+    # 预算耗尽时的原因：tokens / tool_calls / seconds；正常结束为空
+    stop_reason: str = ""
 
 
 def _row_value(row: Any, key: str, default: Any = None) -> Any:
@@ -171,7 +174,7 @@ class AgentLoop:
         # 先召回长期记忆再跑：它会被拼进系统提示词
         self._memory_hits = self._recall(user_message)
         result = self._run()
-        self._remember(user_message, result.reply)
+        self._remember(user_message, result.reply, error=result.error)
         # 旧消息异步压缩，不阻塞回复；失败也只是下轮再试。
         session_summary.maybe_schedule(self.session_id)
         return result
@@ -255,7 +258,7 @@ class AgentLoop:
             memory_query = "用户拒绝了这次标注计划"
         self._memory_hits = self._recall(memory_query)
         result = self._run()
-        self._remember(memory_query, result.reply)
+        self._remember(memory_query, result.reply, error=result.error)
         session_summary.maybe_schedule(self.session_id)
         return result
 
@@ -309,11 +312,18 @@ class AgentLoop:
             logger.warning("长期记忆召回失败（忽略）", exc_info=True)
             return []
 
-    def _remember(self, user_text: str, assistant_text: str) -> None:
-        """把本轮对话写入 Mem0（默认后台线程，不拖慢回复）。"""
+    def _remember(self, user_text: str, assistant_text: str, *,
+                  error: str = "") -> None:
+        """把本轮对话写入 Mem0（默认后台线程，不拖慢回复）。
+
+        模型调用失败的那一轮不写记忆：错误文案不是可复用的事实，
+        写进去只会污染后续召回。
+        """
+        if error:
+            return
         if not user_text.strip() or not assistant_text.strip():
             return
-        if assistant_text.startswith("（没有产生回复）"):
+        if assistant_text.startswith(("（没有产生回复）", "（模型调用失败：")):
             return
         try:
             memory = self._memory_backend()
@@ -370,6 +380,9 @@ class AgentLoop:
 
         out = LoopResult()
         messages = self._build_messages()
+        max_tokens, max_tool_calls, max_seconds = _budget_limits()
+        started = time.monotonic()
+        tool_calls_used = 0
         # 记住最近一次探测生成的拼图。它只存在于工具结果里（给模型的是数字、
         # 给人看的是拼图），而确认卡片必须把它带出去——「让人扫一眼拼图判断
         # 提示词对不对」正是这套设计里模型看不见图时的补偿机制。
@@ -379,6 +392,10 @@ class AgentLoop:
         for round_index in range(MAX_TOOL_ROUNDS):
             if cancel.is_set():
                 out.reply = "已停止。"
+                break
+            if max_seconds and time.monotonic() - started >= max_seconds:
+                out.stop_reason = "seconds"
+                out.reply = _budget_reply("墙钟时间")
                 break
             try:
                 resp = provider.chat(messages, tools=tools)
@@ -411,13 +428,44 @@ class AgentLoop:
                 out.reply = resp.content
                 break
 
+            # 模型已经给出最终回复时不受 token 预算影响；只有还要继续调工具才拦截，
+            # 否则用户会看不到已经生成好的答案。
+            if max_tokens and _usage_tokens(out.usage) >= max_tokens:
+                _fill_unexecuted(
+                    self.session_id, messages, resp.tool_calls, set(),
+                    BUDGET_TOOL_ERROR["tokens"],
+                )
+                out.stop_reason = "tokens"
+                out.reply = _budget_reply("token 用量")
+                break
+
             # 顺序执行工具（不假设模型支持并行工具调用，顺序最稳）
             paused = False
+            budget_stopped = False
             executed: set[str] = set()
             for tc in resp.tool_calls:
                 if cancel.is_set():
                     break
+                if max_tool_calls and tool_calls_used >= max_tool_calls:
+                    _fill_unexecuted(
+                        self.session_id, messages, resp.tool_calls, executed,
+                        BUDGET_TOOL_ERROR["tool_calls"],
+                    )
+                    out.stop_reason = "tool_calls"
+                    out.reply = _budget_reply("工具调用次数")
+                    budget_stopped = True
+                    break
+                if max_seconds and time.monotonic() - started >= max_seconds:
+                    _fill_unexecuted(
+                        self.session_id, messages, resp.tool_calls, executed,
+                        BUDGET_TOOL_ERROR["seconds"],
+                    )
+                    out.stop_reason = "seconds"
+                    out.reply = _budget_reply("墙钟时间")
+                    budget_stopped = True
+                    break
                 result = registry.execute(tc.name, tc.arguments)
+                tool_calls_used += 1
                 executed.add(tc.id)
                 out.tool_trace.append({"tool": tc.name, "arguments": tc.arguments,
                                        "result_ok": result.get("ok", True)})
@@ -479,22 +527,16 @@ class AgentLoop:
                 db.emit_event("agent_tool", {"tool": tc.name, "ok": result.get("ok", True)},
                               session_id=self.session_id)
 
+            if budget_stopped:
+                # 已由上面的预算分支补齐未执行的 tool_call 并写好停止原因
+                break
+
             if cancel.is_set() and not paused:
                 # 补齐未执行的 tool_call，保证下次发给模型的历史是完整的
-                for tc in resp.tool_calls:
-                    if tc.id in executed:
-                        continue
-                    skipped = json.dumps(
-                        {"ok": False, "error": "用户已停止本次操作"},
-                        ensure_ascii=False,
-                    )
-                    repo.append_message(
-                        self.session_id, "tool", content=skipped,
-                        tool_call_id=tc.id, name=tc.name,
-                    )
-                    messages.append({
-                        "role": "tool", "tool_call_id": tc.id, "content": skipped,
-                    })
+                _fill_unexecuted(
+                    self.session_id, messages, resp.tool_calls, executed,
+                    "用户已停止本次操作",
+                )
                 out.reply = "已停止。"
                 break
 
@@ -874,6 +916,58 @@ def _interrupted_tool_result(name: str) -> dict[str, Any]:
         ),
         "hint": hints.get(name, "需要时重新调用该工具。"),
     }
+
+
+BUDGET_TOOL_ERROR = {
+    "tokens": "本轮预算用尽（token 用量）：该工具未执行",
+    "tool_calls": "本轮预算用尽（工具调用次数）：该工具未执行",
+    "seconds": "本轮预算用尽（墙钟时间）：该工具未执行",
+}
+
+
+def _budget_limits() -> tuple[int, int, float]:
+    """读取单轮会话预算；0/缺失表示不限制。"""
+    cfg = get_config()
+
+    def _num(key: str, default: float) -> float:
+        try:
+            return max(0.0, float(cfg.get(key, default)))
+        except (TypeError, ValueError):
+            return default
+
+    return (
+        int(_num("agent.max_tokens", 120000)),
+        int(_num("agent.max_tool_calls", 40)),
+        _num("agent.max_seconds", 900),
+    )
+
+
+def _usage_tokens(usage: dict[str, int]) -> int:
+    """只累计 prompt+completion；缓存命中字段是 prompt_tokens 的子集，不能重复加。"""
+    return int(usage.get("prompt_tokens", 0) or 0) + int(
+        usage.get("completion_tokens", 0) or 0
+    )
+
+
+def _budget_reply(label: str) -> str:
+    return f"本轮预算用尽（{label}）。可以把需求拆小后继续。"
+
+
+def _fill_unexecuted(session_id: str, messages: list[dict[str, Any]],
+                     tool_calls: list[Any], executed: set[str],
+                     error: str) -> None:
+    """给未执行的 tool_call 补上结构化结果，保证下一轮历史合法。"""
+    for tc in tool_calls:
+        if tc.id in executed:
+            continue
+        skipped = json.dumps({"ok": False, "error": error}, ensure_ascii=False)
+        repo.append_message(
+            session_id, "tool", content=skipped,
+            tool_call_id=tc.id, name=tc.name,
+        )
+        messages.append({
+            "role": "tool", "tool_call_id": tc.id, "content": skipped,
+        })
 
 
 def _merge_usage(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:

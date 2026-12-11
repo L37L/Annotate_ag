@@ -71,10 +71,26 @@ class ToolContext:
     # 最近一次 probe 统计，按 (prompt, tiling) 缓存；create_task 用它自动
     # 生成复核校准值，避免让 LLM 手抄数字。
     probe_cache: dict[tuple[str, bool], dict[str, Any]] = field(default_factory=dict)
+    # 本次工具调用的整体 deadline（time.monotonic 口径）；None=不限制。
+    # 长循环（probe/export/VLM）在每一步之间检查，不杀线程。
+    deadline: float | None = None
 
     @property
     def worker_base(self) -> str:
         return str(get_config().get("worker.internal_base", "http://127.0.0.1:9101"))
+
+    def remaining(self) -> float | None:
+        if self.deadline is None:
+            return None
+        return max(0.0, self.deadline - time.monotonic())
+
+    def check_deadline(self) -> None:
+        """到点就抛结构化工具错误，让会话能继续而不是一直挂着。"""
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise ToolError(
+                "工具执行超过整体时限（agent.tool_deadline_seconds），已停止。"
+                "可以缩小范围（更少图片/更小批量）后重试。"
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -717,20 +733,30 @@ class ToolRegistry:
         if impl is None:
             return {"ok": False, "error": f"未知工具 {name!r}",
                     "available": sorted(self._impl)}
+        # 每次工具调用都有自己的整体 deadline；长任务在内部循环里主动检查。
         try:
-            result = impl(**arguments)
-            if isinstance(result, dict) and "ok" not in result:
-                result["ok"] = True
-            return result
-        except ToolError as exc:
-            return {"ok": False, "error": str(exc)}
-        except TypeError as exc:
-            # 参数不匹配是最常见的失败（LLM 少给/多给了字段）
-            return {"ok": False, "error": f"参数不匹配：{exc}",
-                    "hint": "请检查必填字段是否齐全"}
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("工具 %s 执行异常", name)
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            limit = float(get_config().get("agent.tool_deadline_seconds", 900) or 0)
+        except (TypeError, ValueError):
+            limit = 900.0
+        previous = self.ctx.deadline
+        self.ctx.deadline = time.monotonic() + limit if limit > 0 else None
+        try:
+            try:
+                result = impl(**arguments)
+                if isinstance(result, dict) and "ok" not in result:
+                    result["ok"] = True
+                return result
+            except ToolError as exc:
+                return {"ok": False, "error": str(exc)}
+            except TypeError as exc:
+                # 参数不匹配是最常见的失败（LLM 少给/多给了字段）
+                return {"ok": False, "error": f"参数不匹配：{exc}",
+                        "hint": "请检查必填字段是否齐全"}
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("工具 %s 执行异常", name)
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            self.ctx.deadline = previous
 
     # ------------------------------------------------------------------ #
     # 查询类
@@ -1131,10 +1157,24 @@ class ToolRegistry:
         box_mins: list[float] = []
         errors: list[str] = []
 
-        with httpx.Client(timeout=300.0) as cli:
+        try:
+            connect_timeout = float(
+                get_config().get("agent.tool_http_connect_timeout_seconds", 10)
+            )
+            read_timeout = float(
+                get_config().get("agent.tool_http_read_timeout_seconds", 300)
+            )
+        except (TypeError, ValueError):
+            connect_timeout, read_timeout = 10.0, 300.0
+        timeout = httpx.Timeout(
+            connect=connect_timeout, read=read_timeout,
+            write=read_timeout, pool=connect_timeout,
+        )
+        with httpx.Client(timeout=timeout) as cli:
             for ref in sampled:
                 if self.ctx.cancel_event is not None and self.ctx.cancel_event.is_set():
                     raise ToolError("用户已停止本次操作")
+                self.ctx.check_deadline()
                 try:
                     resp = cli.post(f"{self.ctx.worker_base}/annotate", json={
                         "image_path": str(ref.abs_path),
@@ -1192,6 +1232,14 @@ class ToolRegistry:
                         "mask": _decode_mask(masks[mi]) if 0 <= mi < len(masks) else None,
                     })
                 sheet_items.append((str(ref.abs_path), viz or None))
+
+        if errors and not per_image:
+            # 一张都没跑通：多半是 worker 没起/地址不对/整体超时。
+            # 返回结构化错误，让模型告诉用户或改用其它工具，别让会话空转。
+            raise ToolError(
+                f"worker 不可达或全部请求失败（{self.ctx.worker_base}）："
+                f"{errors[0]}（共 {len(errors)} 张失败）"
+            )
 
         # 用常开的 embedding 给每条检出打「裁剪-提示词」相似度，并相对
         # 「背景/其他物体/空场景」算 margin。视觉服务没启动时静默跳过。
@@ -1774,13 +1822,20 @@ class ToolRegistry:
             ), "")
             if not tid:
                 raise ToolError("当前项目没有已完成的任务，无法做 VLM 抽查")
+        self.ctx.check_deadline()
         res = vlm_review.review_task_vlm(
             tid, force=bool(force),
             max_detections=max_detections,
             max_zero_images=max_zero_images,
+            deadline=self.ctx.deadline,
         )
         if res.get("error"):
             raise ToolError(str(res["error"]))
+        if res.get("stopped") == "deadline":
+            res["note"] = (
+                "VLM 抽查到达工具整体时限，已返回完成的部分；"
+                "可以缩小抽查数量后再次调用。"
+            )
         return res
 
     def _list_annotations(self, class_name: str = "",
@@ -2293,6 +2348,7 @@ class ToolRegistry:
                         only_verified: bool = False) -> dict[str, Any]:
         # 导出是有副作用的动作，但产物在 data/exports 下、可重复执行，
         # 所以这里直接做，不需要额外的人工确认环节。
+        self.ctx.check_deadline()
         from ..api.exports import _build_snapshot  # 复用同一套快照逻辑
         from ..services.exporters import (
             ExportOptions,
@@ -2300,13 +2356,6 @@ class ToolRegistry:
         )
         from ..services.exporters.split import SplitOptions, assign_splits
 
-        spec = {
-            "format": format,
-            "split_mode": split_mode,
-            "ratios": ratios or [0.8, 0.1, 0.1],
-            "only_verified": only_verified,
-            "image_mode": "symlink",
-        }
         include_empty = not only_verified
         images, classes = _build_snapshot(
             self.ctx.project_id, None, only_verified, include_empty
@@ -2336,6 +2385,7 @@ class ToolRegistry:
             options=ExportOptions(
                 fmt=format, split=split_opts, image_mode="symlink",
                 only_verified=only_verified, include_empty=include_empty,
+                should_stop=self.ctx.check_deadline,
             ),
         )
         payload = result.to_dict()

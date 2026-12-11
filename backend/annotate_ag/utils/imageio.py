@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 if TYPE_CHECKING:
-    from ..services.storage import ImageRef
+    pass
 
 # 网格里框的颜色（与前端保持一致）
 BOX_COLOR = (255, 64, 64, 255)
@@ -121,10 +121,6 @@ def image_size(path: str | Path) -> tuple[int, int]:
     return int(width), int(height)
 
 
-def is_image_file(path: str | Path, extensions: Sequence[str]) -> bool:
-    return Path(path).suffix.lower() in {e.lower() for e in extensions}
-
-
 # --------------------------------------------------------------------------- #
 # 缩略图 / 金字塔
 # --------------------------------------------------------------------------- #
@@ -173,32 +169,6 @@ def make_thumbnail(
     save_kwargs = {"quality": 82, "method": 4} if fmt.upper() == "WEBP" else {}
     im.save(dst, format=fmt, **save_kwargs)
     return im.width, im.height
-
-
-def make_pyramid(
-    src: str | Path, out_dir: str | Path, levels: Sequence[float] = (1.0, 0.5, 0.25),
-    fmt: str = "WEBP", quality: int = 88,
-) -> list[str]:
-    """为大图生成缩放金字塔，前端按当前缩放级别选层绘制，8K 图也能流畅拖拽。
-
-    level 1.0 表示原尺寸（若原图本身就是 web 友好格式，可考虑改用软链接省空间）。
-    """
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    im = load_image_rgb(src)
-    stem = Path(src).stem
-    written: list[str] = []
-
-    for lv in levels:
-        target = (max(1, int(im.width * lv)), max(1, int(im.height * lv)))
-        scaled = im if lv == 1.0 else im.resize(target, Image.LANCZOS)
-        name = f"{stem}_{int(lv * 100)}.{fmt.lower()}"
-        path = out_dir / name
-        save_kwargs = {"quality": quality, "method": 4} if fmt.upper() == "WEBP" else {}
-        scaled.save(path, format=fmt, **save_kwargs)
-        written.append(str(path))
-
-    return written
 
 
 # --------------------------------------------------------------------------- #
@@ -348,8 +318,3 @@ def make_contact_sheet(
     return str(out_path)
 
 
-def contact_sheet_layout(n_images: int, tile: int = 320, cols: int = 4) -> tuple[int, int]:
-    """预估拼图尺寸，供前端预留位置。"""
-    cols = max(1, min(cols, n_images))
-    rows = math.ceil(n_images / cols)
-    return cols * tile, rows * (tile + 18)

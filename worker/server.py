@@ -34,7 +34,6 @@ from fastapi import FastAPI, HTTPException  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 from worker import device as device_utils  # noqa: E402
-from worker.adapters.base import PromptSpec  # noqa: E402
 from worker.ops.annotate_batch import (  # noqa: E402
     annotate_image,
     nms,

@@ -104,7 +104,7 @@ def main() -> int:
         check("未找到时给出了替代方案", bool(r.get("hint")))
 
     # ---------------------------------------------------------------- #
-    print(f"\n[6] probe_prompt（最关键：数字给模型、拼图给人）")
+    print("\n[6] probe_prompt（最关键：数字给模型、拼图给人）")
     r = reg.execute("probe_prompt",
                     {"prompt": args.prompt, "n": args.probe_n, "confidence": 0.35})
     check("调用成功", r.get("ok"), str(r.get("error", ""))[:200])
@@ -125,7 +125,7 @@ def main() -> int:
             check("拼图文件确实存在", p.exists(), str(p))
         print(f"     每图检出：{[p['count'] for p in r.get('per_image', [])]}")
         if r.get("errors"):
-            print(f"     ⚠️ 探测中的错误（前 3 条）：")
+            print("     ⚠️ 探测中的错误（前 3 条）：")
             for e in r["errors"][:3]:
                 print(f"        - {e}")
 
@@ -162,8 +162,8 @@ def main() -> int:
         check("合成图已入库", len(images) >= 3, f"{len(images)} 张")
         cls = repo.find_or_create_class(pid, name="水", name_en="water")
         if len(images) >= 3:
-            a1 = repo.add_annotation(images[0]["id"], cls["id"], [1, 1, 20, 20],
-                                     score=0.9, area=361, source="auto")
+            repo.add_annotation(images[0]["id"], cls["id"], [1, 1, 20, 20],
+                                score=0.9, area=361, source="auto")
             a2 = repo.add_annotation(images[0]["id"], cls["id"], [30, 20, 50, 40],
                                      score=0.4, area=400, source="auto")
             repo.add_annotation(images[1]["id"], cls["id"], [5, 5, 30, 30],

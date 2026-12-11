@@ -10,15 +10,6 @@ export function formatBytes(n: number): string {
   return `${v.toFixed(v < 10 && i > 0 ? 1 : 0)} ${units[i]}`
 }
 
-export function formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return '—'
-  if (seconds < 60) return `${seconds.toFixed(0)} 秒`
-  const m = Math.floor(seconds / 60)
-  if (m < 60) return `${m} 分 ${Math.round(seconds % 60)} 秒`
-  const h = Math.floor(m / 60)
-  return `${h} 小时 ${m % 60} 分`
-}
-
 export function formatTime(ts: number | null | undefined): string {
   if (!ts) return '—'
   return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false })

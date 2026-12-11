@@ -2,7 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 
 import { api, errorText } from '../api/client'
-import type { ExportPreview, ExportResult, ExportSpecPayload, Project } from '../api/types'
+import type {
+  ClassLabel,
+  ExportPreview,
+  ExportResult,
+  ExportSpecPayload,
+  Project,
+} from '../api/types'
 import { formatBytes, formatTime } from '../utils/format'
 
 const FORMAT_LABEL: Record<string, string> = {
@@ -27,6 +33,9 @@ const DEFAULT: ExportSpecPayload = {
 export default function ExportPage() {
   const { projectId = '' } = useParams()
   const [project, setProject] = useState<Project | null>(null)
+  const [classes, setClasses] = useState<ClassLabel[]>([])
+  // 导出名覆盖：只影响本次产物，不改项目里的类别名
+  const [classNames, setClassNames] = useState<Record<number, string>>({})
   const [spec, setSpec] = useState<ExportSpecPayload>(DEFAULT)
   const [preview, setPreview] = useState<ExportPreview | null>(null)
   const [result, setResult] = useState<ExportResult | null>(null)
@@ -40,14 +49,21 @@ export default function ExportPage() {
 
   useEffect(() => {
     exportKeyRef.current = null
-  }, [spec, outName])
+  }, [spec, outName, classNames])
 
   useEffect(() => {
     void (async () => {
       try {
         const data = await api.getProject(projectId)
         setProject(data.project)
+        setClasses(data.project.classes ?? [])
         setOutName(`${data.project.name}_${spec.format}`)
+        try {
+          const cls = await api.listClasses(projectId)
+          setClasses(cls.classes)
+        } catch {
+          /* 项目详情里通常已经带 classes；拿不到不影响导出 */
+        }
       } catch (e) {
         setError(errorText(e))
       }
@@ -66,14 +82,17 @@ export default function ExportPage() {
   // 而不是导完了才发现 val 里一个目标都没有。
   const refreshPreview = useCallback(async () => {
     try {
-      const p = await api.previewExport(projectId, { export: spec })
+      const p = await api.previewExport(projectId, {
+        export: spec,
+        class_names: classNames,
+      })
       setPreview(p)
       setError('')
     } catch (e) {
       setError(errorText(e))
       setPreview(null)
     }
-  }, [projectId, spec])
+  }, [projectId, spec, classNames])
 
   useEffect(() => {
     const t = window.setTimeout(() => void refreshPreview(), 200)
@@ -120,7 +139,9 @@ export default function ExportPage() {
       )
       exportKeyRef.current = key
       const r = await api.runExport(
-        projectId, { export: spec, output_name: outName }, key,
+        projectId,
+        { export: spec, output_name: outName, class_names: classNames },
+        key,
       )
       exportKeyRef.current = null
       setResult(r)
@@ -154,6 +175,31 @@ export default function ExportPage() {
 
       <div className="export-layout">
         <section className="export-options">
+          {classes.length > 0 && (
+            <div className="field">
+              <label>导出类别名</label>
+              <p className="muted small">
+                只改本次导出的 classes.txt / categories 名称，不改项目里的类别。
+              </p>
+              <div className="export-class-names">
+                {classes.map((c) => (
+                  <label key={c.id} className="export-class-name-row">
+                    <span className="muted small ellipsis" title={c.name}>
+                      项目：{c.name}
+                    </span>
+                    <input
+                      value={classNames[c.id] ?? c.name}
+                      aria-label={`导出类别名 ${c.name}`}
+                      onChange={(e) =>
+                        setClassNames((prev) => ({ ...prev, [c.id]: e.target.value }))
+                      }
+                    />
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="field">
             <label>导出格式</label>
             <div className="option-list">

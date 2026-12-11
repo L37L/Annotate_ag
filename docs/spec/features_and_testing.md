@@ -1,6 +1,6 @@
 # Annotate_ag 功能与测试文档
 
-> 版本：0.2.11（2026-12-11）
+> 版本：0.2.12（2026-12-11）
 > 本文同时回答两个问题：**现在有什么功能**、**怎么验证它没坏**。
 
 ---
@@ -291,6 +291,10 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_plan_policy.py` | probe 驱动的阈值/分块/复核校准纯函数（无类别常量）；大目标分块否决、期望每图均值取最近阈值档 |
 | `test_probe_tools.py` | probe threshold_scan、compare_tiling、recommend_params、create_task 附带 verification.review；协议强制（无 probe/无 compare_tiling 拒绝、缺省用推荐值、偏离给警告）；多类别计划（逐类 probe、重复类名拒绝、混合分块建议关闭、复核校准聚合、逐类 confidence/NMS 写入与任务级继承）；probe_variants 选优与 negatives |
 | `test_class_params.py` | `ClassSpec` 逐类参数回退 method；worker 主调用与同义词兜底都使用逐类值、timings 记录 class_params；`basic_signals_by_class` 单类等价、多类取最大分、逐类灰区/零检出校准 |
+| `test_class_rename.py` | 类别改名同步属性/旧名进 synonyms、重名拒绝、pending 任务 spec 同步、PATCH 跨项目 404、导出 class_names 覆盖 preview 与 classes.txt |
+| `test_agent_budget.py` | token / 工具调用数 / 墙钟预算触发后停止并给 stop_reason；未执行 tool_call 全部补齐；无 usage 不误触发 token 预算 |
+| `test_tool_deadline.py` | worker 不可达时 probe 返回结构化错误；工具整体 deadline 超时；导出 should_stop 在图片之间中断；VLM deadline 返回部分结果并标 stopped |
+| `test_memory_safety.py` | 模型失败回合不写长期记忆；Mem0 delete 校验 user_id，A 项目不能删 B 项目记忆 |
 | `test_tiling_postprocess.py` | 跨 tile seam 合并（相邻 tile 碎片合并、同 tile 不合并、无交集不合并）、`_remap` 记录 tile_box、annotate_image 端到端；多类别 tile cache_key 稳定、无 cache_key 时不缓存 |
 | `test_storage_sampling.py` | 分层抽样覆盖尺寸两端、n 超出池、极小 n、确定性、旧 `sample_refs` 不变 |
 | `test_device_selection.py` | 多卡 auto 选空闲、dtype 回退、exclude、CUDA_VISIBLE_DEVICES 映射、load failover |
@@ -299,7 +303,7 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_review_signals.py` | 零检出门控、相对极小目标、灰区分数、入队阈值、数量异常、同图近重复（同类才计数） |
 | `test_review_clip.py` | clip 补分、复核重算、已处理项不重开、Vision 不可用降级 |
 | `test_agent_comparison.py` | Agent `list_imports` / `create_comparison` 计划、确认后真正建对比任务、类别颜色修复 |
-| `test_reliability.py` | 确认幂等键重放、pending 原子认领、job 最大尝试次数与手动重试归零、中断的 tool_call 自动补结果且不误伤等待确认的卡片 |
+| `test_reliability.py` | 确认幂等键重放、stale running 回收（超时后可重新占坑、未过期仍 409）、pending 原子认领、job 最大尝试次数与手动重试归零、中断的 tool_call 自动补结果且不误伤等待确认的卡片 |
 | `test_session_summary.py` | `list_messages` 返回最近 N 条、摘要按 user 边界切窗、合并旧摘要、失败/空回复保留旧摘要、阈值与限频、同会话并发去重、摘要注入顺序、截止点后 tool_call 成对保留 |
 | `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、v3 会话补摘要字段、拒绝更高版本库 |
 | `test_llm_provider.py` | 本地 provider 无 key 可用、云端强制 key、JSON 模式开关、tool_choice、extra_body、dict 工具参数、缓存用量解析、探测缓存、Mem0 跟随主 provider |
@@ -414,9 +418,11 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | FE-18 | 慢请求可定位 | 响应带 `Server-Timing` / `X-Response-Time-ms`；`perf_probe.py` 对比直连/代理/隧道；图库悬停预取限 2 并发；缩略图预热给前台让路 | ✅（本机直连/Vite 代理：项目列表 82/73ms、图片列表 46/44ms、缩略图 26/13ms、标注 JSON 93/66ms；原图 2.2MB 约 33ms。隧道地址需用 `--tunnel` 实测） |
 | FE-19 | 工具结果拼图不再丢 | `compare_tiling` 的 off/on 拼图嵌在子对象里，前端现在会提取并分别标为「全图/分块」；拼图文件名加入模式与参数摘要，off/on 不再写同一文件；`probe_variants` 展示推荐变体的拼图 | ✅（typecheck/build；`test_compare_tiling_returns_both_modes` 断言两个 URL 不同；旧会话消息重新渲染后可显示拼图） |
 | FE-20 | 计划卡片逐类参数 | 每个类别行可编辑 confidence 与 NMS（留空继承任务级，placeholder 显示继承值）；「用建议」按该 prompt 的 probe 建议填值；全局滑杆在多变类时标为「未单独设置的类别」的默认值；全局与逐类 NMS 都有范围校验 | ✅（typecheck/build；`test_create_task_per_class_confidence_and_nms`、`test_create_task_task_level_nms_inherited`；浏览器待手工验收） |
+| FE-21 | 图例改名 | 工作台图例类别名双击就地编辑（Enter/失焦提交、Esc 取消），调用 `PATCH /projects/{id}/classes/{id}` 全项目同步；旧名进入 synonyms，未完成任务 spec 同步改名 | ✅（typecheck/build；`test_class_rename.py` 5 项；浏览器交互待验收） |
+| FE-22 | 导出类别名 | 导出页按项目类别列出「导出类别名」，默认原名；改动进入 `ExportIn.class_names`，preview 与最终 `classes.txt`/COCO categories 使用输出名，不改项目数据 | ✅（typecheck/build；`test_export_class_names_override_preview_and_files`） |
 
 **结论**：v0.2 核心链路（导入 → 对比 → 逐实例决策 → 复核收尾 → 导出 → 删除批次）
-已被自动化覆盖并通过；当前全量 306 项单测（含回归评测）全部通过，导入对比冒烟 29/29，
+已被自动化覆盖并通过；当前全量 323 项单测（含回归评测）全部通过，导入对比冒烟 29/29，
 前端 typecheck/build 通过，全量测试未出现新增失败。尚未自动化的是浏览器内对比画布的缩放、点选与视觉叠加，
 发布前需按 `smoke_frontend.py` + 手工走一遍导入/对比/决策流程。
 

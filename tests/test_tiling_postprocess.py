@@ -71,7 +71,6 @@ def test_seam_merge_keeps_disjoint_neighbours():
 
 
 def test_remap_records_tile_box():
-    h, w = 40, 60
     det = Detection(bbox=(1, 2, 10, 20), score=0.5,
                     mask=np.ones((20, 10), dtype=bool))
     out = _remap(det, 100, 50, 400, 300, tile_box=(100, 50, 200, 150))

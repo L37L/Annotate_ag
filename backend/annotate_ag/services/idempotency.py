@@ -28,6 +28,7 @@ import json
 import logging
 
 from .. import db
+from ..config import get_config
 
 logger = logging.getLogger(__name__)
 
@@ -35,10 +36,17 @@ logger = logging.getLogger(__name__)
 _TTL_SECONDS = 7 * 24 * 3600
 #: 键长上限，避免异常输入把主键撑爆
 _MAX_KEY_LENGTH = 200
+#: stale 回收最多重试几次占坑（防止与并发的 TTL 清理/重建互相踩）
+_STALE_RETRY = 2
 
 
 def _normalize(key: str) -> str:
     return (key or "").strip()[:_MAX_KEY_LENGTH]
+
+
+def _stale_seconds() -> float:
+    """running 记录超过这么久没有更新，就认为原进程已死，允许重新占坑。"""
+    return float(get_config().get("agent.confirm_stale_seconds", 300) or 0)
 
 
 def begin(key: str, scope: str = "") -> tuple[str, dict | None]:
@@ -54,28 +62,50 @@ def begin(key: str, scope: str = "") -> tuple[str, dict | None]:
         return "new", None
 
     now = db.now()
-    with db.transaction() as conn:
+    stale = _stale_seconds()
+    row = None
+    # 先读后删再占坑：用 BEGIN IMMEDIATE 拿写锁，避免并发请求同时升级写锁。
+    with db.transaction(immediate=True) as conn:
         conn.execute(
             "DELETE FROM idempotency_key WHERE created_at < ?",
             (now - _TTL_SECONDS,),
         )
-        # 用 INSERT OR IGNORE + 回读，把「判断是否已存在」和「占坑」
-        # 合成一条原子路径；并发请求只有一个能拿到 new。
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO idempotency_key "
-            "(key, scope, status, response_json, created_at, updated_at) "
-            "VALUES (?, ?, 'running', '', ?, ?)",
-            (key, scope, now, now),
-        )
-        if cur.rowcount == 1:
-            # 这一行是本次插入的，调用方拥有执行权
-            return "new", None
-        row = conn.execute(
-            "SELECT status, response_json FROM idempotency_key WHERE key = ?",
-            (key,),
-        ).fetchone()
+        for _ in range(_STALE_RETRY):
+            # INSERT OR IGNORE + 回读把「判断是否已存在」和「占坑」合成一条原子路径。
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO idempotency_key "
+                "(key, scope, status, response_json, created_at, updated_at) "
+                "VALUES (?, ?, 'running', '', ?, ?)",
+                (key, scope, now, now),
+            )
+            if cur.rowcount == 1:
+                # 这一行是本次插入的，调用方拥有执行权
+                return "new", None
 
-    if row is None:  # 极端情况下被并发的 TTL 清理删掉，当作新请求
+            row = conn.execute(
+                "SELECT status, response_json, updated_at "
+                "FROM idempotency_key WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                # 极端情况下被并发的 TTL 清理删掉，下轮重试占坑
+                continue
+            if row["status"] != "running":
+                break
+            updated_at = float(row["updated_at"] or 0)
+            if stale <= 0 or now - updated_at <= stale:
+                break
+            # 原进程在 begin/finish 之间崩溃（kill -9、重启）：占坑已过期。
+            # 删除时必须带上 updated_at，避免把一个刚被其他请求重建的活记录删掉。
+            conn.execute(
+                "DELETE FROM idempotency_key WHERE key = ? AND status = 'running' "
+                "AND updated_at = ?",
+                (key, row["updated_at"]),
+            )
+            logger.warning("回收 stale running 幂等记录 key=%s age=%.1fs", key, now - updated_at)
+            row = None
+
+    if row is None:  # 刚回收或记录被并发删除，当作新请求
         return "new", None
     if row["status"] == "done":
         try:

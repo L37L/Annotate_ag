@@ -269,6 +269,23 @@ export default function WorkspacePage() {
     void loadProject()
   }, [loadProject])
 
+  // 图例双击改名：全项目同步（后端 PATCH 会改 class_label 并在未完成任务里替换类别名）
+  const renameClass = useCallback(
+    async (classId: number, name: string) => {
+      try {
+        const data = await api.updateClass(projectId, classId, { name })
+        const apply = (list: ClassLabel[]) =>
+          list.map((c) => (c.id === classId ? data.class : c))
+        setClasses(apply)
+        setClassesInStore(apply(useEditor.getState().classes))
+        setError('')
+      } catch (e) {
+        setError(errorText(e))
+      }
+    },
+    [projectId, setClassesInStore],
+  )
+
   // ---- 图片列表（游标分页）----
   const loadImages = useCallback(
     async (reset: boolean) => {
@@ -610,7 +627,7 @@ export default function WorkspacePage() {
 
         <main className="col-center">
           <ErrorBoundary label="画布">
-            <WorkspaceSplitCanvas />
+            <WorkspaceSplitCanvas onRenameClass={renameClass} />
           </ErrorBoundary>
           {imageId != null && (editorLoading || (editorError && annotationCount === 0)) && (
             <div className={`canvas-status${editorError ? ' err' : ''}`} role="status">

@@ -176,10 +176,3 @@ def get_vision_client(cfg: Config | None = None) -> VisionClient:
         if _VISION is None:
             _VISION = VisionClient(cfg)
         return _VISION
-
-
-def reset_vision_client() -> None:
-    """测试用：下次重新按配置构造。"""
-    global _VISION
-    with _VISION_LOCK:
-        _VISION = None

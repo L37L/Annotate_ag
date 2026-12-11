@@ -184,12 +184,13 @@ def delete_agent_memory(project_id: str, memory_id: str) -> dict:
     if repo.get_project(project_id) is None:
         raise HTTPException(status_code=404, detail="项目不存在")
 
-    from ..services.memory import get_memory
+    from ..services.memory import get_memory, memory_user_id
 
     memory = get_memory()
     if not memory.available:
         return {"ok": False, "error": memory.reason or "长期记忆不可用"}
-    return {"ok": memory.delete(memory_id)}
+    # 只允许删当前项目的记忆：memory_id 是全局 id，不能凭 id 跨项目删除。
+    return {"ok": memory.delete(memory_id, user_id=memory_user_id(project_id))}
 
 
 @router.delete("/projects/{project_id}/agent/memories")
@@ -312,5 +313,6 @@ def _result_payload(session_id: str, result) -> dict:
         "tool_trace": result.tool_trace,
         "usage": result.usage,
         "error": result.error,
+        "stop_reason": getattr(result, "stop_reason", ""),
         "session": repo.get_session(session_id),
     }
