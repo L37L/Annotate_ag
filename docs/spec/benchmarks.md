@@ -1,8 +1,12 @@
 # 固定回归评测（regression v1）
 
-> 版本：1.1（2026-11-26）
+> 版本：1.4（2026-12-11）
 > 目的：给 worker / 模型 / 提示词 / Agent 的每次改动提供**同一套可重复的指标**；
 > 第一次跑纯 SAM3 固定基线，之后每次改动走完整 Agent 多轮对话 + 计划确认。
+
+**目录**：1 指标说明（1.1 新增报告 / 1.2 性能与耗时）· 2 固定回归集 ·
+3 推理耗时拆解 · 4 纯 SAM3 固定基线 · 5 Agent 驱动候选 · 6 运行历史与历史分析 ·
+7 复跑方式 · 8 局限与说明 · 9 非过拟合协议
 
 ---
 
@@ -45,6 +49,18 @@
 复核策略变更后，旧的 `benchmarks/baseline.json` 没有 `review_policy_version`，
 因此 `review_recall` 不参与状态判定，并在报告里写 warning；其他 v1 门禁不变。
 
+### 1.2 性能与耗时指标（2026-12-09）
+
+| 指标 | 口径 | 说明 |
+|---|---|---|
+| 引擎 s/图 | 每个「类别-图片」的 `job.result_json.timings.total` 均值；含 encode/text/grounding/NMS/serialize，不含图片解码与排队 | 模型与后处理本身的成本；共享 GPU 上最稳定的比较口径 |
+| 墙钟 s/图 | `(task.finished_at − task.started_at) / 任务图片数`；含 worker 拉取、I/O、排队 | 端到端吞吐，受共享显卡和队列影响，只做参考 |
+| 阶段键 | `decode_s` 读图、`encode_s` image encoder、`text_s` 纯文本编码（`backbone.forward_text`）、`grounding_s` grounding（每次标注 1 次；2026-12-09 前 `text_s` 还包含一次被丢弃的 grounding）、`postprocess_s` mask→numpy、`nms_s` 去重、`serialize_s` polygon/RLE | 历史表只放 `s/图`；明细在 `metrics.json` 与 `GET /api/tasks/{id}/timing` |
+| `grounding_calls/图` | 每次标注实际执行的 grounding 次数 | 2026-12-09 修复前为 2（`set_text_prompt` 内部 1 次 + 适配器 1 次），修复后为 1；用于发现同类冗余推理 |
+
+历史表的 `s/图` 从 2026-12-09 开始记录；此前的 run 写 `—`（当时没有阶段计时）。
+该指标只做报告，**不参与** improved/regression 状态判定。
+
 ---
 
 ## 2. 固定回归集
@@ -67,7 +83,86 @@
 
 ---
 
-## 3. 纯 SAM3 固定基线（只在第一次跑）
+## 3. 推理耗时拆解（2026-12-09）
+
+工具：`scripts/profile_annotation.py`（直接加载 SAM3，不经过 API/worker）。环境：
+RTX 2080 Ti（sm_75）/ fp16 / 输入 1008 / confidence 0.35 / tiling off / 预热后重复 3 次。
+结果 JSON 在 `data/benchmarks/profile/`。
+
+> 3.1 / 3.2 是**去掉冗余 grounding 之前**的基线（同日上午）；修复后的对比见 3.3。
+
+### 3.1 阶段构成（单位：秒）
+
+| 图片 | prompt | total | encode | text | grounding | postprocess | nms | serialize |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| cityscapes 2048×1024 | car（encoder 命中缓存） | 0.180 | 0.000 | 0.096 | 0.072 | 0.011 | 0.000 | 0.117 |
+| gqyyz 1920×1080 | water | 0.601 | 0.388 | 0.120 | 0.086 | 0.006 | 0.000 | 0.065 |
+| yz_detect 1920×1080 | boat | 0.578 | 0.386 | 0.098 | 0.074 | 0.018 | 0.000 | 0.127 |
+
+- 冷启动时 **image encoder 占 65~67%**，是绝对大头；
+- `text_s` 占 17~20%，其中大部分是上游 `set_text_prompt` 内部的第一次 grounding；
+- 适配器自己的 `grounding_s` 占 13~14%；
+- polygon/RLE 序列化（`serialize_s`）不包含在 `timings.total` 里，单独记录，
+  在城市图里可达 0.12s（与检出的实例数强相关）。
+
+### 3.2 多类别共享 encoder
+
+同一张城市图连续跑 `car`、`vehicle`，第二次起 `encode` 命中 LRU（feature cache），
+`encode_s` 从约 0.39s 降到 0，单图 `total` 从约 0.57s 降到 0.18~0.20s
+（这是修复重复 grounding 前的数字；修复后同一用例为 0.131 / 0.155s，见 3.3）。
+
+`worker/pull.py` 对多类别任务已经启用 `job_cache_key`（同一张图的多个类别共享
+backbone 编码），这条路径的收益最大，应优先于换运行时（ONNX/TensorRT）。
+
+### 3.3 已修复：grounding 曾经跑了两次（2026-12-09）
+
+`grounding_calls/图` 最初是 **2.0**：`Sam3Processor.set_text_prompt` 内部已经执行过
+一次 `_forward_grounding`，适配器随后又调用自己的 `_grounding`（为了拿 presence 分数），
+第一次的结果被覆盖。按拆解，这次冗余约占总耗时的 12~15%。
+
+修复方式：文本路径改为 `_encode_text`（只跑 `backbone.forward_text`）+ 适配器
+`_grounding`，每次标注只执行一次 grounding；自实现失败时回退到库的
+`_forward_grounding`（文本特征已编码好，不重复编码），回退也只跑一次。
+修复前后对比（同一台 2080 Ti / fp16，重复 3 次）：
+
+| 图片 | prompt | 修复前 total | 修复后 total | Δ | 修复前 text | 修复后 text | grounding_calls |
+|---|---|---:|---:|---:|---:|---:|---:|
+| gqyyz 1920×1080 | water | 0.601 | 0.482 | **−19.8%** | 0.120 | 0.021 | 2 → 1 |
+| yz_detect 1920×1080 | boat | 0.578 | 0.512 | **−11.4%** | 0.098 | 0.024 | 2 → 1 |
+| cityscapes 2048×1024 | car（缓存命中） | 0.180 | 0.131 | **−27.2%** | 0.096 | 0.028 | 2 → 1 |
+
+固定抽样 32 张（cityscapes/car、gqyyz/water）验证：修复前后
+`Δpred=0 / Δrecall=0 / Δprecision=0 / Δdup=0`，引擎 s/图 car 0.781→0.730（−6.5%）、
+water 0.615→0.555（−9.7%）。阶段占比随之变化：冷启动时 image encoder 升到
+61~72%，文本编码降到 4%，grounding 约 14%。
+
+### 3.4 多类别任务：逐类检出一致 + encoder/tile 复用（2026-12-10）
+
+8 张 Cityscapes 回归图，car/person，confidence 0.35、precision standard。分别跑两个
+单类任务与一个双类任务，比较逐图逐类检出数和引擎 s/图（`GET /api/tasks/{id}/timing`）。
+
+| 模式 | 单类 car | 单类 person | 双类任务 | 双类 vs 两个单类 | encoder 命中率 |
+|---|---:|---:|---:|---:|---:|
+| tiling 关 | 0.775 | 0.682 | 0.959 | **−34.2%** | 50% |
+| tiling 开（2×2） | 2.237 | 2.138 | 2.827 | **−35.4%** | 50% |
+
+- tiling 关：car 73 条、person 48 条；tiling 开：car 90、person 68。逐图逐类计数
+  与单类任务完全一致（0 差异），结果里没有未知类别。
+- 直接在适配器层做严格比对：8 张图 × 2 类 × tiling 关/开，多类共享 encoder 与
+  单类独立编码的 bbox、score、mask 哈希全部一致（32/32）。
+- 双类任务第二个类别命中第一类留下的编码：非 tiling 每图 1/2 次命中；2×2 tiling
+  每图 4/8 次命中。默认 `feature_cache_size=12` 覆盖 2×2/3×3；4×4+ 会 LRU 抖动。
+- 2×2 tiling 微基准（1536×768）：首类 total 2.242s（encode 1.626s），第二个类别
+  total 0.476s（encode 0，4 个 tile 全部命中）。
+
+> 这是「两个类别的任务」对比「分别跑两个单类任务」；类别越多，节省的重复编码越多。
+> 从 2026-12-11 起 `ClassSpec` 可逐类设置 confidence/NMS（留空继承任务级），
+> worker 在 `job.result_json.timings.class_params` 里记录每个类别的有效值，便于复现；
+> 上述 s/图 数据未使用逐类阈值，仍可作基线。tiling 仍是任务级。
+
+---
+
+## 4. 纯 SAM3 固定基线（只在第一次跑）
 
 - 不经过 Agent：直接 `POST /api/projects/{id}/tasks`，8 个**单类**任务（和 Agent 模式同粒度）。
 - 固定参数：`confidence=0.35`、`tiling=false`、`precision=standard`、
@@ -106,7 +201,7 @@
 
 ---
 
-## 4. Agent 驱动的候选运行
+## 5. Agent 驱动的候选运行
 
 每次改动后（`run` 命令）：
 
@@ -116,7 +211,8 @@
 4. 计划校验只强制「文件夹 + 类别 + 全部图片」，**保留 Agent 决定的 confidence / tiling /
    precision / prompt**；修正前后写入 transcript；
 5. 任务完成后立即算该类指标，8 类汇总后与纯 SAM3 基线比较；
-6. 完整对话、工具调用、最终 spec 存在 `data/benchmarks/<run_id>/agent/<dataset>_<class>.json`。
+6. 读取 `GET /api/tasks/{id}/timing`，把引擎/墙钟 `s/图` 写进 `metrics.json`、报告和历史行；
+7. 完整对话、工具调用、最终 spec 存在 `data/benchmarks/<run_id>/agent/<dataset>_<class>.json`。
 
 **中断续跑**：`run --reuse-project --skip-existing` 复用同名项目里已完成的任务，只把没跑完的
 类别重新走一遍 Agent。复用匹配必须同时比较「类别名」和**图片 id 集合**：gqyyz/water 与
@@ -133,21 +229,22 @@ yz_seg/water 都是 100 张、同一个类别名，只比名称和图片数会�
 
 ---
 
-## 5. 运行历史
+## 6. 运行历史与历史分析
 
 列含义：前 4 列是日期/运行 id/类型/变更；中间 8 列是 8 个类别的实例召回@0.5；
 之后是总召回、像素 micro IoU、零检出率、复核命中率、复核召回率、人工修正率；
-最后是 Agent 计划摘要和状态。类型 `baseline` = 纯 SAM3，`agent` = Agent 驱动。
+再之后是引擎单图耗时（`s/图`，2026-12-09 起记录，旧 run 为 `—`）、
+Agent 计划摘要和状态。类型 `baseline` = 纯 SAM3，`agent` = Agent 驱动。
 
-| 日期 | run_id | 类型 | 变更内容 | car | person | bicycle | traffic sign | gqyyz water | yz_seg water | boat | buoy | 总召回 | 像素 IoU | 零检出率 | 复核命中率 | 复核召回率 | 修正率 | Agent 计划摘要 | 状态 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 2026-11-25 | `20261125-174034_baseline` | baseline | 初始纯 SAM3 固定基线（conf 0.35，无 tiling，standard，8 类） | 0.565 | 0.603 | 0.436 | 0.655 | 0.614 | 0.622 | 1.000 | 0.971 | 0.617 | 0.957 | 0.015 | 0.316 | 0.083 | 0.915 | 纯 SAM3 固定参数 | **baseline** |
-| 2026-11-26 | `20261126-114552_agent` | agent | 首次 Agent 候选：完整 8 类（Agent 自选 tiling/阈值；worker 2080 Ti fp16；修复任务复用误匹配后重跑 yz_seg/water） | 0.559 | 0.641 | 0.480 | 0.733 | 0.614 | 0.622 | 1.000 | 0.986 | 0.651 | 0.958 | 0.004 | 0.632 | 0.211 | 0.932 | cityscapes/car:conf=0.35,tile=on,standard; cityscapes/person:conf=0.35,tile=on,standard; cityscapes/bicycle:conf=0.35,tile=on,standard; cityscapes/traffic sign:conf=0.35,tile=on,standard; gqyyz/water:conf=0.35,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.35,tile=off,standard; yz_detect/buoy:conf=0.35,tile=on,standard | **mixed** |
-| 2026-11-26 | `20261126-184206_agent` | agent | main: probe 阈值扫描/分块对照 + 复核信号校准 + 评测报告增强 | 0.566 | 0.603 | 0.409 | 0.590 | 0.614 | 0.622 | 1.000 | 0.971 | 0.597 | 0.957 | 0.010 | 0.987 | 0.444 | 0.911 | cityscapes/car:conf=0.35,tile=off,standard; cityscapes/person:conf=0.35,tile=off,standard; cityscapes/bicycle:conf=0.45,tile=off,standard; cityscapes/traffic sign:conf=0.45,tile=off,standard; gqyyz/water:conf=0.35,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.45,tile=off,standard; yz_detect/buoy:conf=0.35,tile=off,standard | **regression** |
-| 2026-11-30 | `20261130-212649_agent` | agent | main: 多卡 auto + VLM 抽查（20+5）+ 当前卡/输入缩图修复 | 0.555 | 0.570 | 0.409 | 0.579 | 0.607 | 0.622 | 1.000 | 0.913 | 0.583 | 0.958 | 0.025 | 0.922 | 0.341 | 0.903 | cityscapes/car:conf=0.45,tile=off,standard; cityscapes/person:conf=0.45,tile=off,standard; cityscapes/bicycle:conf=0.45,tile=off,standard; cityscapes/traffic sign:conf=0.45,tile=off,standard; gqyyz/water:conf=0.5,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.45,tile=off,standard; yz_detect/buoy:conf=0.4,tile=off,standard | **regression** |
-| 2026-12-08 | `20261208-120210_agent` | agent | LLM 对比：DeepSeek deepseek-chat（SSH 代理出口）；代码 main@2c76757（按需加载 + 滚动摘要） | 0.545 | 0.553 | 0.427 | 0.625 | 0.614 | 0.622 | 1.000 | 1.000 | 0.594 | 0.958 | 0.021 | 0.980 | 0.285 | 0.905 | cityscapes/car:conf=0.5,tile=off,standard; cityscapes/person:conf=0.5,tile=off,standard; cityscapes/bicycle:conf=0.4,tile=off,standard; cityscapes/traffic sign:conf=0.4,tile=off,standard; gqyyz/water:conf=0.35,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.4,tile=off,standard; yz_detect/buoy:conf=0.3,tile=off,standard | **regression** |
-| 2026-12-08 | `20261208-141326_agent` | agent | LLM 对比：本地 vLLM Qwen3.5-4B（127.0.0.1:8000）；代码 main@2c76757（按需加载 + 滚动摘要） | 0.559 | 0.603 | 0.480 | 0.731 | 0.528 | 0.622 | 1.000 | 0.971 | 0.638 | 0.958 | 0.006 | 1.000 | 0.609 | 0.936 | cityscapes/car:conf=0.35,tile=on,standard; cityscapes/person:conf=0.35,tile=off,standard; cityscapes/bicycle:conf=0.35,tile=on,standard; cityscapes/traffic sign:conf=0.35,tile=on,standard; gqyyz/water:conf=0.35,tile=on,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.35,tile=off,standard; yz_detect/buoy:conf=0.35,tile=off,standard | **mixed** |
-| 2026-12-09 | `20261209-104123_agent` | agent | 规划协议强制 + 分块 seam 合并 + 复核多检信号 + 分层 probe + 变体/负向 margin（2026-12-09） | 0.577 | 0.570 | 0.436 | 0.656 | 0.607 | 0.615 | 1.000 | 0.913 | 0.612 | 0.957 | 0.020 | 0.936 | 0.489 | 0.914 | cityscapes/car:conf=0.3,tile=off,standard; cityscapes/person:conf=0.45,tile=off,standard; cityscapes/bicycle:conf=0.35,tile=off,standard; cityscapes/traffic sign:conf=0.35,tile=off,standard; gqyyz/water:conf=0.5,tile=off,standard; yz_seg/water:conf=0.45,tile=off,standard; yz_detect/boat:conf=0.45,tile=off,standard; yz_detect/buoy:conf=0.4,tile=off,standard | **ok** |
+| 日期 | run_id | 类型 | 变更内容 | car | person | bicycle | traffic sign | gqyyz water | yz_seg water | boat | buoy | 总召回 | 像素 IoU | 零检出率 | 复核命中率 | 复核召回率 | 修正率 | s/图 | Agent 计划摘要 | 状态 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-11-25 | `20261125-174034_baseline` | baseline | 初始纯 SAM3 固定基线（conf 0.35，无 tiling，standard，8 类） | 0.565 | 0.603 | 0.436 | 0.655 | 0.614 | 0.622 | 1.000 | 0.971 | 0.617 | 0.957 | 0.015 | 0.316 | 0.083 | 0.915 | — | 纯 SAM3 固定参数 | **baseline** |
+| 2026-11-26 | `20261126-114552_agent` | agent | 首次 Agent 候选：完整 8 类（Agent 自选 tiling/阈值；worker 2080 Ti fp16；修复任务复用误匹配后重跑 yz_seg/water） | 0.559 | 0.641 | 0.480 | 0.733 | 0.614 | 0.622 | 1.000 | 0.986 | 0.651 | 0.958 | 0.004 | 0.632 | 0.211 | 0.932 | — | cityscapes/car:conf=0.35,tile=on,standard; cityscapes/person:conf=0.35,tile=on,standard; cityscapes/bicycle:conf=0.35,tile=on,standard; cityscapes/traffic sign:conf=0.35,tile=on,standard; gqyyz/water:conf=0.35,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.35,tile=off,standard; yz_detect/buoy:conf=0.35,tile=on,standard | **mixed** |
+| 2026-11-26 | `20261126-184206_agent` | agent | main: probe 阈值扫描/分块对照 + 复核信号校准 + 评测报告增强 | 0.566 | 0.603 | 0.409 | 0.590 | 0.614 | 0.622 | 1.000 | 0.971 | 0.597 | 0.957 | 0.010 | 0.987 | 0.444 | 0.911 | — | cityscapes/car:conf=0.35,tile=off,standard; cityscapes/person:conf=0.35,tile=off,standard; cityscapes/bicycle:conf=0.45,tile=off,standard; cityscapes/traffic sign:conf=0.45,tile=off,standard; gqyyz/water:conf=0.35,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.45,tile=off,standard; yz_detect/buoy:conf=0.35,tile=off,standard | **regression** |
+| 2026-11-30 | `20261130-212649_agent` | agent | main: 多卡 auto + VLM 抽查（20+5）+ 当前卡/输入缩图修复 | 0.555 | 0.570 | 0.409 | 0.579 | 0.607 | 0.622 | 1.000 | 0.913 | 0.583 | 0.958 | 0.025 | 0.922 | 0.341 | 0.903 | — | cityscapes/car:conf=0.45,tile=off,standard; cityscapes/person:conf=0.45,tile=off,standard; cityscapes/bicycle:conf=0.45,tile=off,standard; cityscapes/traffic sign:conf=0.45,tile=off,standard; gqyyz/water:conf=0.5,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.45,tile=off,standard; yz_detect/buoy:conf=0.4,tile=off,standard | **regression** |
+| 2026-12-08 | `20261208-120210_agent` | agent | LLM 对比：DeepSeek deepseek-chat（SSH 代理出口）；代码 main@2c76757（按需加载 + 滚动摘要） | 0.545 | 0.553 | 0.427 | 0.625 | 0.614 | 0.622 | 1.000 | 1.000 | 0.594 | 0.958 | 0.021 | 0.980 | 0.285 | 0.905 | — | cityscapes/car:conf=0.5,tile=off,standard; cityscapes/person:conf=0.5,tile=off,standard; cityscapes/bicycle:conf=0.4,tile=off,standard; cityscapes/traffic sign:conf=0.4,tile=off,standard; gqyyz/water:conf=0.35,tile=off,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.4,tile=off,standard; yz_detect/buoy:conf=0.3,tile=off,standard | **regression** |
+| 2026-12-08 | `20261208-141326_agent` | agent | LLM 对比：本地 vLLM Qwen3.5-4B（127.0.0.1:8000）；代码 main@2c76757（按需加载 + 滚动摘要） | 0.559 | 0.603 | 0.480 | 0.731 | 0.528 | 0.622 | 1.000 | 0.971 | 0.638 | 0.958 | 0.006 | 1.000 | 0.609 | 0.936 | — | cityscapes/car:conf=0.35,tile=on,standard; cityscapes/person:conf=0.35,tile=off,standard; cityscapes/bicycle:conf=0.35,tile=on,standard; cityscapes/traffic sign:conf=0.35,tile=on,standard; gqyyz/water:conf=0.35,tile=on,standard; yz_seg/water:conf=0.35,tile=off,standard; yz_detect/boat:conf=0.35,tile=off,standard; yz_detect/buoy:conf=0.35,tile=off,standard | **mixed** |
+| 2026-12-09 | `20261209-104123_agent` | agent | 规划协议强制 + 分块 seam 合并 + 复核多检信号 + 分层 probe + 变体/负向 margin（2026-12-09） | 0.577 | 0.570 | 0.436 | 0.656 | 0.607 | 0.615 | 1.000 | 0.913 | 0.612 | 0.957 | 0.020 | 0.936 | 0.489 | 0.914 | — | cityscapes/car:conf=0.3,tile=off,standard; cityscapes/person:conf=0.45,tile=off,standard; cityscapes/bicycle:conf=0.35,tile=off,standard; cityscapes/traffic sign:conf=0.35,tile=off,standard; gqyyz/water:conf=0.5,tile=off,standard; yz_seg/water:conf=0.45,tile=off,standard; yz_detect/boat:conf=0.45,tile=off,standard; yz_detect/buoy:conf=0.4,tile=off,standard | **ok** |
 <!-- BENCH_HISTORY_END -->
 
 > 2026-11-26 的首次 Agent 运行（`20261126-112504_agent`）因 `--skip-existing` 复用匹配只比
@@ -155,7 +252,7 @@ yz_seg/water 都是 100 张、同一个类别名，只比名称和图片数会�
 > 修复后重跑并只保留 `20261126-114552_agent`；旧结果目录改名为
 > `data/benchmarks/20261126-112504_agent_invalid_task_reuse/`，不计入历史。
 
-### 首次 Agent 候选分析（2026-11-26）
+### 6.1 首次 Agent 候选分析（2026-11-26）
 
 运行 `20261126-114552_agent`：8 轮 Agent 会话（固定对话 + 规则作答 + 自动确认计划），
 worker 为 **2080 Ti / fp16**（基线是 A6000 / bf16），完整 transcript 在
@@ -225,7 +322,7 @@ worker 为 **2080 Ti / fp16**（基线是 A6000 / bf16），完整 transcript �
 （buoy 这类稀疏小目标默认关闭）；复核信号补「实例级可疑」特征；需要纯参数对照时，
 先用 `baseline` 固定参数 + 手工任务验证 tiling on/off，再让 Agent 参与。
 
-### main 策略验证（2026-11-26，`20261126-184206_agent`）
+### 6.2 main 策略验证（2026-11-26，`20261126-184206_agent`）
 
 这次跑的是 main 上的通用策略（probe 阈值扫描/分块对照 + 复核信号校准），
 不是按类别调参。Agent 在 8/8 类都调用了 `compare_tiling` 和
@@ -268,7 +365,7 @@ buoy 关掉 tiling 后 precision 0.523（上次开 tiling 是 0.181）、修正�
 为 null 是因为本次预测数比 baseline 少（没有“新增检出”可算）；
 `thing_recall −0.0228`、`stuff_iou 0.0` 是新增分组报告。
 
-### VLM 接入后的 main 验证（2026-11-30，`20261130-212649_agent`）
+### 6.3 VLM 接入后的 main 验证（2026-11-30，`20261130-212649_agent`）
 
 这次在 **A6000 bf16** 上跑完整 8 类，与 baseline 同设备（`device_mismatch=null`），
 并开启 `--vlm-review`：每任务 20 条可疑标注 + 5 张零检出图。Agent 仍全部选择
@@ -304,7 +401,7 @@ water 调用了 `recommend_params`，car/person/boat/buoy 是模型自己给的�
 
 ---
 
-## 6. 复跑方式
+## 7. 复跑方式
 
 ```bash
 # 首次：抽样 + 固定清单 + 软链接（只做一次；--rebuild 会重新抽样）
@@ -337,7 +434,7 @@ Agent 候选约 1–1.5 小时。结果在 `data/benchmarks/<run_id>/`，项目�
 
 ---
 
-## 7. 局限与说明
+## 8. 局限与说明
 
 - **Cityscapes 是语义 GT**：实例由类别 mask 的连通域近似（min area 120），
   与人画的实例不完全一致；像素 IoU 与实例指标要分开看。
@@ -356,7 +453,7 @@ Agent 候选约 1–1.5 小时。结果在 `data/benchmarks/<run_id>/`，项目�
 
 ---
 
-## 8. 非过拟合协议（2026-11-26 起）
+## 9. 非过拟合协议（2026-11-26 起）
 
 回归集只做**最终验收**，不参与选参。任何阈值/策略都必须满足：
 

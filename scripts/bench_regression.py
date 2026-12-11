@@ -400,6 +400,16 @@ def wait_task(
         time.sleep(5)
 
 
+def _task_timing(api: Api, task_id: str) -> dict[str, Any] | None:
+    """读任务耗时汇总；旧 API 没有 /timing 接口时返回 None（不影响评测）。"""
+    try:
+        payload = api.get(f"/api/tasks/{task_id}/timing")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  读取任务耗时失败（忽略）：{exc}", flush=True)
+        return None
+    return (payload or {}).get("timing")
+
+
 def task_image_ids(api: Api, task_id: str) -> set[int]:
     out: set[int] = set()
     cursor = 0
@@ -784,6 +794,7 @@ def aggregate_results(
         summary["task_state"] = result.get("task_state", "done")
         summary["review"] = result.get("review") or {}
         summary["review_budget"] = result.get("review_budget") or {}
+        summary["timing"] = result.get("timing")
         classes[key] = summary
         by_dataset[dataset].append(summary)
         by_kind[str(summary.get("kind") or "thing")].append(summary)
@@ -1122,23 +1133,49 @@ def _render_report(
         f"| 复核召回@20% 预算 | {_fmt(((o.get('review_budget') or {}).get('0.20') or {}).get('recall'))} |",
         f"| 人工修正率 | {_fmt(o.get('correction_rate'))} |",
         f"| GT / 预测 / 匹配 | {o.get('gt')} / {o.get('pred')} / {o.get('matched')} |",
+        f"| 引擎单图耗时 | {_fmt((o.get('timing') or {}).get('engine_per_image_s'), 3)} s/图 |",
+        f"| 墙钟单图耗时 | {_fmt((o.get('timing') or {}).get('wall_per_image_s'), 3)} s/图 |",
         "",
         "## 分类别",
         "",
-        "| 类别 | 图 | GT | 预测 | 召回 | 精确率 | 像素 IoU | 零检出率 | 严重错误 | 复核命中 | 复核召回@20% | 修正率 | 任务状态 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| 类别 | 图 | GT | 预测 | 召回 | 精确率 | 像素 IoU | 零检出率 | 严重错误 | 复核命中 | 复核召回@20% | 修正率 | s/图 | 任务状态 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for key, s in agg["classes"].items():
         r = s.get("review") or {}
         rb = (s.get("review_budget") or {}).get("0.20") or {}
+        timing = s.get("timing") or {}
         lines.append(
             f"| {key} | {s.get('images', 0)} | {s.get('gt', 0)} | "
             f"{s.get('pred', 0)} | {_fmt(s.get('recall'))} | "
             f"{_fmt(s.get('precision'))} | {_fmt((s.get('pixel') or {}).get('iou'))} | "
             f"{_fmt(s.get('zero_rate'))} | {_fmt(s.get('severe_error_images'))} | "
             f"{_fmt(r.get('hit_rate'))} | {_fmt(rb.get('recall'))} | "
-            f"{_fmt(s.get('correction_rate'))} | {s.get('task_state', '')} |"
+            f"{_fmt(s.get('correction_rate'))} | "
+            f"{_fmt(timing.get('engine_per_image_s'), 3)} | {s.get('task_state', '')} |"
         )
+    timing = agg["overall"].get("timing")
+    if timing:
+        lines += [
+            "", "## 性能", "",
+            "| 指标 | 值 |",
+            "|---|---:|",
+            f"| 引擎单图耗时 | {_fmt(timing.get('engine_per_image_s'), 3)} s |",
+            f"| 墙钟单图耗时 | {_fmt(timing.get('wall_per_image_s'), 3)} s |",
+            f"| 引擎总耗时 | {_fmt(timing.get('engine_s'), 1)} s |",
+            f"| 墙钟总耗时 | {_fmt(timing.get('wall_s'), 1)} s |",
+            f"| encode 缓存命中率 | {_fmt(timing.get('encode_cache_hit_rate'), 3)} |",
+            f"| grounding 次数/图 | {_fmt(timing.get('grounding_calls_per_image'), 2)} |",
+            "",
+            "| 阶段 | 合计(s) | 占比 |",
+            "|---|---:|---:|",
+        ]
+        share = timing.get("stage_share") or {}
+        for key, value in (timing.get("stages") or {}).items():
+            lines.append(f"| {key} | {_fmt(value)} | {_fmt(share.get(key), 3)} |")
+        if share.get("other_s") is not None:
+            lines.append(f"| other_s | — | {_fmt(share.get('other_s'), 3)} |")
+
     lines += ["", "## 按数据集", ""]
     lines += [
         "| 数据集 | 图 | GT | 召回 | 精确率 | 像素 IoU | 零检出率 | 严重错误 | 复核命中 | 复核召回@20% | 修正率 |",
@@ -1219,6 +1256,7 @@ def record_doc(
         raise SystemExit(f"{doc} 缺少 {start} 标记")
     o = agg["overall"]
     r = o.get("review") or {}
+    timing = o.get("timing") or {}
     classes = agg["classes"]
     order = [
         "cityscapes/car", "cityscapes/person", "cityscapes/bicycle",
@@ -1236,6 +1274,7 @@ def record_doc(
         f"{_fmt(o.get('recall'), 3)} | {_fmt((o.get('pixel') or {}).get('iou'), 3)} | "
         f"{_fmt(o.get('zero_rate'), 3)} | {_fmt(r.get('hit_rate'), 3)} | "
         f"{_fmt(r.get('recall'), 3)} | {_fmt(o.get('correction_rate'), 3)} | "
+        f"{_fmt(timing.get('engine_per_image_s'), 3)} | "
         f"{clean(plan_summary) or '—'} | **{comparison.get('status')}** |\n"
     )
     doc.write_text(text.replace(start, row + start), encoding="utf-8")
@@ -1392,6 +1431,7 @@ def run_baseline(
                 **_eval_options(cfg, class_cfg),
             )
             ev["task_state"] = task["state"]
+            ev["timing"] = _task_timing(api, str(task["id"]))
             ev["spec"] = spec
             if vlm_result is not None:
                 ev["vlm_review"] = vlm_result
@@ -1545,6 +1585,7 @@ def run_agent(
                         **_eval_options(cfg, class_cfg),
                     )
                     ev["task_state"] = existing["state"]
+                    ev["timing"] = _task_timing(api, str(existing["id"]))
                     ev["spec"] = existing.get("spec_json") or {}
                     if vlm_result is not None:
                         ev["vlm_review"] = vlm_result
@@ -1612,6 +1653,7 @@ def run_agent(
                 **_eval_options(cfg, class_cfg),
             )
             ev["task_state"] = task["state"]
+            ev["timing"] = _task_timing(api, str(task["id"]))
             ev["spec"] = conv.get("spec") or {}
             if vlm_result is not None:
                 ev["vlm_review"] = vlm_result
@@ -1674,6 +1716,11 @@ def print_summary(agg: dict[str, Any], comparison: dict[str, Any]) -> None:
         f"review: hit={_fmt(r.get('hit_rate'))} recall={_fmt(r.get('recall'))} "
         f"correction={_fmt(o.get('correction_rate'))}"
     )
+    t = o.get("timing") or {}
+    print(
+        f"timing: engine={_fmt(t.get('engine_per_image_s'), 3)}s/img "
+        f"wall={_fmt(t.get('wall_per_image_s'), 3)}s/img"
+    )
     print(f"status: {comparison.get('status')}")
     for key, s in agg["classes"].items():
         print(
@@ -1730,6 +1777,7 @@ def reevaluate_run(cfg: dict[str, Any], run_id: str, api_base: str) -> int:
             **_eval_options(cfg, class_cfg),
         )
         ev["task_state"] = task["state"]
+        ev["timing"] = _task_timing(api, task_id)
         results[key] = ev
     agg = aggregate_results(results)
     baseline = _load_baseline(cfg)

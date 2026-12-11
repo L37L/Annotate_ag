@@ -85,6 +85,19 @@ def get_task(task_id: str) -> dict:
     return {"task": task}
 
 
+@router.get("/tasks/{task_id}/timing")
+def get_task_timing(task_id: str) -> dict:
+    """任务耗时汇总（读 job.result_json 里 worker 回传的 timings）。
+
+    只做只读聚合：不触发任务收尾，也不改变任何状态；benchmark 用它把
+    「引擎 s/图」写进回归记录。老任务没有阶段数据时返回 0/None 字段。
+    """
+    timing = repo.task_timing(task_id)
+    if timing is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"timing": timing}
+
+
 @router.get("/projects/{project_id}/tasks")
 def list_tasks(project_id: str, limit: int = 50) -> dict:
     tasks = repo.list_tasks(project_id, limit=limit)

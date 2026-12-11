@@ -199,7 +199,9 @@ class JobPuller(threading.Thread):
         if not task_spec.classes:
             raise ValueError("TaskSpec 没有类别")
 
+        t_decode = time.perf_counter()
         image = load_image_rgb(image_path)
+        decode_s = round(time.perf_counter() - t_decode, 4)
         width, height = image.size
 
         adapter = self.runtime.get("sam3")
@@ -231,13 +233,15 @@ class JobPuller(threading.Thread):
         all_records: list[dict[str, Any]] = []
         all_rles: list[dict] = []
         presence: float | None = None
-        times: dict[str, Any] = {"classes": {}}
+        times: dict[str, Any] = {"classes": {}, "class_params": {}}
+        class_presence: dict[str, float] = {}
         t0 = time.time()
 
         with self.runtime.inference(), self.runtime.oom_guard():
             for cls, prompt, variants in plans:
                 if not prompt:
                     raise ValueError(f"类别 {cls.name!r} 没有可用的提示词")
+                params = task_spec.resolved_class_params(cls)
                 tried_prompts: list[str] = [prompt]
                 dets: list = []
                 class_times: dict[str, Any] = {}
@@ -245,13 +249,13 @@ class JobPuller(threading.Thread):
                     adapter,
                     image,
                     text=prompt,
-                    confidence=method.confidence,
+                    confidence=params["confidence"],
                     label=prompt,
                     cache_key=job_cache_key,
                     tiling=method.tiling.model_dump(),
-                    nms_iou=method.nms_iou,
-                    nms_containment=method.nms_containment,
-                    nms_seam_containment=method.nms_seam_containment,
+                    nms_iou=params["nms_iou"],
+                    nms_containment=params["nms_containment"],
+                    nms_seam_containment=params["nms_seam_containment"],
                     precision=precision,
                     refine_crop_count=refine_crops,
                 )
@@ -263,13 +267,13 @@ class JobPuller(threading.Thread):
                             adapter,
                             image,
                             text=alt,
-                            confidence=method.confidence,
+                            confidence=params["confidence"],
                             label=alt,
                             cache_key=job_cache_key,
                             tiling=method.tiling.model_dump(),
-                            nms_iou=method.nms_iou,
-                            nms_containment=method.nms_containment,
-                            nms_seam_containment=method.nms_seam_containment,
+                            nms_iou=params["nms_iou"],
+                            nms_containment=params["nms_containment"],
+                            nms_seam_containment=params["nms_seam_containment"],
                             precision=precision,
                             refine_crop_count=refine_crops,
                         )
@@ -278,10 +282,14 @@ class JobPuller(threading.Thread):
                             prompt = alt
                             break
 
+                t_serialize = time.perf_counter()
                 records, rles = serialize_detections(
                     dets, width=width, height=height,
                     smooth_level=smooth_level,
                     max_points=max_points,
+                )
+                class_times["serialize_s"] = round(
+                    time.perf_counter() - t_serialize, 4,
                 )
                 base = len(all_rles)
                 for rec in records:
@@ -295,16 +303,51 @@ class JobPuller(threading.Thread):
                     presence = next(
                         (d.presence for d in dets if d.presence is not None), None
                     )
+
+                p = next((d.presence for d in dets if d.presence is not None), None)
+                if p is not None:
+                    class_presence[cls.name] = float(p)
+
                 class_times["prompt_variants_tried"] = tried_prompts
                 class_times["precision"] = precision
                 class_times["detections"] = len(records)
+                class_times["params"] = params
                 times["classes"][cls.name] = class_times
+                times["class_params"][cls.name] = params
 
         times["total"] = round(time.time() - t0, 3)
         times["precision"] = precision
+        times["decode_s"] = decode_s
+        times["serialize_s"] = round(
+            sum(float(t.get("serialize_s", 0.0)) for t in times["classes"].values()),
+            4,
+        )
+        times["job_wall_s"] = round(decode_s + float(times["total"]), 4)
+        # 任务级聚合用：把各类别的阶段耗时求和到 job 顶层，避免 API 端重复遍历。
+        stage_keys = (
+            "load_s", "encode_s", "text_s", "grounding_s",
+            "postprocess_s", "nms_s", "preprocess_s",
+        )
+        times["stages"] = {
+            key: round(sum(
+                float((t or {}).get(key, 0.0)) for t in times["classes"].values()
+            ), 4)
+            for key in stage_keys
+        }
+        times["encode_calls"] = sum(
+            int((t or {}).get("encode_calls", 0)) for t in times["classes"].values()
+        )
+        times["encode_hits"] = sum(
+            int((t or {}).get("encode_hits", 0)) for t in times["classes"].values()
+        )
+        times["grounding_calls"] = sum(
+            int((t or {}).get("grounding_calls", 0)) for t in times["classes"].values()
+        )
+
         return {
             "detections": all_records,
             "masks": all_rles,
             "presence": presence,
+            "class_presence": class_presence,
             "timings": times,
         }

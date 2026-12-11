@@ -258,6 +258,17 @@ export interface TaskSummary {
   }
 }
 
+/** 多类别计划卡片用的紧凑 probe 摘要（不含 per_image）。 */
+export interface PlanProbeSummary {
+  prompt: string
+  sampled: number | null
+  total_detections: number | null
+  images_with_zero_detection: number | null
+  zero_rate: number | null
+  mean_per_image: number | null
+  contact_sheet_url?: string | null
+}
+
 /** 探测返回的统计量。**这些数字是给模型看的**（模型看不到图）。 */
 export interface ProbeStats {
   prompt: string
@@ -322,12 +333,21 @@ export interface AgentPending {
   /** 最近一次探测的拼图与统计，供确认卡片展示 */
   probe_sheet_url?: string | null
   probe_stats?: ProbeStats | null
+  /** 多类别计划：按提示词索引的紧凑 probe 摘要与拼图 */
+  probes?: Record<string, PlanProbeSummary>
+  probe_sheets?: Record<string, string>
   /** probe 驱动的参数建议（缺省参数自动采用它） */
   recommendation?: {
     confidence: number
     tiling: boolean
     reason: string
   } | null
+  /** 多类别计划的逐类建议 */
+  recommendations?: Record<string, {
+    confidence: number
+    tiling: boolean
+    reason: string
+  }>
   /** 显式覆盖建议值时的提示（例如阈值偏离过大） */
   warnings?: string[]
   tool_name?: string

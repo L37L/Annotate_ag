@@ -284,3 +284,47 @@ def test_merge_summaries():
     assert merged["pixel"]["tp"] == 15 and merged["pixel"]["fp"] == 5
     assert merged["images"] == 2
     assert merged["correction_rate"] == pytest.approx(1 / 3, abs=1e-4)
+
+
+def _timing(images, engine_s, wall_s, encode_s, text_s, hit_rate, gnd):
+    return {
+        "images": images, "missing": 0, "engine_s": engine_s,
+        "engine_per_image_s": round(engine_s / images, 4),
+        "p50_s": None, "p90_s": None,
+        "wall_s": wall_s,
+        "wall_per_image_s": round(wall_s / images, 4),
+        "stages": {"encode_s": encode_s, "text_s": text_s},
+        "stage_share": {},
+        "encode_cache_hit_rate": hit_rate,
+        "grounding_calls_per_image": gnd,
+    }
+
+
+def test_merge_timings_weighted():
+    a = _timing(10, 20.0, 30.0, 10.0, 2.0, 0.5, 2.0)
+    b = _timing(30, 30.0, 50.0, 12.0, 3.0, 0.0, 1.0)
+    merged = bm.merge_timings([a, b, None])
+    assert merged["images"] == 40
+    assert merged["engine_s"] == pytest.approx(50.0)
+    assert merged["engine_per_image_s"] == pytest.approx(1.25)
+    assert merged["wall_per_image_s"] == pytest.approx(2.0)
+    assert merged["stages"]["encode_s"] == pytest.approx(22.0)
+    assert merged["stage_share"]["encode_s"] == pytest.approx(0.44)
+    assert merged["encode_cache_hit_rate"] == pytest.approx(0.125)
+    assert merged["grounding_calls_per_image"] == pytest.approx(1.25)
+    # 合并层不伪造百分位
+    assert merged["p50_s"] is None and merged["p90_s"] is None
+
+
+def test_merge_timings_empty():
+    assert bm.merge_timings([None, {}]) is None
+
+
+def test_merge_summaries_carries_timing():
+    a = bm.summarize_rows([{"gt": 1, "pred": 1, "matched": 1}])
+    b = bm.summarize_rows([{"gt": 1, "pred": 1, "matched": 1}])
+    a["timing"] = _timing(1, 2.0, 3.0, 1.0, 0.2, 1.0, 2.0)
+    b["timing"] = _timing(1, 4.0, 5.0, 2.0, 0.4, 0.0, 2.0)
+    merged = bm.merge_summaries([a, b], name="all")
+    assert merged["timing"]["images"] == 2
+    assert merged["timing"]["engine_per_image_s"] == pytest.approx(3.0)

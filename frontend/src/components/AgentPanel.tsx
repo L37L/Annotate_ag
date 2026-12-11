@@ -9,6 +9,7 @@ import type {
   AgentPending,
   AgentSession,
   AgentHealth,
+  PlanProbeSummary,
   ProbeStats,
   Task,
   TaskSummary,
@@ -767,6 +768,59 @@ function toolCallNames(message: AgentMessage): string[] {
     .filter((name): name is string => Boolean(name))
 }
 
+interface ChatSheetEntry {
+  url: string
+  title: string
+  stats?: ProbeStats | null
+}
+
+/**
+ * 从工具结果里找出所有该给人看的拼图。
+ *
+ * 不同工具把 `contact_sheet_url` 放在不同层级：
+ *   - probe_prompt：顶层；
+ *   - compare_tiling：`off` / `on` 各一张；
+ *   - probe_variants：每个变体一张（这里只展示推荐的那个，避免堆 4 张图）。
+ * 之前只读顶层，compare_tiling 的拼图就永远不显示。
+ */
+function collectChatSheets(data: Record<string, unknown> | null): ChatSheetEntry[] {
+  if (!data) return []
+  const seen = new Set<string>()
+  const out: ChatSheetEntry[] = []
+  const asObject = (value: unknown): Record<string, unknown> | null =>
+    value && typeof value === 'object' ? (value as Record<string, unknown>) : null
+  const asStats = (value: unknown): ProbeStats | null => {
+    const obj = asObject(value)
+    return obj && 'sampled' in obj ? (obj as unknown as ProbeStats) : null
+  }
+  const push = (url: unknown, title: string, stats?: ProbeStats | null) => {
+    if (typeof url !== 'string' || !url || seen.has(url)) return
+    seen.add(url)
+    out.push({ url, title, stats: stats ?? null })
+  }
+
+  push(data.contact_sheet_url, '探测拼图（请确认框住的是目标物体）', asStats(data))
+
+  const off = asObject(data.off)
+  const on = asObject(data.on)
+  if (off && on && off.contact_sheet_url === on.contact_sheet_url) {
+    // 旧记录 bug：off/on 拼图同名，第二张覆盖了第一张。只展示一次并说明。
+    push(off.contact_sheet_url, '探测拼图（旧记录：全图/分块共用同一张）', asStats(on) ?? asStats(off))
+  } else {
+    if (off) push(off.contact_sheet_url, '全图探测拼图', asStats(off))
+    if (on) push(on.contact_sheet_url, '分块探测拼图', asStats(on))
+  }
+
+  const variants = asObject(data.variants)
+  const chosen = typeof data.recommended === 'string' ? data.recommended : ''
+  const chosenRow = variants && chosen ? asObject(variants[chosen]) : null
+  if (chosenRow) {
+    push(chosenRow.contact_sheet_url, `推荐变体「${chosen}」的探测拼图`, asStats(chosenRow))
+  }
+
+  return out
+}
+
 function ChatBubble({
   message,
   onOpenSheet,
@@ -783,18 +837,18 @@ function ChatBubble({
     } catch {
       /* 非 JSON 结果保持原样 */
     }
-    const sheet = typeof data?.contact_sheet_url === 'string' ? data.contact_sheet_url : ''
-    const stats = data && 'sampled' in data ? (data as unknown as ProbeStats) : null
+    const sheets = collectChatSheets(data)
     return (
       <div className="chat-tool-block">
-        {sheet && (
+        {sheets.map((item) => (
           <ProbeSheet
-            url={sheet}
-            stats={stats}
-            title="探测拼图（请确认框住的是目标物体）"
+            key={item.url}
+            url={item.url}
+            stats={item.stats}
+            title={item.title}
             onOpen={onOpenSheet}
           />
-        )}
+        ))}
         <details className="chat-tool">
           <summary>
             工具结果
@@ -1293,6 +1347,7 @@ function PendingCard({
   if (pending.action === 'create_task') {
     return (
       <PlanCard
+        key={pending.tool_call_id || 'plan'}
         pending={pending}
         busy={busy}
         collapsed={collapsed}
@@ -1466,6 +1521,23 @@ function FeedbackInput({
   )
 }
 
+/** 计划卡片里的一行类别（输入框用字符串保存同义词/负向词）。 */
+interface PlanClassRow {
+  name: string
+  prompt: string
+  synonyms: string
+  negatives: string
+  /** '' = 继承任务级默认值（method.confidence / method.nms_*） */
+  confidence: number | ''
+  nmsIoU: number | ''
+  nmsContainment: number | ''
+  nmsSeamContainment: number | ''
+}
+
+const DEFAULT_NMS_IOU = 0.6
+const DEFAULT_NMS_CONTAINMENT = 0.85
+const DEFAULT_NMS_SEAM = 0.15
+
 /**
  * 计划确认卡片。
  *
@@ -1500,10 +1572,17 @@ function PlanCard({
       name_en: string
       synonyms_en?: string[]
       negative_en?: string[]
+      confidence?: number | null
+      nms_iou?: number | null
+      nms_containment?: number | null
+      nms_seam_containment?: number | null
     }[]
     method?: {
       prompt?: string
       confidence?: number
+      nms_iou?: number
+      nms_containment?: number
+      nms_seam_containment?: number
       tiling?: { enabled: boolean }
       precision?: 'fast' | 'standard' | 'precise'
     }
@@ -1512,28 +1591,107 @@ function PlanCard({
   const [prompt, setPrompt] = useState(spec.method?.prompt ?? '')
   const [confidence, setConfidence] = useState(spec.method?.confidence ?? 0.35)
   const [limit, setLimit] = useState<number | ''>(spec.images?.limit ?? '')
-  const [className, setClassName] = useState(spec.classes?.[0]?.name ?? '')
   const [tiling, setTiling] = useState(spec.method?.tiling?.enabled ?? false)
   const [precision, setPrecision] = useState<'fast' | 'standard' | 'precise'>(
     spec.method?.precision ?? 'standard',
   )
-  const [synonyms, setSynonyms] = useState(
-    (spec.classes?.[0]?.synonyms_en ?? []).join(', '),
+  const [nmsIoU, setNmsIoU] = useState<number>(
+    typeof spec.method?.nms_iou === 'number'
+      ? spec.method.nms_iou
+      : DEFAULT_NMS_IOU,
   )
-  const [negatives, setNegatives] = useState(
-    (spec.classes?.[0]?.negative_en ?? []).join(', '),
+  const [nmsContainment, setNmsContainment] = useState<number>(
+    typeof spec.method?.nms_containment === 'number'
+      ? spec.method.nms_containment
+      : DEFAULT_NMS_CONTAINMENT,
   )
+  const [nmsSeam, setNmsSeam] = useState<number>(
+    typeof spec.method?.nms_seam_containment === 'number'
+      ? spec.method.nms_seam_containment
+      : DEFAULT_NMS_SEAM,
+  )
+  const [classRows, setClassRows] = useState<PlanClassRow[]>((): PlanClassRow[] => {
+    const rows = (spec.classes ?? []).map((c): PlanClassRow => ({
+      name: c.name ?? '',
+      prompt: c.name_en || c.name || '',
+      synonyms: (c.synonyms_en ?? []).join(', '),
+      negatives: (c.negative_en ?? []).join(', '),
+      confidence: typeof c.confidence === 'number' ? c.confidence : '',
+      nmsIoU: typeof c.nms_iou === 'number' ? c.nms_iou : '',
+      nmsContainment:
+        typeof c.nms_containment === 'number' ? c.nms_containment : '',
+      nmsSeamContainment:
+        typeof c.nms_seam_containment === 'number'
+          ? c.nms_seam_containment
+          : '',
+    }))
+    return rows.length > 0 ? rows : [{
+      name: '', prompt: '', synonyms: '', negatives: '',
+      confidence: '', nmsIoU: '', nmsContainment: '', nmsSeamContainment: '',
+    }]
+  })
 
   const stats: ProbeStats | null = pending.probe_stats ?? null
-
   const comparison = pending.comparison
+  const isMultiClass = !comparison && classRows.length > 1
+  const probes = pending.probes ?? {}
+  const probeSheets = pending.probe_sheets ?? {}
+  const splitTerms = (value: string) => value
+    .split(/[,，;；]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const updateRow = (index: number, patch: Partial<PlanClassRow>) => {
+    setClassRows((rows) => rows.map((row, i) => (
+      i === index ? { ...row, ...patch } : row
+    )))
+  }
+  const addRow = () => setClassRows((rows) => [
+    ...rows, {
+      name: '', prompt: '', synonyms: '', negatives: '',
+      confidence: '', nmsIoU: '', nmsContainment: '', nmsSeamContainment: '',
+    },
+  ])
+  const removeRow = (index: number) => setClassRows((rows) => (
+    rows.length > 1 ? rows.filter((_, i) => i !== index) : rows
+  ))
+  const numInRange = (v: number | '', lo: number, hi: number) =>
+    v === '' || (Number.isFinite(v) && v >= lo && v <= hi)
+  const rowValid = (r: PlanClassRow) =>
+    !!r.name.trim() && !!r.prompt.trim()
+    && numInRange(r.confidence, 0.01, 1)
+    && numInRange(r.nmsIoU, 0, 1)
+    && numInRange(r.nmsContainment, 0, 1)
+    && numInRange(r.nmsSeamContainment, 0, 1)
+  const classesValid = !!comparison || (
+    classRows.length > 0 && classRows.every(rowValid)
+  )
 
   const buildSpec = () => {
+    const classSpecs = classRows.map((row) => {
+      const cls: Record<string, unknown> = {
+        name: row.name.trim(),
+        name_en: row.prompt.trim(),
+        synonyms_en: splitTerms(row.synonyms),
+        negative_en: splitTerms(row.negatives),
+      }
+      if (row.confidence !== '') cls.confidence = Number(row.confidence)
+      if (row.nmsIoU !== '') cls.nms_iou = Number(row.nmsIoU)
+      if (row.nmsContainment !== '') {
+        cls.nms_containment = Number(row.nmsContainment)
+      }
+      if (row.nmsSeamContainment !== '') {
+        cls.nms_seam_containment = Number(row.nmsSeamContainment)
+      }
+      return cls
+    })
     const method = {
       ...(spec.method ?? {}),
-      prompt,
+      prompt: comparison ? prompt : (classRows[0]?.prompt.trim() ?? ''),
       confidence,
       precision,
+      nms_iou: nmsIoU,
+      nms_containment: nmsContainment,
+      nms_seam_containment: nmsSeam,
       tiling: { enabled: tiling },
     }
     if (comparison) {
@@ -1542,18 +1700,7 @@ function PlanCard({
     }
     return {
       ...spec,
-      classes: [{
-        name: className,
-        name_en: prompt,
-        synonyms_en: synonyms
-          .split(/[,，;；]/)
-          .map((s) => s.trim())
-          .filter(Boolean),
-        negative_en: negatives
-          .split(/[,，;；]/)
-          .map((s) => s.trim())
-          .filter(Boolean),
-      }],
+      classes: classSpecs,
       method,
       images: {
         source: spec.images?.source,
@@ -1576,18 +1723,203 @@ function PlanCard({
       {!collapsed && (
         <>
       <div className="plan-fields">
-        {!comparison && (
+        {comparison ? (
           <label>
-            类别名
-            <input value={className} onChange={(e) => setClassName(e.target.value)} />
+            英文提示词
+            <input value={prompt} onChange={(e) => setPrompt(e.target.value)} />
           </label>
+        ) : (
+          <div className="plan-classes">
+            {classRows.map((row, index) => {
+              const key = row.prompt.trim()
+              const legacyStats = classRows.length === 1 && pending.probe_stats &&
+                (pending.probe_stats.prompt || '').trim() === key
+                ? pending.probe_stats
+                : null
+              const summary: PlanProbeSummary | undefined = probes[key] ?? (
+                legacyStats
+                  ? {
+                      ...legacyStats,
+                      contact_sheet_url: pending.probe_sheet_url,
+                    }
+                  : undefined
+              )
+              const sheet = probeSheets[key] ?? (
+                legacyStats ? pending.probe_sheet_url : null
+              )
+              const advice = pending.recommendations?.[key]
+              return (
+                <div className="plan-class-row" key={index}>
+                  <label>
+                    类别名
+                    <input
+                      value={row.name}
+                      onChange={(e) => updateRow(index, { name: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    英文提示词
+                    <input
+                      value={row.prompt}
+                      onChange={(e) => updateRow(index, { prompt: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    置信度（留空继承 {confidence.toFixed(2)}）
+                    <input
+                      type="number"
+                      min={0.01}
+                      max={1}
+                      step={0.01}
+                      value={row.confidence}
+                      placeholder={confidence.toFixed(2)}
+                      onChange={(e) => updateRow(index, {
+                        confidence:
+                          e.target.value === '' ? '' : Number(e.target.value),
+                      })}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    disabled={classRows.length <= 1}
+                    onClick={() => removeRow(index)}
+                  >
+                    删除
+                  </button>
+                  <div className="plan-class-meta">
+                    {summary ? (
+                      <>
+                        <span>
+                          抽样 {summary.sampled ?? '—'} 张 · 零检出{' '}
+                          {summary.zero_rate != null
+                            ? `${(summary.zero_rate * 100).toFixed(0)}%`
+                            : '—'}{' '}
+                          · 均 {summary.mean_per_image ?? '—'} 个
+                        </span>
+                        {sheet && (
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => onOpenSheet?.(sheet)}
+                          >
+                            查看拼图
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <span className="warn">
+                        该提示词没有 probe 数据，建议先让 Agent 探测
+                      </span>
+                    )}
+                    {advice && (
+                      <>
+                        <span className="muted">
+                          建议阈值 {advice.confidence.toFixed(2)} · 分块{' '}
+                          {advice.tiling ? '开' : '关'}
+                        </span>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => updateRow(index, {
+                            // 与任务级默认相同就用“继承”，避免写死相同数字
+                            confidence:
+                              Math.abs(advice.confidence - confidence) < 1e-9
+                                ? ''
+                                : advice.confidence,
+                          })}
+                        >
+                          用建议 {advice.confidence.toFixed(2)}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  <label>
+                    同义词（逗号分隔）
+                    <input
+                      value={row.synonyms}
+                      placeholder="boat, vessel"
+                      onChange={(e) => updateRow(index, { synonyms: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    负向词（只影响 CLIP 复核分）
+                    <input
+                      value={row.negatives}
+                      placeholder="road, sidewalk"
+                      onChange={(e) => updateRow(index, { negatives: e.target.value })}
+                    />
+                  </label>
+                  <details className="plan-class-advanced">
+                    <summary>
+                      该类 NMS 覆盖（留空继承 {nmsIoU.toFixed(2)} /{' '}
+                      {nmsContainment.toFixed(2)} / {nmsSeam.toFixed(2)}）
+                    </summary>
+                    <label>
+                      NMS IoU
+                      <input
+                        type="number"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={row.nmsIoU}
+                        placeholder={nmsIoU.toFixed(2)}
+                        onChange={(e) => updateRow(index, {
+                          nmsIoU:
+                            e.target.value === ''
+                              ? ''
+                              : Number(e.target.value),
+                        })}
+                      />
+                    </label>
+                    <label>
+                      包含度抑制
+                      <input
+                        type="number"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={row.nmsContainment}
+                        placeholder={nmsContainment.toFixed(2)}
+                        onChange={(e) => updateRow(index, {
+                          nmsContainment:
+                            e.target.value === ''
+                              ? ''
+                              : Number(e.target.value),
+                        })}
+                      />
+                    </label>
+                    <label>
+                      跨块合并（仅分块）
+                      <input
+                        type="number"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={row.nmsSeamContainment}
+                        placeholder={nmsSeam.toFixed(2)}
+                        onChange={(e) => updateRow(index, {
+                          nmsSeamContainment:
+                            e.target.value === ''
+                              ? ''
+                              : Number(e.target.value),
+                        })}
+                      />
+                    </label>
+                  </details>
+                </div>
+              )
+            })}
+            <div>
+              <button type="button" className="link-btn" onClick={addRow}>
+                + 添加类别
+              </button>
+            </div>
+          </div>
         )}
         <label>
-          英文提示词
-          <input value={prompt} onChange={(e) => setPrompt(e.target.value)} />
-        </label>
-        <label>
-          置信度阈值 <span className="muted">{confidence.toFixed(2)}</span>
+          {isMultiClass ? '默认置信度（未单独设置的类别）' : '置信度阈值'}{' '}
+          <span className="muted">{confidence.toFixed(2)}</span>
           <input
             type="range"
             min={0.05}
@@ -1609,6 +1941,42 @@ function PlanCard({
             />
           </label>
         )}
+        <details className="plan-advanced">
+          <summary>高级 NMS（任务级默认，一般不用改）</summary>
+          <label>
+            NMS IoU
+            <input
+              type="number"
+              min={0}
+              max={1}
+              step={0.01}
+              value={nmsIoU}
+              onChange={(e) => setNmsIoU(Number(e.target.value))}
+            />
+          </label>
+          <label>
+            包含度抑制
+            <input
+              type="number"
+              min={0}
+              max={1}
+              step={0.01}
+              value={nmsContainment}
+              onChange={(e) => setNmsContainment(Number(e.target.value))}
+            />
+          </label>
+          <label>
+            跨块合并（仅分块）
+            <input
+              type="number"
+              min={0}
+              max={1}
+              step={0.01}
+              value={nmsSeam}
+              onChange={(e) => setNmsSeam(Number(e.target.value))}
+            />
+          </label>
+        </details>
         <label className="check">
           <input type="checkbox" checked={tiling} onChange={(e) => setTiling(e.target.checked)} />
           分块放大（小目标建议开）
@@ -1621,31 +1989,11 @@ function PlanCard({
           />
           精确边缘（逐个检出裁剪放大，明显更慢）
         </label>
-        {!comparison && (
-          <label style={{ gridColumn: 'span 2' }}>
-            同义词（逗号分隔；主提示词零检出的图会兜底重跑）
-            <input
-              value={synonyms}
-              placeholder="boat, vessel"
-              onChange={(e) => setSynonyms(e.target.value)}
-            />
-          </label>
-        )}
-        {!comparison && (
-          <label style={{ gridColumn: 'span 2' }}>
-            负向词（逗号分隔；只影响 CLIP 复核分，不改变检出）
-            <input
-              value={negatives}
-              placeholder="road, sidewalk"
-              onChange={(e) => setNegatives(e.target.value)}
-            />
-          </label>
-        )}
       </div>
 
-      {(pending.warnings?.length || pending.recommendation) && (
+      {(pending.warnings?.length || (pending.recommendation && !isMultiClass)) && (
         <div className="plan-advice">
-          {pending.recommendation && (
+          {pending.recommendation && !isMultiClass && (
             <div className="muted small">
               探测建议：阈值 <strong>{pending.recommendation.confidence.toFixed(2)}</strong>
               ，分块 <strong>{pending.recommendation.tiling ? '开' : '关'}</strong>
@@ -1712,7 +2060,7 @@ function PlanCard({
         )}
       </div>
 
-      {stats && (
+      {!isMultiClass && stats && (
         <div className="plan-stats">
           <div className="stats-title">探测结果（抽样 {stats.sampled} 张）</div>
           <ul>
@@ -1736,7 +2084,11 @@ function PlanCard({
         </div>
       )}
 
-      {pending.probe_sheet_url ? (
+      {isMultiClass ? (
+        <div className="muted small">
+          多类别计划的探测拼图见每个类别下方的「查看拼图」；建议逐个确认框住的是目标物体。
+        </div>
+      ) : pending.probe_sheet_url ? (
         <ProbeSheet
           url={pending.probe_sheet_url}
           stats={stats}
@@ -1753,11 +2105,14 @@ function PlanCard({
         </div>
       )}
 
+      {!classesValid && (
+        <div className="warn small">每个类别都需要填写类别名和英文提示词。</div>
+      )}
       <div className="plan-actions">
         <button
           type="button"
           className="btn-primary"
-          disabled={busy}
+          disabled={busy || !classesValid}
           onClick={() => onConfirm({ approved: true, spec: buildSpec() })}
         >
           {comparison ? '确认并开始对比' : '确认并开始标注'}

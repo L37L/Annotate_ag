@@ -15,6 +15,31 @@ from pydantic import BaseModel, Field, field_validator
 from .services.exporters.split import SplitOptions
 
 
+class ReviewCalibration(BaseModel):
+    """复核信号的 per-task 校准值。
+
+    全部来自该任务自己的 probe 统计（agent/tools.py 的 _review_calibration），
+    不是类别常量；缺失时 API 用全局保守默认值。
+    """
+
+    expected_absence_rate: float | None = Field(
+        default=None,
+        description="probe 中该类别零检出的比例（平滑）；低才说明零检出可疑",
+    )
+    small_box_px: float | None = Field(
+        default=None, description="probe 框短边的低分位；小于它算极小目标",
+    )
+    score_gray_floor: float | None = Field(
+        default=None, description="probe 原始分的低分位；低于它算灰区分数",
+    )
+    expected_mean_per_image: float | None = Field(
+        default=None,
+        description="probe 在任务阈值下的每图平均检出数；实际检出远高于它说明可能多检",
+    )
+    probe_n: int = 0
+    probe_zero_rate: float | None = None
+
+
 class ClassSpec(BaseModel):
     """一个待标注的类别。"""
 
@@ -31,6 +56,28 @@ class ClassSpec(BaseModel):
         description="CLIP 负向词，如 ['road','sidewalk']；留空用全局背景负词",
     )
     color: str = "#22d3ee"
+
+    confidence: float | None = Field(
+        default=None, ge=0.01, le=1.0,
+        description="该类别自己的置信度；None 继承 method.confidence",
+    )
+    nms_iou: float | None = Field(
+        default=None, ge=0.0, le=1.0,
+        description="该类别的 NMS IoU；None 继承 method.nms_iou",
+    )
+    nms_containment: float | None = Field(
+        default=None, ge=0.0, le=1.0,
+        description="该类别的包含度抑制阈值；None 继承 method.nms_containment",
+    )
+    nms_seam_containment: float | None = Field(
+        default=None, ge=0.0, le=1.0,
+        description="该类别的跨 tile 碎片合并阈值；None 继承 method",
+    )
+
+    # 该类别的 probe 校准。None = 旧任务或未 probe，复核侧回退到
+    # verification.review（单类）或旧整图计算（多类）。
+    review: ReviewCalibration | None = None
+
 
     @field_validator("name")
     @classmethod
@@ -124,31 +171,6 @@ class ImageSelection(BaseModel):
     image_ids: list[int] | None = None
 
 
-class ReviewCalibration(BaseModel):
-    """复核信号的 per-task 校准值。
-
-    全部来自该任务自己的 probe 统计（agent/tools.py 的 _review_calibration），
-    不是类别常量；缺失时 API 用全局保守默认值。
-    """
-
-    expected_absence_rate: float | None = Field(
-        default=None,
-        description="probe 中该类别零检出的比例（平滑）；低才说明零检出可疑",
-    )
-    small_box_px: float | None = Field(
-        default=None, description="probe 框短边的低分位；小于它算极小目标",
-    )
-    score_gray_floor: float | None = Field(
-        default=None, description="probe 原始分的低分位；低于它算灰区分数",
-    )
-    expected_mean_per_image: float | None = Field(
-        default=None,
-        description="probe 在任务阈值下的每图平均检出数；实际检出远高于它说明可能多检",
-    )
-    probe_n: int = 0
-    probe_zero_rate: float | None = None
-
-
 class VerificationSpec(BaseModel):
     enabled: bool = True
     level: Literal["off", "basic", "standard", "strict"] = "standard"
@@ -212,6 +234,23 @@ class TaskSpec(BaseModel):
         terms = c.prompt_terms()
         return terms
 
+    def resolved_class_params(self, cls: ClassSpec) -> dict[str, float]:
+        """该类别最终生效的推理参数；None 表示继承 method 的同名字段。"""
+        return {
+            "confidence": float(
+                cls.confidence if cls.confidence is not None else self.method.confidence
+            ),
+            "nms_iou": float(
+                cls.nms_iou if cls.nms_iou is not None else self.method.nms_iou
+            ),
+            "nms_containment": float(
+                cls.nms_containment if cls.nms_containment is not None else self.method.nms_containment
+            ),
+            "nms_seam_containment": float(
+                cls.nms_seam_containment if cls.nms_seam_containment is not None else self.method.nms_seam_containment
+            ),
+        }
+
     def summary(self) -> dict[str, Any]:
         """给前端确认卡片与 LLM 汇报用的简明摘要。"""
         c = self.primary_class()
@@ -228,4 +267,7 @@ class TaskSpec(BaseModel):
             "export": self.export.format if self.export else None,
             "split": self.export.split_mode if self.export else None,
             "verification": self.verification.level,
+            "class_params": [
+                {"name": c.name, **self.resolved_class_params(c)} for c in self.classes
+            ]
         }

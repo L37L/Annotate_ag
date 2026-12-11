@@ -348,6 +348,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             task = br.create_task(api, pid, spec, f"fixed · {key} · {args.label}")
             tool_names = []
         task = br.wait_task(api, str(task["id"]))
+        timing = br._task_timing(api, str(task["id"]))
         ev = br.evaluate_class(
             api, pid, str(task["id"]), entries,
             class_name=class_name, class_by_id=classes,
@@ -356,6 +357,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             **br._eval_options(cfg, class_cfg),
         )
         summary = ev["summary"]
+        summary["timing"] = timing
         results[key] = {
             "task_id": str(task["id"]),
             "task_state": task["state"],
@@ -366,6 +368,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "review_budget": ev["review_budget"],
             "flagged": ev["flagged"],
             "error_images": ev["error_images"],
+            "timing": timing,
         }
         print(
             f"  {key}: GT={summary.get('gt')} pred={summary.get('pred')} "
@@ -416,16 +419,19 @@ def _print_run_table(results: dict[str, dict[str, Any]]) -> None:
     print("\n" + "=" * 118)
     print(
         f"{'class':24} {'GT':>5} {'pred':>6} {'pred/GT':>7} {'matched':>7} "
-        f"{'recall':>7} {'prec':>7} {'dup':>5} {'dupImg':>6} {'rev@.2':>7}"
+        f"{'recall':>7} {'prec':>7} {'dup':>5} {'dupImg':>6} {'rev@.2':>7} "
+        f"{'s/图':>7}"
     )
     for key, r in results.items():
         s = r.get("summary") or {}
+        timing = r.get("timing") or s.get("timing") or {}
         print(
             f"{key:24} {s.get('gt', 0):5d} {s.get('pred', 0):6d} "
             f"{_ratio(s.get('pred'), s.get('gt')):>7} {s.get('matched', 0):7d} "
             f"{_f(s.get('recall')):>7} {_f(s.get('precision')):>7} "
             f"{s.get('dup_pairs', 0):5d} {s.get('dup_images', 0):6d} "
-            f"{_f(_rb(r)):>7}"
+            f"{_f(_rb(r)):>7} "
+            f"{_f(timing.get('engine_per_image_s'), 3):>7}"
         )
     print("=" * 118)
 
@@ -444,7 +450,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     header = (
         f"{'class':24} {'GT':>5} {'pred':>6} {'Δpred':>6} {'pred/GT':>7} "
         f"{'recall':>7} {'Δrec':>6} {'prec':>7} {'Δprec':>6} {'margP':>6} "
-        f"{'dup':>4} {'Δdup':>5} {'rev@.2':>7} {'Δrev':>6}"
+        f"{'dup':>4} {'Δdup':>5} {'rev@.2':>7} {'Δrev':>6} {'s/图':>7} {'Δs/图':>6}"
     )
     print(header)
     print("-" * len(header))
@@ -461,13 +467,19 @@ def cmd_compare(args: argparse.Namespace) -> int:
         )
         ddup = int(b.get("dup_pairs", 0)) - int(a.get("dup_pairs", 0))
         drev = _num_delta(_rb(cur), _rb(old_r))
+        t_new = cur.get("timing") or b.get("timing") or {}
+        t_old = old_r.get("timing") or a.get("timing") or {}
+        ds = _num_delta(
+            t_new.get("engine_per_image_s"), t_old.get("engine_per_image_s"),
+        )
         print(
             f"{key:24} {b.get('gt', 0):5d} {b.get('pred', 0):6d} {dpred:+6d} "
             f"{_ratio(b.get('pred'), b.get('gt')):>7} "
             f"{_f(b.get('recall')):>7} {_f(drec):>6} "
             f"{_f(b.get('precision')):>7} {_f(dprec):>6} "
             f"{_f(marg):>6} {b.get('dup_pairs', 0):4d} {ddup:+5d} "
-            f"{_f(_rb(cur)):>7} {_f(drev):>6}"
+            f"{_f(_rb(cur)):>7} {_f(drev):>6} "
+            f"{_f(t_new.get('engine_per_image_s'), 3):>7} {_f(ds):>6}"
         )
     print("-" * len(header))
     return 0

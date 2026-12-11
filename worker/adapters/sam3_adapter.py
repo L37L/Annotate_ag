@@ -19,8 +19,8 @@
      跑一遍 grounding。重置必须 `del state["geometric_prompt"]`。
 
 另注：`_grounding()` 复制了 Sam3Processor._forward_grounding 的逻辑，唯一目的是额外拿到
-原始的 presence 分数（库里把它折进了 scores 但没暴露出来）。任一环节失败会自动
-回退到库自带实现，因此不会因为库版本变化而失效。
+原始的 presence 分数（库里把它折进了 scores 但没暴露出来）。自实现失败会自动回退到
+库的 `_forward_grounding`（文本特征已编码好，不重复编码），因此不会因为库版本变化而失效。
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import hashlib
 import logging
 import sys
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,20 @@ import numpy as np
 from .base import Adapter, Detection, PromptSpec, pick_dtype, to_torch_dtype
 
 logger = logging.getLogger(__name__)
+
+
+def _cuda_sync() -> None:
+    """计时专用：等此前提交的 GPU 工作完成，避免异步执行让分段失真。
+
+    只在调用方显式传 ``timings`` 时使用；任何异常都不能影响推理主流程。
+    """
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+    except Exception:  # noqa: BLE001 - 计时失败不影响标注
+        pass
 
 
 def load_image_rgb(path: str | Path):
@@ -271,6 +286,32 @@ class Sam3Adapter(Adapter):
             enabled="cuda" in self.device and self.dtype != "float32",
         )
 
+    # ------------------------------------------------------------------ #
+    # 可选耗时统计（benchmark / profiling 用；不传 timings 时零额外开销）
+    # ------------------------------------------------------------------ #
+
+    def _mark(self, timings: dict[str, Any] | None) -> float:
+        """记录一个已同步的起点；timings 为空时返回 0。"""
+        if timings is None:
+            return 0.0
+        _cuda_sync()
+        return time.perf_counter()
+
+    @staticmethod
+    def _acc(timings: dict[str, Any] | None, key: str, started: float) -> None:
+        """把 started 到现在的耗时累加到 timings[key]。"""
+        if timings is None or not started:
+            return
+        _cuda_sync()
+        timings[key] = round(
+            float(timings.get(key, 0.0)) + (time.perf_counter() - started), 4,
+        )
+
+    def _encode_cache_hit(self, cache_key: str | None) -> bool:
+        if not cache_key:
+            return False
+        return f"{cache_key}@{self.resolution}" in self._feature_cache
+
     def encode(self, image, cache_key: str | None = None) -> dict[str, Any]:
         """跑 backbone，返回 inference_state。
 
@@ -327,11 +368,30 @@ class Sam3Adapter(Adapter):
             dummy = self.model.backbone.forward_text(["visual"], device=self.device)
         backbone.update(dummy)
 
-    def _grounding(self, state: dict[str, Any], threshold: float) -> dict[str, Any]:
+    def _encode_text(self, state: dict[str, Any], text: str) -> None:
+        """只跑文本编码，写回 backbone_out；不跑 grounding。
+
+        替代 `Sam3Processor.set_text_prompt` 的文本部分：后者内部会立刻执行
+        一次 `_forward_grounding`，而调用方紧接着还会用 `_grounding` 再跑一次
+        （为了拿 presence 分数），第一次的结果会被完全覆盖。这里只做
+        `forward_text`，让每次标注只执行一次 grounding。
+        """
+        import torch
+
+        with torch.inference_mode():
+            text_outputs = self.model.backbone.forward_text(
+                [text], device=self.device,
+            )
+        state["backbone_out"].update(text_outputs)
+
+    def _grounding(
+        self, state: dict[str, Any], threshold: float,
+    ) -> dict[str, Any]:
         """跑 grounding 并把结果写回 state，额外记录 presence 分数。
 
         复刻 Sam3Processor._forward_grounding（见模块 docstring 的说明），
-        失败则回退到库实现。
+        失败则回退到库的 `_forward_grounding`。调用方此时已经完成文本编码
+        （`_encode_text`）或 `"visual"` 占位编码，回退只需要重跑 grounding。
 
         ⚠️ 必须在本函数内进入 inference_mode：`set_image` 带
         `@torch.inference_mode()` 装饰器，其产出的 `backbone_out` 是**推理张量**，
@@ -393,9 +453,26 @@ class Sam3Adapter(Adapter):
                 )
             else:
                 logger.debug("自实现 grounding 失败(%s)，回退到库实现", exc)
-            state = self.processor.set_confidence_threshold(threshold, state)
-            state["presence"] = None
-            return state
+            return self._grounding_fallback(state, threshold)
+
+    def _grounding_fallback(
+        self, state: dict[str, Any], threshold: float,
+    ) -> dict[str, Any]:
+        """自实现 grounding 失败时走库的 `_forward_grounding`。
+
+        文本特征（或 `"visual"` 占位特征）在进入 `_grounding` 前已经写好，
+        这里不再调用 `set_text_prompt`——否则它会按遗留阈值先 ground 一次，
+        再被下面的调用覆盖，回退路径反而最慢。先设置阈值再 grounding，只跑一次。
+
+        ⚠️ 回退本身失败时**不吞异常**：尤其是 OOM——吞掉会让 worker 写出一个
+        「成功但 0 检出」的作业，重试与 `oom_guard` 都失效。让异常向上抛，
+        由作业级重试/显存保护处理。
+        """
+        self._ensure_prompt_slots(state)
+        self.processor.confidence_threshold = threshold
+        state = self.processor._forward_grounding(state)
+        state["presence"] = None
+        return state
 
     @staticmethod
     def _to_detections(state: dict[str, Any], label: str) -> list[Detection]:
@@ -446,20 +523,56 @@ class Sam3Adapter(Adapter):
         label: str = "",
         cache_key: str | None = None,
         reset: bool = True,
+        timings: dict[str, Any] | None = None,
     ) -> list[Detection]:
-        """文本提示：分割出图中该概念的全部实例。"""
+        """文本提示：分割出图中该概念的全部实例。
+
+        ``timings`` 传入时原地累加各阶段耗时（秒），供 benchmark 拆解：
+        load / encode / text / grounding / postprocess / total。
+        每次调用只执行一次 grounding（文本编码单独做）。
+        """
+        t_all = self._mark(timings)
+        t = self._mark(timings)
         self.load()
+        self._acc(timings, "load_s", t)
+
+        cached = self._encode_cache_hit(cache_key)
+        t = self._mark(timings)
         state = self.encode(image, cache_key=cache_key)
+        self._acc(timings, "encode_s", t)
+        if timings is not None:
+            timings["encode_calls"] = int(timings.get("encode_calls", 0)) + 1
+            timings["encode_hits"] = int(timings.get("encode_hits", 0)) + int(cached)
+            timings["encode_cached"] = bool(cached)
+
         with self._lock, self._autocast():
             if reset:
                 self.processor.reset_all_prompts(state)
             if text:
-                state = self.processor.set_text_prompt(prompt=text, state=state)
+                self._ensure_prompt_slots(state)
+                t = self._mark(timings)
+                self._encode_text(state, text)
+                self._acc(timings, "text_s", t)
+
+                t = self._mark(timings)
                 state = self._grounding(state, confidence)
+                self._acc(timings, "grounding_s", t)
+                if timings is not None:
+                    timings["grounding_calls"] = int(
+                        timings.get("grounding_calls", 0)
+                    ) + 1
             else:
                 state["masks"] = state["boxes"] = state["scores"] = None
+                if timings is not None:
+                    timings["total_s"] = round(time.perf_counter() - t_all, 4)
                 return []
-        return self._to_detections(state, label or text)
+
+        t = self._mark(timings)
+        dets = self._to_detections(state, label or text)
+        self._acc(timings, "postprocess_s", t)
+        if timings is not None:
+            timings["total_s"] = round(time.perf_counter() - t_all, 4)
+        return dets
 
     def annotate_with_boxes(
         self,
@@ -470,30 +583,68 @@ class Sam3Adapter(Adapter):
         confidence: float = 0.5,
         label: str = "",
         cache_key: str | None = None,
+        timings: dict[str, Any] | None = None,
     ) -> list[Detection]:
         """框提示（正/负样本）。
 
         ⚠️ 坐标是**本图**归一化 cxcywh。跨图搬运框只在同机位序列下有意义，
-        跨图迁移请用文本提示。
+        跨图迁移请用文本提示。``timings`` 语义与 ``annotate`` 相同。
         """
+        # 历史上「没有框也没有文本」会什么都不跑、返回空结果；保持该语义，
+        # 避免用 dummy geometric prompt 跑出无意义的检出。
+        if not boxes and not text:
+            return []
+        t_all = self._mark(timings)
+        t = self._mark(timings)
         self.load()
+        self._acc(timings, "load_s", t)
+
+        cached = self._encode_cache_hit(cache_key)
+        t = self._mark(timings)
         state = self.encode(image, cache_key=cache_key)
+        self._acc(timings, "encode_s", t)
+        if timings is not None:
+            timings["encode_calls"] = int(timings.get("encode_calls", 0)) + 1
+            timings["encode_hits"] = int(timings.get("encode_hits", 0)) + int(cached)
+            timings["encode_cached"] = bool(cached)
+
         with self._lock, self._autocast():
             self.processor.reset_all_prompts(state)
             self._ensure_prompt_slots(state)
+            t = self._mark(timings)
             if text:
-                state = self.processor.set_text_prompt(prompt=text, state=state)
-            self._append_boxes_bulk(boxes, state)
+                self._encode_text(state, text)
+            else:
+                self._ensure_visual_text(state)
+            # 框挂载也算提示准备；逐框回退的 grounding 会在这里被计数。
+            self._append_boxes_bulk(boxes, state, timings=timings)
+            self._acc(timings, "text_s", t)
+
+            t = self._mark(timings)
             state = self._grounding(state, confidence)
-        return self._to_detections(state, label or text)
+            self._acc(timings, "grounding_s", t)
+            if timings is not None:
+                timings["grounding_calls"] = int(
+                    timings.get("grounding_calls", 0)
+                ) + 1
+
+        t = self._mark(timings)
+        dets = self._to_detections(state, label or text)
+        self._acc(timings, "postprocess_s", t)
+        if timings is not None:
+            timings["total_s"] = round(time.perf_counter() - t_all, 4)
+        return dets
 
     def _append_boxes_bulk(
-        self, boxes: list[tuple[float, float, float, float, bool]], state: dict[str, Any]
+        self, boxes: list[tuple[float, float, float, float, bool]],
+        state: dict[str, Any], *,
+        timings: dict[str, Any] | None = None,
     ) -> None:
         """一次性把所有框挂到 geometric_prompt 上。
 
         `add_geometric_prompt` 每调一次就跑一遍 grounding，N 个框就是 N 次前向；
-        这里直接批量 append，只跑一次。失败则回退到逐个调用（慢但一定对）。
+        这里直接批量 append，只跑一次。失败则回退到逐个调用（慢但一定对），
+        逐个调用产生的 grounding 数记进 ``timings["grounding_calls"]``。
         """
         import torch
 
@@ -511,6 +662,10 @@ class Sam3Adapter(Adapter):
             logger.debug("批量 append_boxes 失败(%s)，回退逐框调用", exc)
             for (cx, cy, w, h, is_pos) in boxes:
                 self.processor.add_geometric_prompt([cx, cy, w, h], bool(is_pos), state)
+                if timings is not None:
+                    timings["grounding_calls"] = int(
+                        timings.get("grounding_calls", 0)
+                    ) + 1
 
     def refine(
         self,
@@ -549,7 +704,7 @@ class Sam3Adapter(Adapter):
             self.processor.reset_all_prompts(state)
             self._ensure_prompt_slots(state)
             if text:
-                state = self.processor.set_text_prompt(prompt=text, state=state)
+                self._encode_text(state, text)
             else:
                 self._ensure_visual_text(state)
             self._append_boxes_bulk(norm_boxes, state)

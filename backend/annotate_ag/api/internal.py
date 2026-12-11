@@ -20,7 +20,7 @@ from .. import db
 from ..config import get_config
 from ..schemas import TaskSpec
 from ..services import repository as repo
-from ..services.review_signals import basic_signals, should_enqueue
+from ..services.review_signals import basic_signals, basic_signals_by_class, should_enqueue
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -48,6 +48,7 @@ class ResultIn(BaseModel):
     detections: list[dict] = Field(default_factory=list)
     masks: list[dict] = Field(default_factory=list)
     presence: float | None = None
+    class_presence: dict[str, float] = Field(default_factory=dict)
     timings: dict[str, Any] = Field(default_factory=dict)
     error: str = ""
 
@@ -220,20 +221,55 @@ def submit_result(body: ResultIn) -> dict:
     # 基础校验信号：probe 校准 + 全局保守默认值
     cfg = get_config()
     review_threshold = float(cfg.get("verify.review_score_threshold", 0.5))
-    signals = basic_signals(
-        body.detections, body.presence, spec.method.confidence, written,
-        image_width=int(image.get("width") or 0),
-        image_height=int(image.get("height") or 0),
-        calibration=getattr(spec.verification, "review", None),
-        clip_low=float(cfg.get("verify.clip_low", 0.18)),
-        small_box_ratio=float(cfg.get("verify.small_box_ratio", 0.02)),
-        zero_suspicious_absence_rate=float(
-            cfg.get("verify.zero_suspicious_absence_rate", 0.2)
-        ),
-        count_high_factor=float(cfg.get("verify.count_high_factor", 2.0)),
-        count_high_min_extra=float(cfg.get("verify.count_high_min_extra", 3)),
-        dup_iou=float(cfg.get("verify.dup_iou", 0.5)),
-    )
+
+    class_review = {
+        c.name: c.review for c in spec.classes if c.review is not None
+    }
+    legacy_multi = len(spec.classes) > 1 and not class_review
+
+    if legacy_multi:
+        signals = basic_signals(
+            body.detections, body.presence, spec.method.confidence, written,
+            image_width=int(image.get("width") or 0),
+            image_height=int(image.get("height") or 0),
+            calibration=getattr(spec.verification, "review", None),
+            clip_low=float(cfg.get("verify.clip_low", 0.18)),
+            small_box_ratio=float(cfg.get("verify.small_box_ratio", 0.02)),
+            zero_suspicious_absence_rate=float(
+                cfg.get("verify.zero_suspicious_absence_rate", 0.2)
+            ),
+            count_high_factor=float(cfg.get("verify.count_high_factor", 2.0)),
+            count_high_min_extra=float(cfg.get("verify.count_high_min_extra", 3)),
+            dup_iou=float(cfg.get("verify.dup_iou", 0.5)),
+        )
+    else:
+        thresholds = {
+            c.name: spec.resolved_class_params(c)["confidence"] for c in spec.classes
+        }
+        calibrations = dict(class_review)
+        if len(spec.classes) == 1 and not calibrations:
+            only_cls = spec.classes[0]
+            if spec.verification.review is not None:
+                calibrations[only_cls.name] = spec.verification.review
+        signals = basic_signals_by_class(
+            body.detections,
+            thresholds=thresholds,
+            calibrations=calibrations,
+            class_presence=body.class_presence,
+            class_counts=class_counts,
+            primary_name=primary.name if primary else "",
+            image_width=int(image.get("width") or 0),
+            image_height=int(image.get("height") or 0),
+            clip_low=float(cfg.get("verify.clip_low", 0.18)),
+            small_box_ratio=float(cfg.get("verify.small_box_ratio", 0.02)),
+            zero_suspicious_absence_rate=float(
+                cfg.get("verify.zero_suspicious_absence_rate", 0.2)
+            ),
+            count_high_factor=float(cfg.get("verify.count_high_factor", 2.0)),
+            count_high_min_extra=float(cfg.get("verify.count_high_min_extra", 3)),
+            dup_iou=float(cfg.get("verify.dup_iou", 0.5)),
+        )
+
     signals["review_threshold"] = review_threshold
     if should_enqueue(signals, review_threshold):
         repo.upsert_review_item(

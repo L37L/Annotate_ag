@@ -1,6 +1,6 @@
 # Annotate_ag 功能与测试文档
 
-> 版本：0.2.9（2026-12-07）
+> 版本：0.2.11（2026-12-11）
 > 本文同时回答两个问题：**现在有什么功能**、**怎么验证它没坏**。
 
 ---
@@ -23,7 +23,7 @@
 | 导入标签 | COCO、YOLO detect/segment，类别映射、负样本统计、批次替换 | 工作台「导入标签」 | ✅ |
 | 对比复核 | Agent 发起对比任务、逐实例采用/保留/两者都留/删原 | Agent 对话 → 复核队列 | ✅ |
 | 导出 | YOLO detect/segment、COCO、VOC、LabelMe | 导出页 | ✅ |
-| 多类别 | 任务 spec 支持多个类别 | API | ⚠️ 引擎支持，UI 默认单类 |
+| 多类别 | 任务 spec 支持多个类别，每类独立提示词/同义词/负向词及 confidence/NMS；多类任务复用 image encoder | Agent 计划卡片 / API | ✅（每类需 probe；参数留空继承任务级） |
 | WebSocket | 任务进度、Agent 事件 | 前端自动 | ✅ |
 | 应用层鉴权 | 用户/角色体系 | — | ❌ 由反向代理 Basic Auth 兜底 |
 | 3D 标注 | 点云 3D 框/跟踪 | — | ❌ 调研阶段 |
@@ -91,7 +91,12 @@
 - 任务拆成按图 job，worker 主动拉取；
 - 支持 tiling、precision=fast/standard/precise；
 - 主提示词零检出时可用 synonyms 兜底；
-- 失败 job 可重试，任务可取消。
+- 失败 job 可重试，任务可取消；
+- 每张图记录阶段耗时（decode / image encoder / text / grounding / mask 后处理 /
+  NMS / polygon-RLE），随 `job.result_json` 落库；`GET /api/tasks/{id}/timing`
+  返回引擎 s/图、墙钟 s/图、p50/p90、阶段占比、encoder 缓存命中率；
+- 阶段计时不改变检出；`grounding_calls/图` 2026-12-09 起为 1（修复前上游
+  `set_text_prompt` 内部一次 + 适配器一次），benchmark 的 `s/图` 只报告不参与门禁。
 
 ### 2.4 Agent
 
@@ -124,7 +129,12 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
   `compare_tiling` 两侧使用同一批图；统计返回 `sample_summary`；
 - `probe_variants` 在同一批图上比较 2~4 个说法，按零检出率/每图检出/CLIP margin
   确定性推荐；`negatives`（CLIP 负向词）可出现在 probe 与 `create_task` 里，
-  写入 `ClassSpec.negative_en`，只影响 margin 证据与复核补分，不改变 SAM3 检出。
+  写入 `ClassSpec.negative_en`，只影响 margin 证据与复核补分，不改变 SAM3 检出；
+- 多类别可逐类设置 `confidence` / `nms_iou` / `nms_containment` /
+  `nms_seam_containment`：显式值 > 任务级默认 > pydantic 默认。`confidence`
+  未给时用该类自己的 probe 建议（不再取所有类最小值）；`method.confidence`
+  仍写各类最小值，仅用于兼容旧 worker/旧复核。计划卡片每行可编辑，留空表示
+  继承任务级值；逐类 probe 校准写入 `classes[].review`。
 
 体验与回答：
 
@@ -148,6 +158,9 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
   `summary_keep_recent` 条保留原文，Mem0 继续提供长期事实；摘要按 user 消息
   边界切分，不拆开 tool_call/tool 结果；`list_messages` 返回最近 N 条而不是最旧
   N 条。摘要失败保留旧摘要，`_trim_history` 仍作最后防线；
+- 工具结果里的拼图会自动露出：`probe_prompt` 的顶层拼图、`compare_tiling` 的
+  「全图/分块」两张、`probe_variants` 推荐变体的一张；拼图文件名含
+  `full`/`tile` 与参数摘要，off/on 不再互相覆盖；
 - 探测拼图在中央区域打开后，`Ctrl/Cmd+滚轮` 缩放、普通滚轮上下移动、
   `Shift+滚轮` 左右移动、拖动平移、`F` 适应窗口，和普通画布一致；
 - 对话变长后确认卡片（提问/计划/删除）和任务结果卡片不会再被对话列表压扁：
@@ -270,11 +283,15 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_import_parsers.py` | COCO 单段/多段 polygon、bbox-only、未压缩/压缩 RLE、iscrowd；YOLO detect/segment、非法行、split、负样本提示、class.txt 自动识别、类别文件缺失/显式 ID/1 起行号、部分名称不按行号猜、历史映射建议、占位类别名拒绝、source_names 写入 external_class |
 | `test_comparison_match.py` | 五类差异、同类别优先、mask 优先、阈值上下、空 baseline/候选 |
 | `test_comparison_actions.py` | 五种决策、重复/非法动作、stale baseline、批量 resolve-all（多候选一次写入）、finalize（保留原/全部采用新、候选清理、missing 保留）、recompute、cancel/retry/delete、迟到回传 |
-| `test_bench_metrics.py` | 回归指标：PRF/IoU、贪心实例匹配、语义连通域、YOLO GT、零检出、复核命中/召回、严重错误图、复核召回@预算、边际精度、修正率 |
+| `test_bench_metrics.py` | 回归指标：PRF/IoU、贪心实例匹配、语义连通域、YOLO GT、零检出、复核命中/召回、严重错误图、复核召回@预算、边际精度、修正率；timing 加权合并 |
+| `test_annotate_timing.py` | annotate_image 阶段耗时合并：非 tiling / tiling 累加、encoder 命中标记、NMS 计时 |
+| `test_adapter_text_grounding.py` | 文本路径只编码不提前 grounding：annotate / annotate_with_boxes / refine（含纯几何）只调用一次 `_grounding`；失败回退库的 `_forward_grounding`（只重跑 grounding、不重复文本编码），回退再失败必须上抛；逐框 append 回退按框累计 grounding 数；空框+空文本返回空 |
+| `test_task_timing.py` | 任务级耗时聚合：sum/mean/p50/p90、阶段和、缓存命中率、缺失 timings 容忍、墙钟时间 |
 | `test_bench_plan.py` | 回归流程：抽样确定性、Agent 计划校验与回答规则、任务复用按图片集匹配、基线状态比较、复核策略版本/设备差异、历史行、复核按 task 过滤 |
 | `test_plan_policy.py` | probe 驱动的阈值/分块/复核校准纯函数（无类别常量）；大目标分块否决、期望每图均值取最近阈值档 |
-| `test_probe_tools.py` | probe threshold_scan、compare_tiling、recommend_params、create_task 附带 verification.review；协议强制（无 probe/无 compare_tiling 拒绝、缺省用推荐值、偏离给警告）；probe_variants 选优与 negatives |
-| `test_tiling_postprocess.py` | 跨 tile seam 合并（相邻 tile 碎片合并、同 tile 不合并、无交集不合并）、`_remap` 记录 tile_box、annotate_image 端到端 |
+| `test_probe_tools.py` | probe threshold_scan、compare_tiling、recommend_params、create_task 附带 verification.review；协议强制（无 probe/无 compare_tiling 拒绝、缺省用推荐值、偏离给警告）；多类别计划（逐类 probe、重复类名拒绝、混合分块建议关闭、复核校准聚合、逐类 confidence/NMS 写入与任务级继承）；probe_variants 选优与 negatives |
+| `test_class_params.py` | `ClassSpec` 逐类参数回退 method；worker 主调用与同义词兜底都使用逐类值、timings 记录 class_params；`basic_signals_by_class` 单类等价、多类取最大分、逐类灰区/零检出校准 |
+| `test_tiling_postprocess.py` | 跨 tile seam 合并（相邻 tile 碎片合并、同 tile 不合并、无交集不合并）、`_remap` 记录 tile_box、annotate_image 端到端；多类别 tile cache_key 稳定、无 cache_key 时不缓存 |
 | `test_storage_sampling.py` | 分层抽样覆盖尺寸两端、n 超出池、极小 n、确定性、旧 `sample_refs` 不变 |
 | `test_device_selection.py` | 多卡 auto 选空闲、dtype 回退、exclude、CUDA_VISIBLE_DEVICES 映射、load failover |
 | `test_vlm_review.py` | VLM 抽查预算/候选、只写复核证据不删标注、零检出整图检查、幂等/force、Agent 工具 |
@@ -302,14 +319,15 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `scripts/e2e_test.py` | 建项目→索引→任务→标注→导出 | API + worker |
 | `scripts/eval_cityscapes_val.py` | Cityscapes 人工标注评测（历史） | API |
 | `scripts/eval_gqyyz_water.py` | gqyyz「水」评测（历史） | API |
-| `scripts/bench_regression.py` | 固定回归集 v1：build / 纯 SAM3 baseline / Agent 候选 | API + worker + Agent |
+| `scripts/bench_regression.py` | 固定回归集 v1：build / 纯 SAM3 baseline / Agent 候选；报告与历史表记录引擎/墙钟 s/图 | API + worker + Agent |
+| `scripts/profile_annotation.py` | 单图推理耗时拆解：encode/text/grounding/postprocess/NMS/序列化；支持多提示词复用 encoder、tiling 开/关（含 tile 级缓存命中） | GPU（直接加载 SAM3） |
 | `scripts/fixed_sample_eval.py` | 逐步评测：8 类 × 16 张固定抽样，base / tiling（含 seam 前后）/ agent profile；输出 Δpred、marginal precision、重复对、复核召回 | API + worker |
 
 ### 3.3 测试矩阵
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/分层抽样 | **273 通过 / 0 失败**（2026-12-08） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/多类别计划/分层抽样/耗时聚合 | **298 通过 / 0 失败**（2026-12-10） |
 | 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-12-02） |
 | 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 38/38（2026-12-03，需离线模型缓存） |
 | 工具 | `python scripts/smoke_tools.py` | 25 工具、探测、复核、删除、对比工具定义 | 42/42（2026-11-24） |
@@ -394,10 +412,12 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | FE-16 | 模型按需加载 | API 启动/面板挂载/输入框聚焦都不再调 warmup；纯文本问答不触发 SAM3/VLM；只有 probe/视觉工具才显示冷加载提示 | ✅（2026-12-07：卸载 SAM3 后纯文本「你好」2.2s、无工具调用、SAM3 仍未加载；首次 probe 54s 后 loaded=true） |
 | FE-17 | 长会话滚动摘要 | 未摘要消息达到条数/字符阈值后后台生成摘要；最近 20 条保留原文；摘要注入在项目上下文之后、Mem0 之前；失败保留旧摘要 | ✅（15 项单测通过；158 条真实会话首次摘要 13.5s/941 字，滚动更新 14.4s/1049 字；本地预算收紧后 prompt 41.9k→10.1k tokens） |
 | FE-18 | 慢请求可定位 | 响应带 `Server-Timing` / `X-Response-Time-ms`；`perf_probe.py` 对比直连/代理/隧道；图库悬停预取限 2 并发；缩略图预热给前台让路 | ✅（本机直连/Vite 代理：项目列表 82/73ms、图片列表 46/44ms、缩略图 26/13ms、标注 JSON 93/66ms；原图 2.2MB 约 33ms。隧道地址需用 `--tunnel` 实测） |
+| FE-19 | 工具结果拼图不再丢 | `compare_tiling` 的 off/on 拼图嵌在子对象里，前端现在会提取并分别标为「全图/分块」；拼图文件名加入模式与参数摘要，off/on 不再写同一文件；`probe_variants` 展示推荐变体的拼图 | ✅（typecheck/build；`test_compare_tiling_returns_both_modes` 断言两个 URL 不同；旧会话消息重新渲染后可显示拼图） |
+| FE-20 | 计划卡片逐类参数 | 每个类别行可编辑 confidence 与 NMS（留空继承任务级，placeholder 显示继承值）；「用建议」按该 prompt 的 probe 建议填值；全局滑杆在多变类时标为「未单独设置的类别」的默认值；全局与逐类 NMS 都有范围校验 | ✅（typecheck/build；`test_create_task_per_class_confidence_and_nms`、`test_create_task_task_level_nms_inherited`；浏览器待手工验收） |
 
 **结论**：v0.2 核心链路（导入 → 对比 → 逐实例决策 → 复核收尾 → 导出 → 删除批次）
-已被自动化覆盖并通过；v0.2 的 39 项 + 回归评测的 22 项单测全部通过，导入对比冒烟 29/29，前端检查通过，
-全量测试未出现新增失败。尚未自动化的是浏览器内对比画布的缩放、点选与视觉叠加，
+已被自动化覆盖并通过；当前全量 306 项单测（含回归评测）全部通过，导入对比冒烟 29/29，
+前端 typecheck/build 通过，全量测试未出现新增失败。尚未自动化的是浏览器内对比画布的缩放、点选与视觉叠加，
 发布前需按 `smoke_frontend.py` + 手工走一遍导入/对比/决策流程。
 
 ### 3.5.1 复核对比体验修复（2026-11-25）

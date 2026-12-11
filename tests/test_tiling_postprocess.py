@@ -86,12 +86,50 @@ class _FullCropAdapter:
 
     def __init__(self):
         self.calls = 0
+        self.cache_keys: list[str | None] = []
 
-    def annotate(self, image, *, text, confidence, label="", cache_key=None):
+    def annotate(self, image, *, text, confidence, label="", cache_key=None,
+                 timings=None):
         self.calls += 1
+        self.cache_keys.append(cache_key)
         w, h = image.size
         mask = np.ones((h, w), dtype=bool)
+        if timings is not None:
+            timings["encode_s"] = 0.1
+            timings["text_s"] = 0.05
+            timings["grounding_s"] = 0.2
+            timings["postprocess_s"] = 0.01
+            timings["encode_calls"] = 1
+            timings["encode_hits"] = int(cache_key is not None)
+            timings["grounding_calls"] = 1
         return [Detection(bbox=(0, 0, w, h), score=0.9, mask=mask, label=text)]
+
+
+def test_tiling_forwards_stable_tile_cache_keys():
+    """多类别复用：同一张图两次标注（模拟两个类别）的 tile key 必须一致。"""
+    image = Image.new("RGB", (200, 100), (10, 20, 30))
+    tiling = {"enabled": True, "grid": [2, 1], "overlap": 0.2}
+
+    adapter = _FullCropAdapter()
+    annotate_image(adapter, image, text="car", tiling=tiling,
+                   cache_key="img.jpg#job")
+    first = list(adapter.cache_keys)
+    annotate_image(adapter, image, text="person", tiling=tiling,
+                   cache_key="img.jpg#job")
+    second = adapter.cache_keys[len(first):]
+
+    assert first == second
+    assert len(first) == 2
+    assert len(set(first)) == 2
+    assert all(key and "#tile" in key for key in first)
+
+
+def test_tiling_without_cache_key_does_not_cache():
+    image = Image.new("RGB", (200, 100), (10, 20, 30))
+    tiling = {"enabled": True, "grid": [2, 1], "overlap": 0.2}
+    adapter = _FullCropAdapter()
+    annotate_image(adapter, image, text="water", tiling=tiling)
+    assert adapter.cache_keys == [None, None]
 
 
 def test_annotate_image_merges_cross_tile_fragments():

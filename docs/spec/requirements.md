@@ -1,6 +1,6 @@
 # Annotate_ag 需求文档
 
-> 版本：0.2.9（2026-12-07）
+> 版本：0.2.11（2026-12-11）
 > 一句话：用自然语言驱动 SAM3，完成图像检测/分割标注、复核与导出的视觉标注工作台。
 
 ---
@@ -52,7 +52,7 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | R11 | 视觉能力 | embedding 打分、VLM 场景描述/命名/标注查验、零检出/低分复查 |
 | R12 | 长期记忆 | Mem0 跨会话记住项目偏好/事实；不可用时自动降级 |
 | R13 | 质量复查工具 | 按分数/面积检索标注、列出零检出、送复核、按图补跑 |
-| R14 | 多类别任务 API | 引擎支持逐类推理，任务 spec 可包含多个类别 |
+| R14 | 多类别任务 | 引擎支持逐类推理并复用 image encoder；Agent/计划卡片/API 均可创建多类任务，每类独立提示词，每一类都需 probe；每类可独立设置 confidence/NMS（留空继承任务级），计划卡片展示逐类建议与偏差警告；tiling 仍为任务级 |
 
 ### 3.3 P2：后续扩展
 
@@ -130,6 +130,18 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | R44 | 复核信号覆盖多检 | `basic_signals` 增加 `count_high`（每图检出数 ≥ max(factor × probe 均值, probe 均值 + min_extra)，默认 2.0 / 3）与 `dup_pairs`（同图同类近重复框对数，IoU > 0.5 或包含度 > 0.9）。二者不改变检测结果，只提高可疑图片的复核分；旧任务没有校准值时行为不变。阈值在 `verify.count_high_factor` / `count_high_min_extra` / `dup_iou` 可调 |
 | R45 | probe 抽样覆盖尺寸两端 | `probe_prompt` 按图像短边分 3 层抽样（`seed` 固定），统计返回 `sample_summary`（抽样短边 min/中位/max 与全池中位）。同一文件夹的重复 probe（含 `compare_tiling` 的两次）使用同一确定性样本；纯随机抽样不得成为默认 |
 | R46 | 提示词变体与 CLIP 负向 margin | `probe_variants` 在同一批分层样本上比较 2~4 个说法，返回每变体的零检出率/每图检出/CLIP margin/presence，并确定性推荐（先剔除零检出率 >50% 或零检出者，再按 margin 高、零检出低排序）。`probe_prompt` / `probe_variants` / `create_task` 接受 `negatives`，CLIP margin = pos − max(负词)；负词写入 `ClassSpec.negative_en`，复核补分优先使用，SAM3 文本接口不接受负向输入、检出不变。probe 的 CLIP 打分按每批 32 个裁剪发送，单批超时/失败只影响该批，不丢整图 margin |
+
+### 3.12 推理耗时可观测（2026-12-09）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R47 | 单图耗时可拆解、可比较 | `annotate_image` 记录 `decode/load/encode/text/grounding/postprocess/nms/preprocess/serialize` 各阶段耗时与 `grounding_calls`，随 `job.result_json` 落库；`GET /api/tasks/{id}/timing` 聚合引擎 s/图、墙钟 s/图、p50/p90、阶段占比、encoder 缓存命中率。回归评测把 `s/图` 写进报告与运行历史（旧 run 显示 `—`）。耗时指标只做报告，**不参与** improved/regression 状态判定；不改变任何检出结果 |
+
+### 3.13 逐类别推理参数（2026-12-11）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R48 | 每类可独立设置 confidence / NMS | `ClassSpec` 增加可选 `confidence` / `nms_iou` / `nms_containment` / `nms_seam_containment`，`None` 继承 `MethodSpec`；worker 按类解析并传入 `annotate_image`，同义词兜底同样生效；`job.result_json.timings.class_params` 记录每类有效值，worker 额外返回 `class_presence`。Agent/计划卡片逐类可编辑，缺省 confidence 用该类 probe 建议，`method.confidence` 写各类最小值仅作旧消费方兼容；逐类复核校准写入 `classes[].review`，复核分按类计算后取最大值合并、计数信号求和。旧任务/旧 spec 行为不变，对比任务仍使用任务级参数 |
 
 ---
 

@@ -21,10 +21,44 @@ from ..adapters.base import Detection
 
 logger = logging.getLogger(__name__)
 
+# 适配器可选上报的阶段耗时；tiling 时按块累加。
+_COUNT_KEYS = {"encode_calls", "encode_hits", "grounding_calls"}
+_STAGE_KEYS = {
+    "load_s", "encode_s", "text_s", "grounding_s", "postprocess_s",
+}
+
+
+def _merge_stage(acc: dict[str, Any], stage: dict[str, Any] | None) -> None:
+    """把适配器的阶段耗时合并进 annotate_image 的 timings（tiling 时累加）。"""
+    if not stage:
+        return
+    for key, value in stage.items():
+        if key in _COUNT_KEYS:
+            acc[key] = int(acc.get(key, 0)) + int(value)
+        elif key == "encode_cached":
+            # 任意一块未命中就按未命中算，避免低估 encoder 成本
+            acc[key] = bool(acc.get(key, True)) and bool(value)
+        elif key in _STAGE_KEYS and isinstance(value, (int, float)):
+            acc[key] = round(float(acc.get(key, 0.0)) + float(value), 4)
+
 
 # --------------------------------------------------------------------------- #
 # 分块
 # --------------------------------------------------------------------------- #
+
+def tile_cache_key(
+    cache_key: str | None, tile: tuple[int, int, int, int],
+) -> str | None:
+    """给单个 tile 生成稳定的缓存键。
+
+    多类别任务会为同一张图的不同类别重复走 tiling；坐标相同的 tile 是同一块
+    像素，可以复用 backbone 编码。坐标进键里，换网格/重叠不会串用旧特征。
+    """
+    if not cache_key:
+        return None
+    x0, y0, x1, y1 = tile
+    return f"{cache_key}#tile{x0}_{y0}_{x1}_{y1}"
+
 
 def make_tiles(width: int, height: int, grid: tuple[int, int] = (2, 2),
                overlap: float = 0.2) -> list[tuple[int, int, int, int]]:
@@ -256,19 +290,24 @@ def annotate_image(
     width, height = image.size
 
     if not use_tiling:
+        stage: dict[str, Any] = {}
         if box_prompts:
             dets = adapter.annotate_with_boxes(
                 image, boxes=box_prompts, text=text,
                 confidence=confidence, label=label, cache_key=cache_key,
+                timings=stage,
             )
         else:
             dets = adapter.annotate(
                 image, text=text, confidence=confidence,
-                label=label, cache_key=cache_key,
+                label=label, cache_key=cache_key, timings=stage,
             )
+        _merge_stage(times, stage)
         raw = len(dets)
+        t_nms = time.perf_counter()
         dets = nms(dets, iou_threshold=nms_iou,
                    containment_threshold=nms_containment, merge=True)
+        times["nms_s"] = round(time.perf_counter() - t_nms, 4)
         times.update({
             "tiles": 1,
             "raw_detections": raw,
@@ -281,19 +320,33 @@ def annotate_image(
         tiles = make_tiles(width, height, grid, overlap)
 
         all_dets: list[Detection] = []
-        for (x0, y0, x1, y1) in tiles:
+        for tile in tiles:
+            x0, y0, x1, y1 = tile
+            t_crop = time.perf_counter()
             crop = image.crop((x0, y0, x1, y1))
-            part = adapter.annotate(crop, text=text, confidence=confidence, label=label)
+            times["preprocess_s"] = round(
+                float(times.get("preprocess_s", 0.0))
+                + (time.perf_counter() - t_crop), 4,
+            )
+            stage = {}
+            part = adapter.annotate(
+                crop, text=text, confidence=confidence, label=label,
+                cache_key=tile_cache_key(cache_key, tile),
+                timings=stage,
+            )
+            _merge_stage(times, stage)
             for d in part:
                 all_dets.append(_remap(
                     d, x0, y0, width, height, tile_box=(x0, y0, x1, y1),
                 ))
 
+        t_nms = time.perf_counter()
         dets = nms(
             all_dets, iou_threshold=nms_iou,
             containment_threshold=nms_containment, merge=True,
             seam_containment=nms_seam_containment,
         )
+        times["nms_s"] = round(time.perf_counter() - t_nms, 4)
         times.update({
             "tiles": len(tiles),
             "raw_detections": len(all_dets),

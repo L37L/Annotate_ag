@@ -954,6 +954,122 @@ def task_progress(task_id: str) -> dict[str, int]:
     }
 
 
+_TIMING_STAGE_KEYS = (
+    "decode_s", "load_s", "encode_s", "text_s", "grounding_s",
+    "postprocess_s", "nms_s", "preprocess_s", "serialize_s",
+)
+
+
+def _percentile(values: Sequence[float], q: float) -> float | None:
+    """最近秩百分位（q=0.5/0.9）；样本少时也不会插值出不存在的时间。"""
+    if not values:
+        return None
+    ordered = sorted(float(v) for v in values)
+    idx = min(len(ordered) - 1, max(0, int(round(q * len(ordered))) - 1))
+    return ordered[idx]
+
+
+def task_timing(task_id: str) -> dict[str, Any] | None:
+    """汇总任务内已完成作业的耗时，供 benchmark / 诊断读取。
+
+    数据来自 ``job.result_json["timings"]``（worker 回传时落库），不读 worker、
+    不建新表。老任务的 timings 只有 ``total``，阶段值按 0 计并体现在
+    ``stages``/``missing`` 上，不会报错。
+    """
+    task = get_task(task_id)
+    if task is None:
+        return None
+
+    rows = db.query_all(
+        "SELECT result_json FROM job WHERE task_id = ? AND state = 'done'",
+        (task_id,),
+    )
+    totals: list[float] = []
+    stages = {key: 0.0 for key in _TIMING_STAGE_KEYS}
+    encode_calls = encode_hits = grounding_calls = 0
+    missing = 0
+
+    for row in rows:
+        try:
+            result = json.loads(row["result_json"] or "{}")
+        except (TypeError, ValueError):
+            missing += 1
+            continue
+        timings = result.get("timings") or {}
+        total = timings.get("total")
+        if total is None:
+            missing += 1
+            continue
+        totals.append(float(total))
+        job_stages = timings.get("stages") or {}
+        if job_stages:
+            # 新格式：worker 已在 job 顶层把各类别阶段耗时求和
+            for key, value in job_stages.items():
+                if key in stages and key not in ("decode_s", "serialize_s"):
+                    stages[key] += float(value or 0.0)
+            for key in ("decode_s", "serialize_s"):
+                stages[key] += float(timings.get(key, 0.0) or 0.0)
+        else:
+            # 旧格式：阶段值只存在 classes.<name> 里，逐类累加
+            for item in (timings.get("classes") or {}).values():
+                item = item or {}
+                for key in _TIMING_STAGE_KEYS[1:]:
+                    if key not in ("decode_s", "serialize_s"):
+                        stages[key] += float(item.get(key, 0.0) or 0.0)
+                stages["serialize_s"] += float(item.get("serialize_s", 0.0) or 0.0)
+            stages["decode_s"] += float(timings.get("decode_s", 0.0) or 0.0)
+        encode_calls += int(timings.get("encode_calls") or 0)
+        encode_hits += int(timings.get("encode_hits") or 0)
+        grounding_calls += int(timings.get("grounding_calls") or 0)
+
+    images = len(totals)
+    total_images = int(task.get("total") or 0) or images
+    wall_s = None
+    if task.get("started_at") and task.get("finished_at"):
+        wall_s = round(
+            float(task["finished_at"]) - float(task["started_at"]), 4,
+        )
+
+    stage_values = {key: round(value, 4) for key, value in stages.items()}
+    engine_s = round(sum(totals), 4) if totals else None
+    # decode 在 timings.total 之外，占比分母用「引擎 + 解码」，避免各阶段加起来 >100%
+    measured_s = (
+        engine_s + stage_values.get("decode_s", 0.0)
+        if engine_s is not None else None
+    )
+    stage_share: dict[str, float] = {}
+    if measured_s:
+        for key, value in stage_values.items():
+            stage_share[key] = round(value / measured_s, 4)
+        residual = measured_s - sum(stage_values.values())
+        if residual > 0:
+            stage_share["other_s"] = round(residual / measured_s, 4)
+
+    return {
+        "images": images,
+        "missing": missing,
+        "engine_s": engine_s,
+        "engine_per_image_s": (
+            round(engine_s / images, 4) if engine_s is not None and images else None
+        ),
+        "p50_s": _percentile(totals, 0.5),
+        "p90_s": _percentile(totals, 0.9),
+        "wall_s": wall_s,
+        "wall_per_image_s": (
+            round(wall_s / total_images, 4)
+            if wall_s is not None and total_images else None
+        ),
+        "stages": stage_values,
+        "stage_share": stage_share,
+        "encode_cache_hit_rate": (
+            round(encode_hits / encode_calls, 4) if encode_calls else None
+        ),
+        "grounding_calls_per_image": (
+            round(grounding_calls / images, 4) if images else None
+        ),
+    }
+
+
 def task_result_stats(task_id: str) -> dict[str, Any]:
     """任务完成后的结果统计，供 Agent 汇报与前端结果卡片使用。
 

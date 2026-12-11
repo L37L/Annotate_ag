@@ -21,7 +21,7 @@ from typing import Any
 from ..config import get_config
 from ..schemas import TaskSpec
 from . import repository as repo
-from .review_signals import basic_signals, should_enqueue
+from .review_signals import basic_signals, basic_signals_by_class, should_enqueue
 from .vision import get_vision_client
 
 logger = logging.getLogger(__name__)
@@ -53,6 +53,7 @@ def _recompute_review(
     *, task_id: str, image: dict[str, Any], annotations: list[dict[str, Any]],
     class_ids: set[int], threshold: float, review_threshold: float,
     clip_low: float, calibration: Any,
+    params_by_class: dict[int, dict[str, Any]] | None = None,
 ) -> bool:
     """用补分后的标注重算复核分；返回是否写入了复核项。"""
     own = [
@@ -62,27 +63,65 @@ def _recompute_review(
     ]
     if not own:  # 用户可能把自动结果全删了；不要因此重新入队
         return False
-    detections = [{
-        "bbox": _annotation_box(a),
-        "score": float(a.get("score") or 0.0),
-        "clip_score": float(a.get("clip_score") or 0.0),
-        "class_id": int(a.get("class_id", -1)),
-    } for a in own]
+
     cfg = get_config()
-    signals = basic_signals(
-        detections, None, threshold, len(own),
-        image_width=int(image.get("width") or 0),
-        image_height=int(image.get("height") or 0),
-        calibration=calibration,
-        clip_low=clip_low,
-        small_box_ratio=float(cfg.get("verify.small_box_ratio", 0.02)),
-        zero_suspicious_absence_rate=float(
-            cfg.get("verify.zero_suspicious_absence_rate", 0.2)
-        ),
-        count_high_factor=float(cfg.get("verify.count_high_factor", 2.0)),
-        count_high_min_extra=float(cfg.get("verify.count_high_min_extra", 3)),
-        dup_iou=float(cfg.get("verify.dup_iou", 0.5)),
-    )
+    if params_by_class:
+        detections = []
+        for ann in own:
+            cid = int(ann.get("class_id", -1))
+            row = params_by_class.get(cid)
+            if row is None:
+                continue
+            detections.append({
+                "bbox": _annotation_box(ann),
+                "score": float(ann.get("score") or 0.0),
+                "clip_score": float(ann.get("clip_score") or 0.0),
+                "class_id": cid,
+                "class_name": row["name"],
+            })
+
+        signals = basic_signals_by_class(
+            detections,
+            thresholds={
+                row["name"]: row["confidence"]
+                for row in params_by_class.values()
+            },
+            calibrations={
+                row["name"]: row["calibration"]
+                for row in params_by_class.values()
+            },
+            image_width=int(image.get("width") or 0),
+            image_height=int(image.get("height") or 0),
+            clip_low=clip_low,
+            small_box_ratio=float(cfg.get("verify.small_box_ratio", 0.02)),
+            zero_suspicious_absence_rate=float(
+                cfg.get("verify.zero_suspicious_absence_rate", 0.2)
+            ),
+            count_high_factor=float(cfg.get("verify.count_high_factor", 2.0)),
+            count_high_min_extra=float(cfg.get("verify.count_high_min_extra", 3)),
+            dup_iou=float(cfg.get("verify.dup_iou", 0.5)),
+        )
+    else:
+        detections = [{
+            "bbox": _annotation_box(a),
+            "score": float(a.get("score") or 0.0),
+            "clip_score": float(a.get("clip_score") or 0.0),
+            "class_id": int(a.get("class_id", -1)),
+        } for a in own]
+        signals = basic_signals(
+            detections, None, threshold, len(own),
+            image_width=int(image.get("width") or 0),
+            image_height=int(image.get("height") or 0),
+            calibration=calibration,
+            clip_low=clip_low,
+            small_box_ratio=float(cfg.get("verify.small_box_ratio", 0.02)),
+            zero_suspicious_absence_rate=float(
+                cfg.get("verify.zero_suspicious_absence_rate", 0.2)
+            ),
+            count_high_factor=float(cfg.get("verify.count_high_factor", 2.0)),
+            count_high_min_extra=float(cfg.get("verify.count_high_min_extra", 3)),
+            dup_iou=float(cfg.get("verify.dup_iou", 0.5)),
+        )
     signals["review_threshold"] = review_threshold
     if not should_enqueue(signals, review_threshold):
         return False
@@ -117,6 +156,23 @@ def rescore_task_clip(task_id: str, *, limit: int | None = None) -> dict[str, An
     class_ids: set[int] = set()
     class_prompts: dict[int, str] = {}
     class_negatives: dict[int, list[str]] = {}
+
+    class_review = {c.name: c.review for c in spec.classes if c.review is not None}
+    legacy = len(spec.classes) > 1 and not class_review
+    params_by_class: dict[int, dict[str, Any]] = {}
+    if not legacy:
+        for cls in spec.classes:
+            row = classes.get(cls.name)
+            if row is None:
+                continue
+            cal = class_review.get(cls.name)
+            if cal is None and len(spec.classes) == 1:
+                cal = spec.verification.review
+            params_by_class[int(row["id"])] = {
+                "name": cls.name,
+                "confidence": spec.resolved_class_params(cls)["confidence"],
+                "calibration": cal,
+            }
     for cls in spec.classes:
         row = classes.get(cls.name)
         if row is None:
@@ -207,7 +263,6 @@ def rescore_task_clip(task_id: str, *, limit: int | None = None) -> dict[str, An
 
     review_threshold = float(cfg.get("verify.review_score_threshold", 0.5))
     clip_low = float(cfg.get("verify.clip_low", 0.18))
-    calibration = spec.verification.review
     review_upserts = 0
     for image_id in sorted(touched_images):
         image = image_by_id.get(image_id) or {}
@@ -216,9 +271,10 @@ def rescore_task_clip(task_id: str, *, limit: int | None = None) -> dict[str, An
             annotations=by_image.get(image_id, []),
             class_ids=class_ids,
             threshold=float(spec.method.confidence),
+            calibration=spec.verification.review,
+            params_by_class=params_by_class or None,
             review_threshold=review_threshold,
             clip_low=clip_low,
-            calibration=calibration,
         ):
             review_upserts += 1
 

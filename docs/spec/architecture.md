@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.2.9（2026-12-07）
+> 版本：0.2.11（2026-12-11）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -344,6 +344,7 @@ run（每次改动）
   → 可选 --vlm-review：同步调用任务 VLM 抽查后再评测
   → bench_metrics：实例匹配 / 像素 IoU / 零检出 / 复核命中/召回 / 修正率
        + 严重错误图 / 复核召回@预算 / thing-stuff 分组 / 边际精度
+  → GET /api/tasks/{id}/timing：引擎 s/图、墙钟 s/图、阶段占比（只报告，不参与门禁）
   → data/benchmarks/<run_id>/（metrics/per_image/report/agent transcript）
   → 与 benchmarks/baseline.json 比较 → 状态（improved/mixed/ok/regression）
        review_policy_version 不一致时复核召回不参与状态判定；
@@ -436,6 +437,11 @@ run（每步改动前后）
 | 计划协议在工具层强制 | 本地小模型会跳过 probe 直接编造统计建任务；把「先 probe、开分块先 compare_tiling」做成 `create_task` 的硬校验，比只写在提示词里可靠；缺省参数取 probe 推荐值，偏离给警告 | 不 probe 的模型无法建任务（有意取舍：宁可不建，也不建无依据任务） |
 | 分块只对小目标、并做跨 tile 合并 | 大区域开分块会把一块水面拆成 2~4 条（gqyyz/water 精确率 .97→.31）；probe 用「框短边/图像短边」否决大目标，worker 用跨 tile mask 交集合并碎片（同 tile 或 mask 无交集不合并） | 合并阈值需按场景调；密集小目标可能依赖默认 0.15 |
 | 复核加数量与重复信号 | 城市类误检分数常在 0.9+，灰区信号抓不到；每图检出数相对 probe 均值、同图近重复框是更直接的多检证据。只改复核分，不改检测 | 需要 probe 校准值；旧任务或没有 probe 的任务不会触发数量信号 |
+| 推理阶段计时随 job 落库 | 不建新表：适配器把 load/encode/text/grounding/postprocess 写进 `timings`，worker 补充 decode/serialize 后经 `/internal/result` 存入 `job.result_json`；任务级由只读 `GET /api/tasks/{id}/timing` 聚合 | 每图 `result_json` 多十几个数；旧 job 没有阶段键，聚合按 0/None 处理 |
+| benchmark 记录 s/图但不参与门禁 | 引擎耗时取 `timings.total` 均值，墙钟取 `task.started_at/finished_at`；共享 GPU 上墙钟波动大，只用于报告，不改变 improved/regression 判定 | 历史 run 没有计时，历史表显示 `—` |
+| 文本路径只编码、不提前 grounding | `Sam3Processor.set_text_prompt` 内部会跑一次 `_forward_grounding`，适配器随后再跑一次拿 presence，第一次结果被覆盖；改为 `_encode_text`（只跑 `forward_text`）+ `_grounding`，每次标注只 grounding 一次。自实现失败时先设阈值、再直接调库的 `_forward_grounding`（文本特征已编码好，不重复编码），回退再失败则向上抛（OOM 不能被吞成「成功但 0 检出」） | 依赖上游 `backbone.forward_text` 与 `_forward_grounding` 接口；回退路径只重跑 grounding（仅异常时） |
+| 多类别计划走独立 `classes` 数组 | `create_task` 支持单类 `prompt/class_name` 与多类 `classes` 二选一；每个类别都必须有 probe，开分块时每类都要有 `compare_tiling`；`ClassSpec` 可选 `confidence`/`nms_*`，`None` 继承 `MethodSpec`，worker 按类解析并传给 `annotate_image`（含同义词兜底）；未显式给 confidence 时用该类 probe 建议，`method.confidence` 写各类最小值仅作兼容；复核校准逐类写入 `classes[].review`，复核分按类计算后取最大值合并、计数求和，spec 仍是一个 job 多类、每条 detection 带 `class_name` | 逐类阈值让不同分数分布的类别各用各的松紧；旧任务无逐类字段时自动回退；tiling/precision 仍为任务级，对比任务不在本次范围 |
+| 多类别 tiling 按 tile 复用编码 | `annotate_image` 的 tiling 分支把 `cache_key` 扩成 `#tile{x0}_{y0}_{x1}_{y1}` 传给 `adapter.annotate`；同一张图的多类任务首类编码每个 tile，后续类别命中 LRU | 默认 `feature_cache_size: 12` 覆盖 2×2/3×3；4×4+ 会 LRU 抖动 |
 
 ---
 
@@ -473,7 +479,7 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`。
 | `/api/projects` | 项目、类别、索引、文件夹统计 |
 | `/api/images` | 列表、原图、缩略图、拼图 |
 | `/api/annotations`、`/api/images/{id}/annotations` | 标注读写/软删除 |
-| `/api/tasks` | 任务创建、进度、取消、重试、汇总、`rescore_clip`、`vlm_review` |
+| `/api/tasks` | 任务创建、进度、取消、重试、汇总、耗时聚合（`/timing`）、`rescore_clip`、`vlm_review` |
 | `/api/review` | 复核队列 |
 | `/api/projects/{id}/annotations/analyze|dedupe` | 质量分析 |
 | `/api/projects/{id}/export`、`/api/exports` | 导出 |

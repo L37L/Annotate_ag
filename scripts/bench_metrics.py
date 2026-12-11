@@ -404,6 +404,76 @@ def correction_rate(counts: dict[str, Any]) -> float | None:
     return round((add + delete + adjust) / denom, 4) if denom else None
 
 
+def merge_timings(
+    items: Sequence[dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    """合并多个任务级 timing（按 images 加权）。
+
+    p50/p90 只在单任务内有意义，合并层不伪造百分位，返回 ``None``；
+    ``engine_per_image_s`` 与各阶段占比按类别-图片总数加权。
+    """
+    valid = [
+        t for t in items
+        if t and t.get("engine_s") is not None and int(t.get("images") or 0) > 0
+    ]
+    if not valid:
+        return None
+    images = sum(int(t.get("images") or 0) for t in valid)
+    engine_s = sum(float(t.get("engine_s") or 0.0) for t in valid)
+    walls = [float(t["wall_s"]) for t in valid if t.get("wall_s") is not None]
+    stage_keys: set[str] = set()
+    for t in valid:
+        stage_keys.update((t.get("stages") or {}).keys())
+    stages = {
+        key: round(sum(
+            float((t.get("stages") or {}).get(key) or 0.0) for t in valid
+        ), 4)
+        for key in sorted(stage_keys)
+    }
+    stage_share: dict[str, float] = {}
+    # decode 在 timings.total 之外，占比分母用「引擎 + 解码」
+    measured_s = engine_s + float(stages.get("decode_s") or 0.0)
+    if measured_s > 0:
+        for key, value in stages.items():
+            stage_share[key] = round(value / measured_s, 4)
+        residual = measured_s - sum(stages.values())
+        if residual > 0:
+            stage_share["other_s"] = round(residual / measured_s, 4)
+    rates = [
+        (float(t["encode_cache_hit_rate"]), int(t.get("images") or 0))
+        for t in valid if t.get("encode_cache_hit_rate") is not None
+    ]
+    rate_weight = sum(n for _, n in rates)
+    return {
+        "images": images,
+        "missing": sum(int(t.get("missing") or 0) for t in valid),
+        "engine_s": round(engine_s, 4),
+        "engine_per_image_s": (
+            round(engine_s / images, 4) if images else None
+        ),
+        "p50_s": None,
+        "p90_s": None,
+        "wall_s": round(sum(walls), 4) if walls else None,
+        "wall_per_image_s": (
+            round(sum(walls) / images, 4) if walls and images else None
+        ),
+        "stages": stages,
+        "stage_share": stage_share,
+        "encode_cache_hit_rate": (
+            round(sum(r * n for r, n in rates) / rate_weight, 4)
+            if rate_weight else None
+        ),
+        "grounding_calls_per_image": (
+            round(sum(
+                float(t.get("grounding_calls_per_image") or 0.0)
+                * int(t.get("images") or 0)
+                for t in valid
+            ) / images, 4)
+            if images else None
+        ),
+    }
+
+
 def merge_summaries(
     summaries: Sequence[dict[str, Any]], name: str = "",
 ) -> dict[str, Any]:
@@ -440,6 +510,7 @@ def merge_summaries(
             int(s.get("severe_error_images", 0) or 0) for s in summaries
         ),
         "dup_images": sum(int(s.get("dup_images", 0) or 0) for s in summaries),
+        "timing": merge_timings([s.get("timing") for s in summaries]),
     }
 
 
@@ -450,6 +521,7 @@ def _empty_summary() -> dict[str, Any]:
         "zero_rate": None, "recall": None, "precision": None,
         "correction_rate": None, "pixel": None,
         "error_images": 0, "severe_error_images": 0, "dup_images": 0,
+        "timing": None,
     }
 
 

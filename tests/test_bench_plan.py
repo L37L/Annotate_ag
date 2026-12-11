@@ -339,14 +339,21 @@ def test_record_doc_inserts_history_row(tmp_path, monkeypatch):
             "recall": 0.5, "pixel": {"iou": 0.9}, "zero_rate": 0.1,
             "review": {"hit_rate": 0.4, "recall": 0.3},
             "correction_rate": 0.2,
+            "timing": {"engine_per_image_s": 1.2345},
         },
         "classes": {key: {"recall": 0.5} for key in ORDER},
     }
     br.record_doc(cfg, meta, agg, {"status": "ok"}, plan_summary="car:conf=0.35")
     text = doc.read_text(encoding="utf-8")
     assert "| 2026-11-26 | `r1` | agent | test / change |" in text
-    assert "| 0.500 | 0.900 | 0.100 | 0.400 | 0.300 | 0.200 |" in text
+    assert "| 0.500 | 0.900 | 0.100 | 0.400 | 0.300 | 0.200 | 1.234 |" in text
     assert text.index("**ok**") < text.index("<!-- BENCH_HISTORY_END -->")
+
+    # 老任务没有 timing：该列写 "—"，列数不能错位
+    agg["overall"]["timing"] = None
+    br.record_doc(cfg, meta, agg, {"status": "ok"}, plan_summary="")
+    text = doc.read_text(encoding="utf-8")
+    assert "| 0.200 | — | — |" in text
 
 
 def test_review_items_filter_by_task(tmp_project_db):

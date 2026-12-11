@@ -241,6 +241,107 @@ def basic_signals(
         "presence": presence,
     }
 
+def basic_signals_by_class(
+    detections: list[dict],
+    *,
+    thresholds: dict[str, float],
+    calibrations: dict[str, Any] | None = None,
+    class_presence: dict[str, float] | None = None,
+    class_counts: dict[str, int] | None = None,
+    primary_name: str = "",
+    image_width: int = 0,
+    image_height: int = 0,
+    **signal_kwargs: Any,
+) -> dict[str, Any]:
+    """按类别分别计算复核信号，再合成图片级结果。
+
+    - 单类别：与直接调用 ``basic_signals`` 完全一致（额外多一个 per_class 字段）；
+    - 多类别：图片复核分取各类最大值，不求和。复核队列是按图片的，
+      最可疑的那一类决定是否入队；求和会让多类图片天然超过阈值。
+    - 灰区下界/极小目标/每图均值都是逐类统计量，不跨类聚合；
+      明细放在 ``per_class``，顶层对应字段置空。
+    """
+    calibrations = calibrations or {}
+    class_presence = class_presence or {}
+    class_counts = class_counts or {}
+
+    by_class: dict[str, list[dict]] = {}
+    for det in detections:
+        name = str(det.get("class_name") or "")
+        if name not in thresholds:
+            # 未知类别按主类别处理，与 API 落库时的归一化保持一致
+            name = primary_name or name
+        by_class.setdefault(name, []).append(det)
+
+    names: list[str] = list(thresholds)
+    for name in by_class:
+        if name and name not in names:
+            names.append(name)
+    if not names and primary_name:
+        names = [primary_name]
+
+    per_class: dict[str, dict[str, Any]] = {}
+    for name in names:
+        dets = by_class.get(name, [])
+        per_class[name] = basic_signals(
+            dets,
+            class_presence.get(name),
+            float(thresholds.get(name, 0.35)),
+            int(class_counts.get(name, len(dets))),
+            image_width=image_width,
+            image_height=image_height,
+            calibration=calibrations.get(name),
+            **signal_kwargs,
+        )
+
+    if len(per_class) == 1:
+        only = next(iter(per_class.values()))
+        return {**only, "per_class": per_class}
+    return _merge_class_signals(per_class)
+
+
+def _merge_class_signals(per_class: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """把逐类信号合成图片级信号。
+
+    分数取 max；计数类信号求和；阈值类字段无法跨类聚合，置空（明细在 per_class）。
+    """
+    def _sum(key: str) -> int:
+        return sum(int(sig.get(key) or 0) for sig in per_class.values())
+
+    reasons = [
+        f"{name}：{sig['reason']}"
+        for name, sig in per_class.items()
+        if sig.get("reason")
+    ]
+    written = _sum("written")
+    return {
+        "review_score": round(
+            min(1.0, max(
+                float(sig.get("review_score") or 0.0)
+                for sig in per_class.values()
+            )),
+            3,
+        ),
+        "reason": "；".join(reasons),
+        "gray": _sum("gray"),
+        "tiny": _sum("tiny"),
+        "degenerate": _sum("degenerate"),
+        "clip_scored": _sum("clip_scored"),
+        "clip_low_count": _sum("clip_low_count"),
+        "zero": int(written == 0),
+        "zero_suspicious": any(
+            bool(sig.get("zero_suspicious")) for sig in per_class.values()
+        ),
+        "expected_absence_rate": None,
+        "expected_mean_per_image": None,
+        "count_high": _sum("count_high"),
+        "dup_pairs": _sum("dup_pairs"),
+        "small_box_px": None,
+        "score_gray_floor": None,
+        "written": written,
+        "presence": None,
+        "per_class": per_class,
+    }
 
 def should_enqueue(signals: dict[str, Any], threshold: float) -> bool:
     """入队判定：有信号且分数达到配置阈值。"""

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
@@ -487,14 +488,86 @@ def tool_schemas() -> list[dict[str, Any]]:
             "生成一张「标注计划卡片」等用户确认。**不会立刻开工**——用户在前端点头后"
             "任务才真正创建。**必须先对同一个提示词调用过 probe_prompt**；开启分块还"
             "必须先 compare_tiling 且建议为 enabled=true，否则工具会拒绝。"
+            "单类别用 prompt+class_name；多类别用 classes，且**每个类别的 prompt 都要先"
+            "probe**，开分块时每个类别都要有 compare_tiling 对照。"
             "confidence/tiling 留空时自动采用 probe 推荐值。"
-            "调用后请把「要处理多少张图、什么提示词、什么阈值」清楚地告诉用户。",
+            "多类别时每个类别可以使用各自的 confidence / NMS；留空时 confidence 用"
+            "该类 probe 建议、NMS 继承任务级。若各类最终阈值不同，汇报时要逐类说明。"
+            "调用后请把「要处理多少张图、哪些类别、什么阈值」清楚地告诉用户。",
             {
-                "prompt": {"type": "string", "description": "英文提示词"},
-                "class_name": {"type": "string", "description": "中文类别名，用于显示与导出"},
+                "prompt": {
+                    "type": "string",
+                    "description": "英文提示词（单类别时用；多类别请用 classes）",
+                },
+                "class_name": {
+                    "type": "string",
+                    "description": "中文类别名，用于显示与导出（单类别时用）",
+                },
+                "classes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": "中文类别名，用于显示与导出",
+                            },
+                            "prompt": {
+                                "type": "string",
+                                "description": "英文提示词；必须已经 probe 过",
+                            },
+                            "synonyms": {
+                                "type": "array", "items": {"type": "string"},
+                                "description": "英文同义词；该类零检出的图会用它兜底",
+                            },
+                            "negatives": {
+                                "type": "array", "items": {"type": "string"},
+                                "description": "CLIP 负向词，只影响复核补分与 probe margin",
+                            },
+                            "confidence": {
+                                "type": "number",
+                                "description": "该类别的置信度；留空=用该类别 probe 建议值"
+                                                "（显式给了任务级 confidence 时用它）",
+                            },
+                            "nms_iou": {
+                                "type": "number",
+                                "description": "该类别的 NMS IoU；留空继承任务级。一般不要改",
+                            },
+                            "nms_containment": {
+                                "type": "number",
+                                "description": "该类别的包含度抑制；留空继承任务级。一般不要改",
+                            },
+                            "nms_seam_containment": {
+                                "type": "number",
+                                "description": "该类别的跨 tile 碎片合并阈值；留空继承任务级。"
+                                                "仅分块时有意义",
+                            },
+                        },
+                        "required": ["name", "prompt"],
+                    },
+                    "description": "多类别计划；与 prompt/class_name 二选一。"
+                                   "每个类别的 prompt 都必须先 probe_prompt",
+                },
                 "confidence": {
                     "type": "number",
-                    "description": "置信度阈值；留空=按 probe 推荐（推荐值会在计划卡片上标出）",
+                    "description": "任务级默认置信度；classes 项可用自己的 confidence 覆盖。"
+                                    "全部留空时每个类别使用自己的 probe 建议值",
+                },
+                "nms_iou": {
+                    "type": "number",
+                    "description": "任务级 NMS IoU 默认值（默认 0.6）；"
+                                    "classes 项可用自己的 nms_iou 覆盖。一般不要改",
+                },
+                "nms_containment": {
+                    "type": "number",
+                    "description": "任务级包含度抑制默认值（默认 0.85）；"
+                                    "classes 项可用自己的 nms_containment 覆盖。一般不要改",
+                },
+                "nms_seam_containment": {
+                    "type": "number",
+                    "description": "任务级跨 tile 碎片合并默认值（默认 0.15）；"
+                                    "classes 项可用自己的 nms_seam_containment 覆盖。"
+                                    "仅分块时有意义",
                 },
                 "limit": {"type": "integer", "description": "最多处理多少张；不填则全部"},
                 "image_ids": {
@@ -504,8 +577,8 @@ def tool_schemas() -> list[dict[str, Any]]:
                 },
                 "tiling": {
                     "type": "boolean",
-                    "description": "是否启用分块；留空=按 compare_tiling 建议。"
-                                   "true 必须已有 compare_tiling 且建议开启",
+                    "description": "是否启用分块；留空=所有类别都建议开启时才开。"
+                                   "true 必须每个类别都有 compare_tiling 且建议开启",
                 },
                 "precision": {
                     "type": "string",
@@ -514,15 +587,14 @@ def tool_schemas() -> list[dict[str, Any]]:
                 },
                 "synonyms": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "英文同义词；主提示词零检出的图会用它们兜底重跑",
+                    "description": "单类别时的英文同义词；多类别请写进 classes 对应项",
                 },
                 "negatives": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "CLIP 负向词（如 road/sidewalk）；只影响复核补分与 "
-                                   "probe margin，不改变 SAM3 推理",
+                    "description": "单类别时的 CLIP 负向词；多类别请写进 classes 对应项",
                 },
             },
-            required=["prompt", "class_name"],
+            required=[],
         ),
         tool_schema(
             "create_comparison",
@@ -1274,12 +1346,24 @@ class ToolRegistry:
         if sheet_items:
             try:
                 safe = "".join(c if c.isalnum() else "_" for c in prompt)[:24] or "probe"
-                name = f"probe_{self.ctx.project_id}_{safe}_{len(sheet_items)}.jpg"
+                # 文件名必须区分 tiling 开关：compare_tiling 的 off/on 样本数相同，
+                # 只用 (prompt, 图片数) 会让第二份拼图覆盖第一份，两个 URL 指向
+                # 同一张图。confidence / negatives / n 也参与摘要，避免复测时
+                # 浏览器缓存到旧拼图。
+                digest = hashlib.sha1(
+                    f"{prompt}|{confidence}|{int(bool(tiling))}|{n}|"
+                    f"{'|'.join(neg_texts)}".encode("utf-8"),
+                ).hexdigest()[:8]
+                mode = "tile" if tiling else "full"
+                name = (
+                    f"probe_{self.ctx.project_id}_{safe}_{mode}_{digest}_"
+                    f"{len(sheet_items)}.jpg"
+                )
                 out = storage.sheet_path(name)
                 imageio.make_contact_sheet(
                     sheet_items, out, tile=320, cols=4,
-                    title=f"探测：{prompt}（{len(sheet_items)} 张抽样，"
-                          f"阈值 {confidence}）",
+                    title=f"探测：{prompt}（{'分块' if tiling else '全图'}，"
+                          f"{len(sheet_items)} 张抽样，阈值 {confidence}）",
                 )
                 sheet_url = f"/api/sheets/{name}"
             except Exception as exc:  # noqa: BLE001
@@ -1352,6 +1436,8 @@ class ToolRegistry:
                 "clip_score_median": stats.get("clip_score_median"),
                 "presence_median": stats.get("presence_median"),
                 "sampled": stats.get("sampled"),
+                # 每个变体都有自己的拼图；至少让推荐的变体能直接展示给人看。
+                "contact_sheet_url": stats.get("contact_sheet_url"),
             }
 
         chosen, reason = _choose_variant(rows)
@@ -1754,13 +1840,18 @@ class ToolRegistry:
     # 动作类
     # ------------------------------------------------------------------ #
 
-    def _create_task(self, prompt: str, class_name: str,
+    def _create_task(self, prompt: str = "", class_name: str = "",
                      confidence: float | None = None,
                      limit: int | None = None, tiling: bool | None = None,
                      name_en: str = "", synonyms: list[str] | None = None,
                      negatives: list[str] | None = None,
                      precision: str = "standard",
-                     image_ids: list[int] | None = None) -> dict[str, Any]:
+                     image_ids: list[int] | None = None,
+                     classes: list[dict[str, Any]] | None = None,
+                     nms_iou: float | None = None,
+                     nms_containment: float | None = None,
+                     nms_seam_containment: float | None = None,
+                     ) -> dict[str, Any]:
         """**不直接建任务**，而是生成一张「计划确认卡片」等用户点头。
 
         为什么：建任务是全流程里唯一有真实副作用的昂贵动作（可能跑几万张图）。
@@ -1769,55 +1860,156 @@ class ToolRegistry:
         由前端渲染成卡片（含探测拼图），用户确认后才真正执行——
         真正的执行在 loop 的确认环节（见 agent/loop.py 的 confirm 处理）。
 
-        **协议强制**：必须有同一 prompt（且 tiling 档位一致）的 probe 记录；
-        开启分块还必须先 compare_tiling 且建议 enabled=true。缺省参数自动采用
-        probe 推荐值，显式偏离会在计划卡片上给出警告。
+        **协议强制**：每个类别都必须有同一 prompt（且 tiling 档位一致）的 probe
+        记录；开启分块还必须先 compare_tiling 且建议 enabled=true。缺省参数自动
+        采用 probe 推荐值，显式偏离会在计划卡片上给出警告。
+
+        单类别走 ``prompt`` + ``class_name``；多类别走 ``classes``，每项包含
+        name/prompt/synonyms/negatives，并可用 confidence/nms_* 覆盖任务级默认值。
+        未显式给 confidence 时，每个类别采用自己的 probe 建议值；
+        ``method.confidence`` 仍写各类最小值，仅用于兼容旧消费方。
+        每个类别的 probe 校准单独写入 ``classes[].review``。
 
         ``image_ids`` 用于「只补跑漏标的那几张」，避免为了 1 张图重跑全量。
         """
-        from ..schemas import TaskSpec
+        from ..schemas import MethodSpec, TaskSpec
 
         source = (self.ctx.draft_spec.get("images") or {}).get("source")
         if not source:
             raise ToolError("还不知道要标注哪个文件夹，请先用 folder_stats 确认路径，"
                             "或用 ask_human 问用户")
 
-        rec = self._recommend_for(prompt)  # 没有任何 probe 时会抛 ToolError
-        if tiling is None:
-            tiling = bool(rec["tiling"])
-        tiling = bool(tiling)
-        warnings: list[str] = []
-        if tiling:
-            if not (rec["has_off"] and rec["has_on"]):
-                raise ToolError(
-                    "开启分块前必须先调用 compare_tiling（同一批图开/关各跑一次）；"
-                    "当前缺少对照结果。"
-                )
-            advice = rec["advice"]
-            if not advice.get("enabled"):
-                raise ToolError(
-                    f"compare_tiling 不建议开启分块：{advice.get('reason')}。"
-                    "如需强制开启，请先让用户确认风险，并用 tiling=false 复测。"
-                )
+        def _terms(values: Any) -> list[str]:
+            if isinstance(values, str):
+                values = [values]
+            return [str(s).strip() for s in (values or []) if str(s).strip()]
 
-        probe = self.ctx.probe_cache.get((prompt, tiling))
-        if probe is None:
-            raise ToolError(
-                f"没有 prompt={prompt!r}、tiling={tiling} 的 probe 记录。"
-                f"先调用 probe_prompt(prompt={prompt!r}, tiling={str(tiling).lower()},"
-                " thresholds=[0.35, 0.45, 0.5])"
-            )
+        def _opt_float(value: Any, field: str, idx: int) -> float | None:
+            if value is None or value == "":
+                return None
+            try:
+                return float(value)
+            except (TypeError, ValueError) as exc:
+                raise ToolError(f"classes[{idx}].{field} 必须是数字") from exc
 
-        if confidence is None:
-            confidence = float(rec["confidence"])
+        plans: list[dict[str, Any]] = []
+        if classes:
+            for idx, raw in enumerate(classes):
+                if not isinstance(raw, dict):
+                    raise ToolError(f"classes[{idx}] 必须是对象")
+                name = str(raw.get("name") or "").strip()
+                cls_prompt = str(raw.get("prompt") or raw.get("name_en") or "").strip()
+                if not name or not cls_prompt:
+                    raise ToolError(f"classes[{idx}] 需要非空的 name 和 prompt")
+                plans.append({
+                    "name": name,
+                    "prompt": cls_prompt,
+                    "synonyms": _terms(
+                        raw.get("synonyms") or raw.get("synonyms_en"),
+                    ),
+                    "negatives": _terms(
+                        raw.get("negatives") or raw.get("negative_en"),
+                    ),
+                    "confidence": _opt_float(raw.get("confidence"), "confidence", idx),
+                    "nms_iou": _opt_float(raw.get("nms_iou"), "nms_iou", idx),
+                    "nms_containment": _opt_float(
+                        raw.get("nms_containment"), "nms_containment", idx,
+                    ),
+                    "nms_seam_containment": _opt_float(
+                        raw.get("nms_seam_containment"), "nms_seam_containment", idx,
+                    ),
+                })
         else:
-            delta = float(confidence) - float(rec["confidence"])
+            if not str(prompt).strip() or not str(class_name).strip():
+                raise ToolError("单类别需要 prompt 和 class_name；多类别改用 classes 数组")
+            plans.append({
+                "name": str(class_name).strip(),
+                "prompt": str(prompt).strip(),
+                "synonyms": _terms(synonyms),
+                "negatives": _terms(negatives),
+                "confidence": None,
+                "nms_iou": None,
+                "nms_containment": None,
+                "nms_seam_containment": None
+            })
+
+        seen_names: set[str] = set()
+        for plan in plans:
+            key = plan["name"].casefold()
+            if key in seen_names:
+                raise ToolError(f"类别名重复：{plan['name']!r}")
+            seen_names.add(key)
+
+        # 同一 prompt 只 probe/推荐一次；不同类别共用一个提示词是允许的。
+        recs_by_prompt: dict[str, dict[str, Any]] = {}
+        for plan in plans:
+            if plan["prompt"] not in recs_by_prompt:
+                # 没有任何 probe 时会抛 ToolError，错误信息带具体 prompt
+                recs_by_prompt[plan["prompt"]] = self._recommend_for(plan["prompt"])
+        recs = [recs_by_prompt[plan["prompt"]] for plan in plans]
+
+        warnings: list[str] = []
+        suggested_tiling = [bool(rec["tiling"]) for rec in recs]
+        if tiling is None:
+            tiling = all(suggested_tiling)
+            if any(suggested_tiling) and not tiling:
+                warnings.append(
+                    "部分类别建议开启分块，但任务只有一个分块开关，已关闭；"
+                    "如需分块可拆任务，或为每个类别补 compare_tiling 后手动开启"
+                )
+        tiling = bool(tiling)
+
+        if tiling:
+            for plan, rec in zip(plans, recs):
+                if not (rec["has_off"] and rec["has_on"]):
+                    raise ToolError(
+                        f"类别 {plan['name']!r} 开启分块前必须先调用 compare_tiling"
+                        f"（prompt={plan['prompt']!r}，同一批图开/关各跑一次）。"
+                    )
+                advice = rec["advice"]
+                if not advice.get("enabled"):
+                    raise ToolError(
+                        f"类别 {plan['name']!r} 的 compare_tiling 不建议开启分块："
+                        f"{advice.get('reason')}。如需强制开启，请先让用户确认风险，"
+                        "并用 tiling=false 复测。"
+                    )
+        else:
+            for plan, rec in zip(plans, recs):
+                if not rec["has_off"]:
+                    raise ToolError(
+                        f"类别 {plan['name']!r} 没有 tiling=false 的 probe；"
+                        f"先调用 probe_prompt(prompt={plan['prompt']!r}, "
+                        "tiling=false, thresholds=[0.35, 0.45, 0.5])"
+                    )
+
+        probes: list[dict[str, Any]] = []
+        for plan in plans:
+            probe = self.ctx.probe_cache.get((plan["prompt"], tiling))
+            if probe is None:
+                raise ToolError(
+                    f"没有 prompt={plan['prompt']!r}、tiling={tiling} 的 probe 记录。"
+                    f"先调用 probe_prompt(prompt={plan['prompt']!r}, "
+                    f"tiling={str(tiling).lower()}, thresholds=[0.35, 0.45, 0.5])"
+                )
+            probes.append(probe)
+
+        # 逐类置信度：显式 per-class > 显式任务级 > 该类 probe 建议。
+        # method.confidence 仍写各类最小值，兼容只会读任务级字段的旧消费方
+        # （旧 worker / 旧复核 / benchmark）；新 worker 逐类读取。
+        for plan, rec in zip(plans, recs):
+            if plan["confidence"] is None:
+                plan["confidence"] = (
+                    float(confidence) if confidence is not None else float(rec["confidence"])
+                )
+            delta = float(plan["confidence"]) - float(rec["confidence"])
             if abs(delta) >= 0.05:
                 warnings.append(
-                    f"置信度 {float(confidence):.2f} 与 probe 建议 "
-                    f"{float(rec['confidence']):.2f} 相差 {delta:+.2f}"
+                    f"类别 {plan['name']!r} 置信度 {float(plan['confidence']):.2f}"
+                    f"与 probe 建议 {float(rec['confidence']):.2f} 相差 {delta:+.2f}"
                 )
-        confidence = float(confidence)
+
+        effective_confidences = [float(plan["confidence"]) for plan in plans]
+        method_confidence = min(effective_confidences)
 
         subset = [int(i) for i in (image_ids or [])][:500]
         images: dict[str, Any] = {"source": source}
@@ -1827,28 +2019,65 @@ class ToolRegistry:
             images["limit"] = limit
 
         verification: dict[str, Any] = {"enabled": True, "level": "basic"}
-        calibration = _review_calibration(
-            probe, _plan_policy(), threshold=confidence,
-        )
+        policy = _plan_policy()
+        calibrations = [
+            _review_calibration(probe, policy, threshold=float(plan["confidence"]))
+            for plan, probe in zip(plans, probes)
+        ]
+        calibration = _merge_review_calibrations(calibrations)
         if any(v is not None for v in calibration.values()):
             verification["review"] = calibration
+
+        nms_defaults = MethodSpec()
+        task_nms = {
+            "nms_iou": float(nms_iou) if nms_iou is not None else nms_defaults.nms_iou,
+            "nms_containment": (
+                float(nms_containment)
+                if nms_containment is not None
+                else nms_defaults.nms_containment
+            ),
+            "nms_seam_containment": (
+                float(nms_seam_containment)
+                if nms_seam_containment is not None
+                else nms_defaults.nms_seam_containment
+            ),
+        }
+
+        spec_classes = []
+        for plan, cal in zip(plans, calibrations):
+            cls_spec: dict[str, Any] = {
+                # 单类别保留原有 name_en 覆盖语义；多类别时 name_en 必须是
+                # worker 真正使用的提示词（_run_job 取 prompt_terms()[0]）。
+                "name": plan["name"],
+                "name_en": (
+                    (name_en or plan["prompt"]) if len(plans) == 1
+                    else plan["prompt"]
+                ),
+                "synonyms_en": plan["synonyms"],
+                "negative_en": plan["negatives"],
+            }
+            # 只写与任务级不同的值：相同的继承 method，spec 更短，
+            # 也避免计划卡片里每一行都显示“覆盖”。
+            if abs(float(plan["confidence"]) - method_confidence) > 1e-9:
+                cls_spec["confidence"] = float(plan["confidence"])
+            for key in ("nms_iou", "nms_containment", "nms_seam_containment"):
+                value = plan.get(key)
+                if value is not None and abs(float(value) - task_nms[key]) > 1e-9:
+                    cls_spec[key] = float(value)
+            if cal.get("probe_n"):
+                cls_spec["review"] = cal
+            spec_classes.append(cls_spec)
 
         spec = {
             "intent": "annotate",
             "project_id": self.ctx.project_id,
             "images": images,
-            "classes": [{
-                "name": class_name,
-                "name_en": name_en or prompt,
-                "synonyms_en": [s for s in (synonyms or []) if s.strip()],
-                "negative_en": [
-                    str(s).strip() for s in (negatives or []) if str(s).strip()
-                ],
-            }],
+            "classes": spec_classes,
             "method": {
                 "type": "text_prompt",
-                "prompt": prompt,
-                "confidence": confidence,
+                "prompt": plans[0]["prompt"],
+                "confidence": method_confidence,
+                **task_nms,
                 "tiling": {"enabled": tiling},
                 "precision": precision if precision in
                 ("fast", "standard", "precise") else "standard",
@@ -1866,30 +2095,69 @@ class ToolRegistry:
         try:
             ids = task_service.resolve_image_ids(self.ctx.project_id, validated)
             preview["image_count"] = len(ids)
-            preview["estimated_minutes"] = _estimate_minutes(len(ids))
+            preview["estimated_minutes"] = _estimate_minutes(
+                len(ids), classes=len(plans), tiling=tiling,
+            )
         except Exception as exc:  # noqa: BLE001
             preview["image_count_error"] = str(exc)
 
+        def _card_probe(stats: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "prompt": stats.get("prompt") or "",
+                "sampled": stats.get("sampled"),
+                "total_detections": stats.get("total_detections"),
+                "images_with_zero_detection": stats.get(
+                    "images_with_zero_detection",
+                ),
+                "zero_rate": stats.get("zero_rate"),
+                "mean_per_image": stats.get("mean_per_image"),
+                "contact_sheet_url": stats.get("contact_sheet_url"),
+            }
+
+        probe_map = {
+            plan["prompt"]: _card_probe(probe)
+            for plan, probe in zip(plans, probes)
+        }
+        sheet_map = {
+            prompt: str(stats["contact_sheet_url"])
+            for prompt, stats in probe_map.items()
+            if stats.get("contact_sheet_url")
+        }
+        recommendation_map = {
+            plan["prompt"]: {
+                "confidence": float(rec["confidence"]),
+                "tiling": bool(rec["tiling"]),
+                "reason": rec["reason"],
+            }
+            for plan, rec in zip(plans, recs)
+        }
+
+        first_probe = probes[0]
+        first_rec = recs[0]
         return {
             "needs_confirmation": True,
             "action": "create_task",
             "spec": spec,
             "preview": preview,
             "recommendation": {
-                "confidence": float(rec["confidence"]),
-                "tiling": bool(rec["tiling"]),
-                "reason": rec["reason"],
+                "confidence": float(first_rec["confidence"]),
+                "tiling": bool(first_rec["tiling"]),
+                "reason": first_rec["reason"],
             },
+            "recommendations": recommendation_map,
             "probe": {
-                "sampled": probe.get("sampled"),
-                "zero_rate": probe.get("zero_rate"),
-                "mean_per_image": probe.get("mean_per_image"),
-                "confidence": probe.get("confidence"),
+                "sampled": first_probe.get("sampled"),
+                "zero_rate": first_probe.get("zero_rate"),
+                "mean_per_image": first_probe.get("mean_per_image"),
+                "confidence": first_probe.get("confidence"),
                 "tiling": tiling,
             },
+            "probes": probe_map,
+            "probe_sheets": sheet_map,
             "warnings": warnings,
-            "note": "已生成计划，等待用户确认。请把要处理多少张图、用什么提示词和阈值"
-                    "清楚地告诉用户，并提醒他查看探测拼图。",
+            "note": "已生成计划，等待用户确认。请把要处理多少张图、哪些类别、"
+                    "每类最终使用的阈值清楚地告诉用户（各类可能不同），"
+                    "并提醒他查看探测拼图。",
         }
 
     def _create_comparison(
@@ -2096,14 +2364,18 @@ class ToolRegistry:
 # 辅助
 # --------------------------------------------------------------------------- #
 
-def _estimate_minutes(n_images: int, seconds_per_image: float = 3.5) -> float:
+def _estimate_minutes(n_images: int, seconds_per_image: float = 3.5,
+                      *, classes: int = 1, tiling: bool = False) -> float:
     """粗略估计标注耗时，用于让用户判断代价。
 
     实测（2080 Ti / fp16 / 1280x1024）：模型加载完成后约 3~4 秒一张。
-    这是量级估计，不是承诺——开启分块放大（tiling）会按块数成倍增加，
-    多 worker 并行则相应缩短。
+    多类别复用 image encoder，从第二类起每类约 1~1.5 秒；分块按默认 2×2
+    粗乘。这是量级估计，不是承诺，多 worker 并行会相应缩短。
     """
-    return round(n_images * seconds_per_image / 60, 1)
+    per_image = seconds_per_image + max(0, int(classes) - 1) * 1.2
+    if tiling:
+        per_image *= 4
+    return round(n_images * per_image / 60, 1)
 
 
 def _decode_mask(rle: dict):
@@ -2419,6 +2691,53 @@ def _review_calibration(
         "expected_mean_per_image": expected_mean_f,
         "probe_n": n,
         "probe_zero_rate": stats.get("zero_rate"),
+    }
+
+
+def _merge_review_calibrations(
+    calibrations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """把多个类别的 probe 校准合成任务级复核校准。
+
+    - 每图平均检出：各类之和；
+    - 零检出率：各类都不存在时才零检出，按独立事件取 ``1-Π(1-a_i)``；
+    - 小目标阈值：各类最小值（任一类出现小目标都应提示）；
+    - 灰区下界：各类阈值不同，单一全局值会跨类误报，置空；
+    - 其余字段无法有意义聚合，置空。
+    """
+    if not calibrations:
+        return {}
+    if len(calibrations) == 1:
+        return calibrations[0]
+
+    absences = [c.get("expected_absence_rate") for c in calibrations]
+    absence = None
+    if all(v is not None for v in absences):
+        remain = 1.0
+        for value in absences:
+            remain *= max(0.0, 1.0 - float(value))
+        absence = round(1.0 - remain, 4)
+
+    means = [c.get("expected_mean_per_image") for c in calibrations]
+    mean = (
+        round(sum(float(v) for v in means), 4)
+        if all(v is not None for v in means) else None
+    )
+
+    smalls = [c.get("small_box_px") for c in calibrations
+              if c.get("small_box_px") is not None]
+    small_box = round(min(float(v) for v in smalls), 2) if smalls else None
+
+    probe_ns = [c.get("probe_n") for c in calibrations
+                if c.get("probe_n") is not None]
+
+    return {
+        "expected_absence_rate": absence,
+        "small_box_px": small_box,
+        "score_gray_floor": None,
+        "expected_mean_per_image": mean,
+        "probe_n": int(min(probe_ns)) if probe_ns else None,
+        "probe_zero_rate": None,
     }
 
 

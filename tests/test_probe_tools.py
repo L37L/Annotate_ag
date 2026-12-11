@@ -15,6 +15,8 @@ for path in (ROOT, ROOT / "backend"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+import pytest
+
 from annotate_ag.agent import tools as tools_module  # noqa: E402
 from annotate_ag.agent.tools import ToolContext, ToolRegistry  # noqa: E402
 
@@ -161,6 +163,8 @@ def test_probe_variants_picks_lowest_zero_rate_without_clip(monkeypatch):
     assert out["ok"] is True
     assert out["recommended"] == "sea"
     assert out["variants"]["river"]["zero_rate"] == 1.0
+    # 每个变体的统计行都带上自己的拼图，前端可以展示推荐变体。
+    assert out["variants"]["sea"]["contact_sheet_url"].startswith("/api/sheets/")
     assert ("water", False) in ctx.probe_cache
     assert ("sea", False) in ctx.probe_cache
     assert ("river", False) in ctx.probe_cache
@@ -366,6 +370,159 @@ def test_create_task_warns_when_confidence_diverges(monkeypatch):
     assert out["warnings"] and "0.70" in out["warnings"][0]
 
 
+def test_create_task_multi_class_plan(monkeypatch):
+    monkeypatch.setattr(
+        tools_module.task_service, "resolve_image_ids", lambda pid, spec: [1],
+    )
+    ctx = ToolContext(project_id="p1")
+    ctx.draft_spec = {"images": {"source": "/tmp"}}
+    _seed_probe(ctx, "car", stats={
+        "contact_sheet_url": "/api/sheets/car.jpg",
+        "images_with_zero_detection": 1,
+        "zero_rate": 0.5,
+        "box_min_side_quantiles": {"p10": 12},
+        "threshold_scan": [
+            {"threshold": 0.35, "zero_rate": 0.5,
+             "total_detections": 20, "mean_per_image": 1.67},
+            {"threshold": 0.5, "zero_rate": 0.05,
+             "total_detections": 10, "mean_per_image": 0.83},
+        ],
+    })
+    _seed_probe(ctx, "person", stats={
+        "contact_sheet_url": "/api/sheets/person.jpg",
+        "images_with_zero_detection": 0,
+        "zero_rate": 0.0,
+        "box_min_side_quantiles": {"p10": 8},
+        "threshold_scan": [
+            {"threshold": 0.35, "zero_rate": 0.0,
+             "total_detections": 36, "mean_per_image": 3.0},
+            {"threshold": 0.5, "zero_rate": 0.4,
+             "total_detections": 12, "mean_per_image": 1.0},
+        ],
+    })
+    reg = ToolRegistry(ctx)
+    out = reg.execute("create_task", {
+        "classes": [
+            {"name": "汽车", "prompt": "car", "synonyms": ["vehicle"]},
+            {"name": "行人", "prompt": "person"},
+        ],
+        "tiling": False,
+    })
+
+    assert out["ok"] is True
+    assert [c["name"] for c in out["spec"]["classes"]] == ["汽车", "行人"]
+    assert [c["name_en"] for c in out["spec"]["classes"]] == ["car", "person"]
+    assert out["spec"]["classes"][0]["synonyms_en"] == ["vehicle"]
+    assert out["spec"]["method"]["confidence"] == pytest.approx(0.35)
+    # 每类用自己的 probe 建议：汽车 0.50 覆盖任务级，行人 0.35 继承
+    assert out["spec"]["classes"][0]["confidence"] == pytest.approx(0.5)
+    assert "confidence" not in out["spec"]["classes"][1]
+    assert out["spec"]["classes"][0]["review"]["probe_n"] == 12
+    assert out["spec"]["classes"][1]["review"]["probe_n"] == 12
+    assert out["recommendations"]["car"]["confidence"] == pytest.approx(0.5)
+    assert out["recommendations"]["person"]["confidence"] == pytest.approx(0.35)
+    assert set(out["probes"]) == {"car", "person"}
+    assert out["probe_sheets"]["car"] == "/api/sheets/car.jpg"
+    assert not any("最小值" in w for w in out["warnings"])
+
+    review = out["spec"]["verification"]["review"]
+    # car: (1+1)/(12+2)；person: (0+1)/(12+2)；两类都缺失才零检出
+    assert review["expected_absence_rate"] == pytest.approx(0.2041, abs=1e-3)
+    # 各自阈值下最近档：car 0.83 + person 3.0
+    assert review["expected_mean_per_image"] == pytest.approx(3.83, abs=0.01)
+    assert review["small_box_px"] == pytest.approx(8)
+    # 各类灰区下界不同，聚合值不写单一全局下界
+    assert review["score_gray_floor"] is None
+
+
+def test_create_task_multi_class_requires_probe_per_class(monkeypatch):
+    monkeypatch.setattr(
+        tools_module.task_service, "resolve_image_ids", lambda pid, spec: [1],
+    )
+    ctx = ToolContext(project_id="p1")
+    ctx.draft_spec = {"images": {"source": "/tmp"}}
+    _seed_probe(ctx, "car")
+    reg = ToolRegistry(ctx)
+    out = reg.execute("create_task", {
+        "classes": [
+            {"name": "汽车", "prompt": "car"},
+            {"name": "行人", "prompt": "person"},
+        ],
+        "tiling": False,
+    })
+    assert out["ok"] is False
+    assert "person" in out["error"]
+
+
+def test_create_task_multi_class_rejects_duplicate_names(monkeypatch):
+    monkeypatch.setattr(
+        tools_module.task_service, "resolve_image_ids", lambda pid, spec: [1],
+    )
+    ctx = ToolContext(project_id="p1")
+    ctx.draft_spec = {"images": {"source": "/tmp"}}
+    _seed_probe(ctx, "car")
+    _seed_probe(ctx, "person")
+    reg = ToolRegistry(ctx)
+    out = reg.execute("create_task", {
+        "classes": [
+            {"name": "汽车", "prompt": "car"},
+            {"name": "汽车", "prompt": "person"},
+        ],
+        "tiling": False,
+    })
+    assert out["ok"] is False
+    assert "重复" in out["error"]
+
+
+def test_create_task_multi_class_tiling_needs_compare_for_each(monkeypatch):
+    monkeypatch.setattr(
+        tools_module.task_service, "resolve_image_ids", lambda pid, spec: [1],
+    )
+    ctx = ToolContext(project_id="p1")
+    ctx.draft_spec = {"images": {"source": "/tmp"}}
+    _seed_probe(ctx, "car")
+    _seed_probe(ctx, "person")
+    reg = ToolRegistry(ctx)
+    out = reg.execute("create_task", {
+        "classes": [
+            {"name": "汽车", "prompt": "car"},
+            {"name": "行人", "prompt": "person"},
+        ],
+        "tiling": True,
+    })
+    assert out["ok"] is False
+    assert "compare_tiling" in out["error"]
+    assert "汽车" in out["error"]
+
+
+def test_create_task_multi_class_mixed_tiling_advice_disables(monkeypatch):
+    monkeypatch.setattr(
+        tools_module.task_service, "resolve_image_ids", lambda pid, spec: [1],
+    )
+    ctx = ToolContext(project_id="p1")
+    ctx.draft_spec = {"images": {"source": "/tmp"}}
+    # car：分块把零检出 0.6 降到 0，建议开启
+    _seed_probe(ctx, "car", tiling=False, stats={
+        "zero_rate": 0.6, "total_detections": 10,
+    })
+    _seed_probe(ctx, "car", tiling=True, stats={
+        "zero_rate": 0.0, "total_detections": 12,
+    })
+    # person：开关分块统计相同，建议关闭
+    _seed_probe(ctx, "person", tiling=False)
+    _seed_probe(ctx, "person", tiling=True)
+    reg = ToolRegistry(ctx)
+    out = reg.execute("create_task", {
+        "classes": [
+            {"name": "汽车", "prompt": "car"},
+            {"name": "行人", "prompt": "person"},
+        ],
+    })
+    assert out["ok"] is True
+    assert out["spec"]["method"]["tiling"]["enabled"] is False
+    assert any("部分类别建议开启分块" in w for w in out["warnings"])
+
+
 def test_compare_tiling_returns_both_modes(monkeypatch):
     payload = {
         "presence": 0.9,
@@ -384,5 +541,69 @@ def test_compare_tiling_returns_both_modes(monkeypatch):
     assert out["ok"] is True
     assert out["off"]["tiling"] is False
     assert out["on"]["tiling"] is True
+    # 两张拼图必须是不同文件：同名会让第二张覆盖第一张，
+    # 前端两个 URL 指向同一张图。
+    assert out["off"]["contact_sheet_url"] != out["on"]["contact_sheet_url"]
+    assert "full" in out["off"]["contact_sheet_url"]
+    assert "tile" in out["on"]["contact_sheet_url"]
     assert "enabled" in out["advice"]
     assert ("x", True) in ctx.probe_cache
+
+
+def test_create_task_per_class_confidence_and_nms(monkeypatch):
+    monkeypatch.setattr(
+        tools_module.task_service, "resolve_image_ids", lambda pid, spec: [1],
+    )
+    ctx = ToolContext(project_id="p1")
+    ctx.draft_spec = {"images": {"source": "/tmp"}}
+    _seed_probe(ctx, "car")
+    _seed_probe(ctx, "person")
+    reg = ToolRegistry(ctx)
+    out = reg.execute("create_task", {
+        "classes": [
+            {
+                "name": "汽车", "prompt": "car",
+                "confidence": 0.6, "nms_iou": 0.4,
+            },
+            {"name": "行人", "prompt": "person"},
+        ],
+        "tiling": False,
+    })
+    assert out["ok"] is True
+    # 兼容值取各类有效阈值的最小值；汽车显式覆盖，行人继承
+    assert out["spec"]["method"]["confidence"] == pytest.approx(0.35)
+    assert out["spec"]["classes"][0]["confidence"] == pytest.approx(0.6)
+    assert out["spec"]["classes"][0]["nms_iou"] == pytest.approx(0.4)
+    assert "confidence" not in out["spec"]["classes"][1]
+    assert "nms_iou" not in out["spec"]["classes"][1]
+    assert any("汽车" in w and "0.60" in w for w in out["warnings"])
+
+
+def test_create_task_task_level_nms_inherited(monkeypatch):
+    monkeypatch.setattr(
+        tools_module.task_service, "resolve_image_ids", lambda pid, spec: [1],
+    )
+    ctx = ToolContext(project_id="p1")
+    ctx.draft_spec = {"images": {"source": "/tmp"}}
+    _seed_probe(ctx, "car")
+    _seed_probe(ctx, "person")
+    reg = ToolRegistry(ctx)
+    out = reg.execute("create_task", {
+        "classes": [
+            {"name": "汽车", "prompt": "car"},
+            {"name": "行人", "prompt": "person"},
+        ],
+        "tiling": False,
+        "nms_iou": 0.5,
+        "nms_containment": 0.7,
+        "nms_seam_containment": 0.2,
+    })
+    assert out["ok"] is True
+    method = out["spec"]["method"]
+    assert method["nms_iou"] == pytest.approx(0.5)
+    assert method["nms_containment"] == pytest.approx(0.7)
+    assert method["nms_seam_containment"] == pytest.approx(0.2)
+    for cls in out["spec"]["classes"]:
+        assert "nms_iou" not in cls
+        assert "nms_containment" not in cls
+        assert "nms_seam_containment" not in cls

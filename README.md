@@ -312,10 +312,10 @@ Agent 面板会明确提示，**纯人工标注完全不受影响**。
 | 命令 | 验证内容 | 是否需要 GPU | 上次结果 |
 |---|---|---|---|
 | `./scripts/doctor.sh` | 环境、配置、GPU 映射、依赖 | 否 | 13 通过 |
-| `./scripts/run_tests.sh` | 单测 + 导出回读：RLE / 划分 / YOLO/COCO/VOC/LabelMe（含图片落盘与重名去重） / 标注保存原子性 / 路径沙箱 / 幂等与重试 / LLM provider / 会话摘要 / 分块后处理 / 分层抽样 | 否 | **273 通过 / 0 失败**（2026-12-08） |
+| `./scripts/run_tests.sh` | 单测 + 导出回读：RLE / 划分 / YOLO/COCO/VOC/LabelMe（含图片落盘与重名去重） / 标注保存原子性 / 路径沙箱 / 幂等与重试 / LLM provider / 会话摘要 / 分块后处理 / 分层抽样 / 耗时聚合 | 否 | **298 通过 / 0 失败**（2026-12-10） |
 | `./scripts/smoke_sam3.sh` | SAM3 真实推理，产出叠加图供肉眼确认 | **是** | 通过 |
 | `./scripts/smoke_sam3.sh <图> <词> --via-worker` | 走 worker HTTP 的推理 + RLE 往返 | **是** | 通过 |
-| `./scripts/smoke_tools.py` | Agent 工具层（25 工具、标注检索、复核、删除确认） | 探测需要 | **42/42** |
+| `./scripts/smoke_tools.py` | Agent 工具层（26 工具、标注检索、复核、删除确认） | 探测需要 | **42/42** |
 | `./scripts/smoke_agent.py` | Agent 编排循环（假 provider，不联网） | 否 | **38/38** |
 | `./scripts/smoke_vision.py` | 视觉服务：embedding 打分 / 命名 / 查验 / 描述 | **是（A6000）** | 新增 |
 | `./scripts/smoke_memory.py` | Mem0：add/search/get_all/delete/reset（含 infer=True，跟随当前 LLM provider） | 否（本地 embedding） | **9/9**（2026-12-07） |
@@ -324,7 +324,8 @@ Agent 面板会明确提示，**纯人工标注完全不受影响**。
 | `python scripts/perf_probe.py` | 图库接口在直连 / Vite 代理 / 隧道下的 TTFB、总耗时、`Server-Timing` | 否 | 新增 |
 | `scripts/smoke_import_compare.py` | 导入→对比→决策→收尾→候选清理→导出 | 否（隔离临时库） | **29/29** |
 | `scripts/bench_regression.py` | 固定回归集 450 张 / 8 类：纯 SAM3 基线或 Agent 候选 | **是** | 见 [benchmarks.md](docs/spec/benchmarks.md) |
-| `scripts/fixed_sample_eval.py` | 8 类 × 16 张固定抽样，逐步比较改动前后的 pred / 精确率 / 边际精度 / 重复对 / 复核召回 | **是** | 见 `data/benchmarks/fixed_samples/` |
+| `scripts/fixed_sample_eval.py` | 8 类 × 16 张固定抽样，逐步比较改动前后的 pred / 精确率 / 边际精度 / 重复对 / 复核召回 / s/图 | **是** | 见 `data/benchmarks/fixed_samples/` |
+| `scripts/profile_annotation.py` | 单图推理耗时拆解（encode / text / grounding / 后处理 / NMS / 序列化），支持多提示词复用 encoder | **是** | 见 [benchmarks.md §3](docs/spec/benchmarks.md) |
 | `./scripts/e2e_test.py` | 端到端：索引→标注→复核→导出 | **是** | **25/25** |
 
 端到端那一条是最有说服力的：它指向一个真实文件夹（LLVIP 3463 张），跑完整的
@@ -607,7 +608,7 @@ Annotate_ag/
 | VLM 查验 | 已接入：`inspect_image` / `name_crop` / `verify_annotation`；任务完成后自动 `vlm_review_task`（20+5 预算，只写复核证据）；三视图叠加可继续扩展 |
 | TTA 自一致性、零检出二遍 | 复核管线目前只落了结构性检查 |
 | 导出端到端验证 | 已覆盖：`test_export_roundtrip.py` 从真实 DB 快照回读 YOLO/COCO/VOC/LabelMe/split |
-| 多类别的 UI/Agent 入口 | 引擎已支持逐类推理（worker 每类跑一次），但计划卡片和 `create_task` 工具仍默认单类别；多类任务可走 `/api/projects/{id}/tasks` |
+| 多类别的逐类阈值 | 已支持：计划卡片每行可设 `confidence`/`nms_*`，留空继承任务级；未显式给 confidence 时用该类 probe 建议。tiling 仍是任务级 |
 | stuff/语义类标注 | 数据模型是实例式的；道路/建筑/天空只能当大实例画，没有语义分割专用模式 |
 | Agent 流式输出 | `/messages` 仍是同步返回；有耗时计时和「停止」按钮，但不逐 token 推送 |
 | 应用层鉴权 | API 只监听 127.0.0.1；远程请走 SSH 隧道，见上方安全边界 |

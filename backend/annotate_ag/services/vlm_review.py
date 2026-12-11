@@ -96,6 +96,8 @@ def _rank_annotations(
     class_info: dict[int, tuple[str, str]],
     calibration: Any,
     *,
+    calibrations: dict[str, Any] | None = None,
+    legacy: bool = False,
     clip_low: float,
     small_box_ratio: float,
     limit: int,
@@ -104,18 +106,20 @@ def _rank_annotations(
     rows: list[dict[str, Any]] = []
     for image in images:
         image_id = int(image["id"])
-        small = _small_box_px(calibration, image, small_box_ratio)
-        gray_floor = _cal(calibration, "score_gray_floor")
-        try:
-            gray_floor_f = float(gray_floor) if gray_floor is not None else None
-        except (TypeError, ValueError):
-            gray_floor_f = None
         for ann in by_image.get(image_id, []):
             if ann.get("source") != "auto":
                 continue
             class_id = int(ann.get("class_id", -1))
             if class_id not in class_info:
                 continue
+            cls_name = class_info[class_id][0]
+            cal = calibration if legacy else (calibrations or {}).get(cls_name)
+            small = _small_box_px(cal, image, small_box_ratio)
+            gray_floor = _cal(cal, "score_gray_floor")
+            try:
+                gray_floor_f = float(gray_floor) if gray_floor is not None else None
+            except (TypeError, ValueError):
+                gray_floor_f = None
             box = [
                 float(ann.get("bbox_x1") or 0.0),
                 float(ann.get("bbox_y1") or 0.0),
@@ -159,6 +163,8 @@ def _zero_images(
     class_info: dict[int, tuple[str, str]],
     calibration: Any,
     *,
+    calibrations: dict[str, Any] | None = None,
+    legacy: bool = False,
     absence_max: float,
     limit: int,
 ) -> list[dict[str, Any]]:
@@ -166,15 +172,17 @@ def _zero_images(
 
     多类别任务按类别分别判断；返回项带 class_name/class_name_en。
     """
-    absence = _cal(calibration, "expected_absence_rate")
-    try:
-        absence_f = float(absence) if absence is not None else None
-    except (TypeError, ValueError):
-        absence_f = None
-    if absence_f is None or absence_f >= float(absence_max):
-        return []
     out: list[dict[str, Any]] = []
     for class_id, (name, name_en) in class_info.items():
+        cal = calibration if legacy else (calibrations or {}).get(name)
+        absence = _cal(cal, "expected_absence_rate")
+        try:
+            absence_f = float(absence) if absence is not None else None
+        except (TypeError, ValueError):
+            absence_f = None
+        if absence_f is None or absence_f >= float(absence_max):
+            continue
+
         for image in images:
             image_id = int(image["id"])
             present = any(
@@ -342,13 +350,25 @@ def review_task_vlm(
         zero_score = float(cfg.get("verify.vlm_review.zero_score", 0.9))
         min_conf = float(cfg.get("verify.vlm_review.min_confidence", 0.6))
 
+        class_review = {c.name: c.review for c in spec.classes if c.review is not None}
+        legacy = len(spec.classes) > 1 and not class_review
+        calibrations = dict(class_review)
+        if (
+            len(spec.classes) == 1
+            and not calibrations
+            and spec.verification.review is not None
+        ):
+            calibrations[spec.classes[0].name] = spec.verification.review
+
         candidates = _rank_annotations(
             images, by_image, class_info, calibration,
+            calibrations=calibrations, legacy=legacy,
             clip_low=clip_low, small_box_ratio=small_ratio,
             limit=budget["max_detections"],
         )
         zero_images = _zero_images(
             images, by_image, class_info, calibration,
+            calibrations=calibrations, legacy=legacy,
             absence_max=absence_max, limit=budget["max_zero_images"],
         )
 
