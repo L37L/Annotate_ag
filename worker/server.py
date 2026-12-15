@@ -165,9 +165,20 @@ def _startup() -> None:
             runtime,
             api_base=str(_cfg.get("worker.api_base", "http://127.0.0.1:8010")),
             worker_id=runtime.worker_id,
-            poll_interval=float(_cfg.get("worker.pull_poll_interval", 2.0)),
             idle_poll_interval=float(_cfg.get("worker.pull_idle_interval", 5.0)),
             lease_seconds=int(_cfg.get("tasks.job_lease_seconds", 900)),
+            result_queue_size=int(_cfg.get("worker.result_queue_size", 4)),
+            result_retry_attempts=int(_cfg.get("worker.result_retry_attempts", 2)),
+            result_retry_backoff=float(
+                _cfg.get("worker.result_retry_backoff", 1.0)
+            ),
+            shutdown_drain_timeout=float(
+                _cfg.get("worker.shutdown_drain_timeout", 30.0)
+            ),
+            claim_ahead=bool(_cfg.get("worker.claim_ahead", True)),
+            decode_prefetch=bool(_cfg.get("worker.decode_prefetch", True)),
+            decode_cache_size=int(_cfg.get("worker.decode_cache_size", 2)),
+            heartbeat_interval=float(_cfg.get("worker.heartbeat_interval", 0.0)),
         )
         _puller.start()
         logger.info("任务拉取线程已启动，API=%s", _cfg.get("worker.api_base"))
@@ -190,6 +201,10 @@ def _register_adapters(rt: Runtime, cfg: Config) -> None:
             dtype=rt.dtype,
             resolution=1008,
             feature_cache_size=int(cfg.get("worker.feature_cache_size", 6)),
+            job_feature_cache_size=int(
+                cfg.get("worker.job_feature_cache_size", 12)
+            ),
+            text_cache_size=int(cfg.get("worker.text_cache_size", 32)),
         )
 
     rt.register("sam3", make_sam3)
@@ -198,6 +213,15 @@ def _register_adapters(rt: Runtime, cfg: Config) -> None:
 def _shutdown() -> None:
     if _puller is not None:
         _puller.stop()
+        # 给拉取线程时间收尾当前结果并排空上报队列（避免 daemon 线程被直接杀）
+        join_timeout = (
+            float(_cfg.get("worker.shutdown_drain_timeout", 30.0)) + 5.0
+            if _cfg is not None else 35.0
+        )
+        try:
+            _puller.join(timeout=join_timeout)
+        except Exception:  # noqa: BLE001
+            logger.exception("等待任务拉取线程退出失败")
     if runtime is not None:
         runtime.shutdown()
 
@@ -311,6 +335,13 @@ def health() -> dict[str, Any]:
             "alive": _puller.is_alive(),
             "processed": _puller.processed,
             "failed": _puller.failed,
+            "upload_failed": getattr(_puller, "upload_failed", 0),
+            "result_queue_depth": (
+                _puller.result_queue_depth()
+                if hasattr(_puller, "result_queue_depth") else 0
+            ),
+            "uploading_job_id": getattr(_puller, "uploading_job_id", None),
+            "claim_ahead": getattr(_puller, "claim_ahead", False),
             "last_error": _puller.last_error,
             "api_base": _puller.api_base,
         }
@@ -537,8 +568,12 @@ def encode(req: AnnotateRequest) -> dict[str, Any]:
     t0 = time.time()
     with rt.inference(), rt.oom_guard():
         adapter.encode(image, cache_key=req.image_path)
-    return {"ok": True, "seconds": round(time.time() - t0, 3),
-            "cache_size": len(getattr(adapter, "_feature_cache", {}))}
+    return {
+        "ok": True, "seconds": round(time.time() - t0, 3),
+        "cache_size": len(getattr(adapter, "_feature_cache", {})),
+        "job_cache_size": len(getattr(adapter, "_job_feature_cache", {})),
+        "text_cache_size": len(getattr(adapter, "_text_cache", {})),
+    }
 
 
 @app.post("/release_cache")

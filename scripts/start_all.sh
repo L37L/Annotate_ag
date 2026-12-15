@@ -8,7 +8,7 @@
 #   ./scripts/start_all.sh restart
 #
 # 服务并行启动，总耗时取决于最慢的一个（API/worker 在本机约 10~15 秒，
-# 视觉服务要加载 embedding 约 30 秒，VLM 首次请求再加载）。日志与 PID 都在 data/ 下。
+# 视觉服务要加载 embedding（本地 SSD 约 15 秒）后后台预加载 VLM，不阻塞就绪）。日志与 PID 都在 data/ 下。
 # 没有视觉模型时设 VISION_ENABLED=false 可跳过视觉服务。
 set -uo pipefail
 

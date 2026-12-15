@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from ..services import repository as repo
+from .http import gzip_json_response
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -29,9 +30,9 @@ class ResolveIn(BaseModel):
 
 
 @router.get("/projects/{project_id}/review")
-def list_review(project_id: str, state: str = "pending", limit: int = 200,
+def list_review(project_id: str, request: Request, state: str = "pending", limit: int = 200,
                 comparison_id: str | None = None,
-                task_id: str | None = None) -> dict:
+                task_id: str | None = None):
     """按分数从高到低列出复核项（最可疑的排最前）。
 
     `comparison_id` 只列出某次对比的差异项；`task_id` 只列出某个任务的复核项
@@ -50,7 +51,9 @@ def list_review(project_id: str, state: str = "pending", limit: int = 200,
     items = repo.list_review_items(
         project_id, state=state, limit=int(limit), task_id=filter_task_id
     )
-    return {"items": items, "counts": repo.review_counts(project_id)}
+    return gzip_json_response(request, {
+        "items": items, "counts": repo.review_counts(project_id),
+    })
 
 
 @router.post("/review/{review_id}/resolve")

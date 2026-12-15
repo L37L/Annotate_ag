@@ -58,6 +58,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--cache-key", action="store_true",
         help="同一张图复用 backbone 特征（模拟多类别任务/交互式）",
     )
+    parser.add_argument(
+        "--cache-pool", choices=("interactive", "job"), default="interactive",
+        help="特征缓存池；批量任务复用编码用 job",
+    )
+    parser.add_argument(
+        "--clear-job-cache", action="store_true",
+        help="每张图开始前清空 job 池（测冷启动/换图成本）",
+    )
     parser.add_argument("--out", default="", help="结果 JSON 路径")
     return parser.parse_args(argv)
 
@@ -83,6 +91,10 @@ def _build_runtime(cfg) -> Any:
         dtype=runtime.dtype,
         resolution=1008,
         feature_cache_size=int(cfg.get("worker.feature_cache_size", 12)),
+        job_feature_cache_size=int(
+            cfg.get("worker.job_feature_cache_size", 12)
+        ),
+        text_cache_size=int(cfg.get("worker.text_cache_size", 32)),
     ))
     return runtime
 
@@ -111,12 +123,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(
         f"设备：{runtime.gpu.describe()}  dtype={runtime.dtype}  "
-        f"tiling={args.tiling}  cache_key={args.cache_key}",
+        f"tiling={args.tiling}  cache_key={args.cache_key}  "
+        f"cache_pool={args.cache_pool}",
         flush=True,
     )
 
     runs: list[dict[str, Any]] = []
     for image_path in args.images:
+        if args.clear_job_cache and hasattr(adapter, "clear_job_cache"):
+            adapter.clear_job_cache()
         image = load_image_rgb(image_path)
         width, height = image.size
         cache_key = str(image_path) if args.cache_key else None
@@ -127,12 +142,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             for _ in range(max(0, args.warmup)):
                 annotate_image(
                     adapter, image, text=prompt, confidence=args.confidence,
-                    label=prompt, cache_key=cache_key, tiling=dict(tiling),
+                    label=prompt, cache_key=cache_key,
+                    cache_pool=args.cache_pool, tiling=dict(tiling),
                 )
             for i in range(args.repeats):
                 dets, times = annotate_image(
                     adapter, image, text=prompt, confidence=args.confidence,
-                    label=prompt, cache_key=cache_key, tiling=dict(tiling),
+                    label=prompt, cache_key=cache_key,
+                    cache_pool=args.cache_pool, tiling=dict(tiling),
                 )
                 t_ser = time.perf_counter()
                 records, _rles = serialize_detections(
@@ -151,6 +168,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "tiles": int(times.get("tiles", 1) or 1),
                     "encode_calls": int(times.get("encode_calls", 0) or 0),
                     "encode_hits": int(times.get("encode_hits", 0) or 0),
+                    "text_calls": int(times.get("text_calls", 0) or 0),
+                    "text_hits": int(times.get("text_hits", 0) or 0),
                     "grounding_calls": int(times.get("grounding_calls", 0) or 0),
                 })
 
@@ -170,24 +189,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             "total_s": _mean([i["total"] for i in items]),
             "encode_calls": _mean([i["encode_calls"] for i in items]),
             "encode_hits": _mean([i["encode_hits"] for i in items]),
+            "text_calls": _mean([i["text_calls"] for i in items]),
+            "text_hits": _mean([i["text_hits"] for i in items]),
             "grounding_calls": _mean([i["grounding_calls"] for i in items]),
         })
 
     header = (
         f"{'image':32} {'prompt':12} {'total':>7} {'encode':>7} {'text':>7} "
-        f"{'ground':>7} {'post':>7} {'nms':>6} {'serial':>7} {'gnd#':>5}"
+        f"{'ground':>7} {'post':>7} {'nms':>6} {'serial':>7} {'gnd#':>5} "
+        f"{'txtHit':>6}"
     )
     print("\n" + "=" * len(header))
     print(header)
     print("-" * len(header))
     for row in summary:
         name = Path(row["image"]).name[:31]
+        txt_calls = row.get("text_calls") or 0
+        txt_hit = (row.get("text_hits") or 0) / txt_calls if txt_calls else 0.0
         print(
             f"{name:32} {row['prompt'][:11]:12} "
             f"{row['total_s']:7.3f} {row['encode_s']:7.3f} {row['text_s']:7.3f} "
             f"{row['grounding_s']:7.3f} {row['postprocess_s']:7.3f} "
             f"{row['nms_s']:6.3f} {row['serialize_s']:7.3f} "
-            f"{row['grounding_calls']:5.1f}"
+            f"{row['grounding_calls']:5.1f} {txt_hit:6.2f}"
         )
     print("=" * len(header))
 

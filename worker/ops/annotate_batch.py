@@ -22,7 +22,10 @@ from ..adapters.base import Detection
 logger = logging.getLogger(__name__)
 
 # 适配器可选上报的阶段耗时；tiling 时按块累加。
-_COUNT_KEYS = {"encode_calls", "encode_hits", "grounding_calls"}
+_COUNT_KEYS = {
+    "encode_calls", "encode_hits", "text_calls", "text_hits",
+    "grounding_calls",
+}
 _STAGE_KEYS = {
     "load_s", "encode_s", "text_s", "grounding_s", "postprocess_s",
 }
@@ -260,6 +263,7 @@ def annotate_image(
     confidence: float = 0.35,
     label: str = "",
     cache_key: str | None = None,
+    cache_pool: str = "interactive",
     tiling: dict[str, Any] | None = None,
     nms_iou: float = 0.6,
     nms_containment: float = 0.85,
@@ -290,12 +294,13 @@ def annotate_image(
             dets = adapter.annotate_with_boxes(
                 image, boxes=box_prompts, text=text,
                 confidence=confidence, label=label, cache_key=cache_key,
-                timings=stage,
+                cache_pool=cache_pool, timings=stage,
             )
         else:
             dets = adapter.annotate(
                 image, text=text, confidence=confidence,
-                label=label, cache_key=cache_key, timings=stage,
+                label=label, cache_key=cache_key, cache_pool=cache_pool,
+                timings=stage,
             )
         _merge_stage(times, stage)
         raw = len(dets)
@@ -327,6 +332,7 @@ def annotate_image(
             part = adapter.annotate(
                 crop, text=text, confidence=confidence, label=label,
                 cache_key=tile_cache_key(cache_key, tile),
+                cache_pool=cache_pool,
                 timings=stage,
             )
             _merge_stage(times, stage)

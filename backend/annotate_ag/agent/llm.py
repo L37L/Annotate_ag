@@ -152,6 +152,8 @@ class LLMResponse:
     usage: dict[str, int] = field(default_factory=dict)
     finish_reason: str = ""
     model: str = ""
+    #: 流式输出被取消（未完整生成）
+    cancelled: bool = False
 
     @property
     def has_tool_calls(self) -> bool:
@@ -189,6 +191,39 @@ class LLMProvider(ABC):
         temperature: float | None = None,
     ) -> LLMResponse:
         """一次对话补全。"""
+
+    def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        on_delta=None,
+        should_stop=None,
+    ) -> LLMResponse:
+        """流式对话补全的默认实现。
+
+        回退到 :meth:`chat` 并把完整内容一次性交给 ``on_delta``，方便只实现了
+        非流式接口的 provider/测试假实现；OpenAI 兼容后端会覆盖为真正的逐 chunk
+        流式解析。
+        """
+        if should_stop is not None and should_stop():
+            return LLMResponse(cancelled=True, finish_reason="cancelled")
+        resp = self.chat(
+            messages,
+            tools=tools,
+            response_format=response_format,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        if on_delta is not None and resp.content:
+            try:
+                on_delta(resp.content)
+            except Exception:  # noqa: BLE001 - 回调异常不能弄坏对话
+                logger.debug("chat_stream on_delta 回调异常（忽略）", exc_info=True)
+        return resp
 
     def health(self) -> dict[str, Any]:
         return {"provider": self.name}
@@ -287,7 +322,7 @@ class OpenAICompatProvider(LLMProvider):
 
     # ------------------------------------------------------------------ #
 
-    def chat(
+    def _request_kwargs(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -297,8 +332,7 @@ class OpenAICompatProvider(LLMProvider):
         temperature: float | None = None,
         model: str | None = None,
         tool_choice: str | None = None,
-    ) -> LLMResponse:
-        client = self._get_client()
+    ) -> dict[str, Any]:
         if self.history_max_chars > 0:
             messages = _trim_history(
                 messages, self.history_max_chars, self.tool_result_max_chars,
@@ -317,6 +351,46 @@ class OpenAICompatProvider(LLMProvider):
         if self.extra_body:
             # OpenAI SDK 会把 extra_body 合并进请求 JSON
             kwargs["extra_body"] = self.extra_body
+        return kwargs
+
+    @staticmethod
+    def _usage_dict(usage_raw: Any) -> dict[str, int]:
+        details = getattr(usage_raw, "prompt_tokens_details", None)
+        return {
+            "prompt_tokens": int(getattr(usage_raw, "prompt_tokens", 0) or 0),
+            "completion_tokens": int(
+                getattr(usage_raw, "completion_tokens", 0) or 0
+            ),
+            # 缓存命中量各家字段不同：DeepSeek / Anthropic 兼容 / OpenAI & vLLM
+            "cached_tokens": int(
+                getattr(usage_raw, "prompt_cache_hit_tokens", 0)
+                or getattr(usage_raw, "cache_read_input_tokens", 0)
+                or getattr(details, "cached_tokens", 0)
+                or 0
+            ),
+        }
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        model: str | None = None,
+        tool_choice: str | None = None,
+    ) -> LLMResponse:
+        client = self._get_client()
+        kwargs = self._request_kwargs(
+            messages,
+            tools=tools,
+            response_format=response_format,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            model=model,
+            tool_choice=tool_choice,
+        )
 
         try:
             raw = client.chat.completions.create(**kwargs)
@@ -344,6 +418,156 @@ class OpenAICompatProvider(LLMProvider):
             },
             finish_reason=str(choice.finish_reason or ""),
             model=str(getattr(raw, "model", kwargs["model"])),
+        )
+
+    def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        model: str | None = None,
+        tool_choice: str | None = None,
+        on_delta=None,
+        should_stop=None,
+    ) -> LLMResponse:
+        """逐 chunk 流式调用；累积正文与分片 tool_calls 后返回完整 LLMResponse。
+
+        - ``on_delta(text)`` 在每个正文增量到达时调用（异常会被吞掉，不影响流）。
+        - ``should_stop()`` 为真时尽早关闭流并返回 ``cancelled=True``；
+          半截内容不会落库（由 AgentLoop 丢弃）。
+        """
+        client = self._get_client()
+        kwargs = self._request_kwargs(
+            messages,
+            tools=tools,
+            response_format=response_format,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            model=model,
+            tool_choice=tool_choice,
+        )
+        kwargs["stream"] = True
+
+        if should_stop is not None and should_stop():
+            return LLMResponse(cancelled=True, finish_reason="cancelled")
+
+        try:
+            stream = client.chat.completions.create(**kwargs)
+        except Exception as exc:  # noqa: BLE001
+            raise LLMError(f"{self.name} 调用失败：{type(exc).__name__}: {exc}") from exc
+
+        content_parts: list[str] = []
+        tool_parts: dict[int, dict[str, str]] = {}
+        usage_raw = None
+        finish_reason = ""
+        model_name = str(kwargs["model"])
+        cancelled = False
+
+        def close_stream() -> None:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        try:
+            for chunk in stream:
+                if should_stop is not None and should_stop():
+                    cancelled = True
+                    close_stream()
+                    break
+                if getattr(chunk, "usage", None) is not None:
+                    usage_raw = chunk.usage
+                chunk_model = getattr(chunk, "model", None)
+                if chunk_model:
+                    model_name = str(chunk_model)
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                if getattr(choice, "finish_reason", None):
+                    finish_reason = str(choice.finish_reason)
+                delta = getattr(choice, "delta", None)
+                if delta is None:
+                    continue
+                text = getattr(delta, "content", None)
+                if text:
+                    content_parts.append(text)
+                    if on_delta is not None:
+                        try:
+                            on_delta(text)
+                        except Exception:  # noqa: BLE001 - 回调异常不能弄坏流
+                            logger.debug("chat_stream on_delta 回调异常（忽略）",
+                                         exc_info=True)
+                for tc in (getattr(delta, "tool_calls", None) or []):
+                    idx = int(getattr(tc, "index", 0) or 0)
+                    part = tool_parts.setdefault(
+                        idx, {"id": "", "name": "", "arguments": ""},
+                    )
+                    tc_id = getattr(tc, "id", None)
+                    if tc_id:
+                        # 部分服务每个 chunk 都重复同一个 id；不要重复拼接
+                        if not part["id"]:
+                            part["id"] = str(tc_id)
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        name = getattr(fn, "name", None)
+                        if name:
+                            part["name"] += str(name)
+                        args = getattr(fn, "arguments", None)
+                        if args is not None:
+                            part["arguments"] += (
+                                args if isinstance(args, str) else json.dumps(args)
+                            )
+                # 回调里或处理期间收到停止信号：不再拉取下一个 chunk
+                if should_stop is not None and should_stop():
+                    cancelled = True
+                    close_stream()
+                    break
+        except Exception as exc:  # noqa: BLE001
+            close_stream()
+            raise LLMError(
+                f"{self.name} 流式调用失败：{type(exc).__name__}: {exc}"
+            ) from exc
+
+        if cancelled or (should_stop is not None and should_stop()):
+            return LLMResponse(
+                content="".join(content_parts),
+                finish_reason="cancelled",
+                model=model_name,
+                cancelled=True,
+            )
+
+        tool_calls: list[ToolCall] = []
+        for idx in sorted(tool_parts):
+            part = tool_parts[idx]
+            raw_args = part["arguments"] or "{}"
+            try:
+                arguments = json.loads(raw_args)
+            except (json.JSONDecodeError, TypeError):
+                logger.warning(
+                    "工具 %s 的流式参数不是合法 JSON：%r",
+                    part["name"], raw_args[:300],
+                )
+                arguments = {}
+            if not isinstance(arguments, dict):
+                arguments = {"value": arguments}
+            tool_calls.append(ToolCall(
+                id=part["id"] or f"call_{idx}",
+                name=part["name"],
+                arguments=arguments,
+            ))
+
+        return LLMResponse(
+            content="".join(content_parts),
+            tool_calls=tool_calls,
+            usage=self._usage_dict(usage_raw),
+            finish_reason=finish_reason,
+            model=model_name,
         )
 
     def health(self) -> dict[str, Any]:

@@ -81,6 +81,8 @@ def test_vlm_review_writes_evidence_without_deleting(tmp_project_db, monkeypatch
     assert result["checked"] == 20  # 每任务预算
     assert result["zero_checked"] == 2  # 图 1/2 零检出
     assert result["review_upserts"] >= 1
+    # verify 调用带上配置的 VLM 复核超时（覆盖首次加载/队列等待）
+    assert all(call.get("timeout") == 300.0 for call in fake.calls)
 
     # 标注没有被删除
     assert len(repo.list_annotations(image_ids[0])) == 25

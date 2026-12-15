@@ -209,8 +209,67 @@ class Config:
             return self._subdirs[key]
 
 
+def _has_model_weights(path: Path) -> bool:
+    """目录里是否有非空的模型权重文件（防止把未复制完的目录当成模型）。"""
+    try:
+        for child in path.iterdir():
+            if not child.is_file():
+                continue
+            name = child.name
+            if not (
+                name.endswith(".safetensors")
+                or name.endswith(".bin")
+                or name.endswith(".pt")
+                or name.endswith(".pth")
+            ):
+                continue
+            try:
+                if child.stat().st_size > 0:
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def resolve_local_model_dir(
+    configured: str | Path | None,
+    local: str | Path | None,
+    *,
+    marker: str = "config.json",
+) -> Path:
+    """优先使用本地 SSD 副本，否则回退到配置路径。
+
+    FUSE/NTFS 挂载盘上读几 GB 权重会让整个盘 I/O 饱和；本地盘有完整副本时
+    直接读本地，既缩短加载时间，也不和 API 的图片/数据库读取抢 I/O。
+    """
+    configured_path = Path(str(configured or "")).expanduser()
+    if local is not None and str(local).strip():
+        local_path = Path(str(local)).expanduser()
+        try:
+            if (local_path / marker).is_file() and _has_model_weights(local_path):
+                return local_path
+        except OSError:
+            pass
+    return configured_path
+
+
 def find_project_root(start: Path | None = None) -> Path:
-    """从当前文件向上找到含 configs/ 的目录。"""
+    """从当前文件向上找到含 configs/ 的目录。
+
+    也支持用 ``ANNOTATE_AG_CONFIG_ROOT`` 显式指定配置根目录，供调试脚本
+    启动一套隔离数据目录的 API/worker；不设置时行为与以前完全一致。
+    """
+    override = os.environ.get("ANNOTATE_AG_CONFIG_ROOT", "").strip()
+    if override:
+        root = Path(override).expanduser().resolve()
+        if (root / "configs" / "default.yaml").is_file():
+            return root
+        raise ConfigError(
+            f"ANNOTATE_AG_CONFIG_ROOT={root} 下找不到 configs/default.yaml"
+        )
+
     cur = (start or Path(__file__)).resolve()
     for candidate in [cur, *cur.parents]:
         if (candidate / "configs" / "default.yaml").exists():
@@ -233,6 +292,7 @@ def get_config() -> Config:
     # 目录预先建好，避免运行期到处 mkdir
     cfg.data_root
     cfg.subdir("thumbs")
+    cfg.subdir("display")
     cfg.subdir("sheets")
     cfg.subdir("projects")
     cfg.subdir("exports")

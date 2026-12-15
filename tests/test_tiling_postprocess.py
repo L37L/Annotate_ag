@@ -86,11 +86,13 @@ class _FullCropAdapter:
     def __init__(self):
         self.calls = 0
         self.cache_keys: list[str | None] = []
+        self.cache_pools: list[str] = []
 
     def annotate(self, image, *, text, confidence, label="", cache_key=None,
-                 timings=None):
+                 cache_pool="interactive", timings=None):
         self.calls += 1
         self.cache_keys.append(cache_key)
+        self.cache_pools.append(cache_pool)
         w, h = image.size
         mask = np.ones((h, w), dtype=bool)
         if timings is not None:
@@ -111,16 +113,17 @@ def test_tiling_forwards_stable_tile_cache_keys():
 
     adapter = _FullCropAdapter()
     annotate_image(adapter, image, text="car", tiling=tiling,
-                   cache_key="img.jpg#job")
+                   cache_key="img.jpg#job", cache_pool="job")
     first = list(adapter.cache_keys)
     annotate_image(adapter, image, text="person", tiling=tiling,
-                   cache_key="img.jpg#job")
+                   cache_key="img.jpg#job", cache_pool="job")
     second = adapter.cache_keys[len(first):]
 
     assert first == second
     assert len(first) == 2
     assert len(set(first)) == 2
     assert all(key and "#tile" in key for key in first)
+    assert adapter.cache_pools == ["job", "job", "job", "job"]
 
 
 def test_tiling_without_cache_key_does_not_cache():

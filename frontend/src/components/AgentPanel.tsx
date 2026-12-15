@@ -7,6 +7,7 @@ import { ApiError, api, errorText } from '../api/client'
 import type {
   AgentMessage,
   AgentPending,
+  AgentReply,
   AgentSession,
   AgentHealth,
   PlanProbeSummary,
@@ -158,6 +159,18 @@ export default function AgentPanel({
   const [taskCollapsed, setTaskCollapsed] = useState(false)
   // 用户主动关闭过的任务结果卡；持久化，避免每次打开项目都重新弹出旧任务
   const [taskDismissed, setTaskDismissed] = useState(false)
+  // SSE 流式草稿：模型增量文本按平滑节奏逐字显示，完成后与落库消息原子切换
+  const [streamText, setStreamText] = useState('')
+  const [streamStep, setStreamStep] = useState('')
+  const streamTargetRef = useRef('')
+  const streamShownRef = useRef(0)
+  const streamRafRef = useRef<number | null>(null)
+  const streamStartedRef = useRef(0)
+  const streamLastTsRef = useRef(0)
+  const streamBudgetRef = useRef(0)
+  const streamWaitersRef = useRef<Array<() => void>>([])
+  const streamRoundRef = useRef(0)
+  const streamActiveRef = useRef(false)
 
   const listRef = useRef<HTMLDivElement | null>(null)
   const stickToBottomRef = useRef(true)
@@ -259,6 +272,8 @@ export default function AgentPanel({
     if (!busy || !session) return
     let cancelled = false
     const tick = async () => {
+      // SSE 期间由事件驱动刷新；只有流断开/回退路径才用轮询兜底
+      if (streamActiveRef.current) return
       try {
         const data = await api.getSession(session.id)
         if (!cancelled) {
@@ -337,9 +352,9 @@ export default function AgentPanel({
     }
   }, [taskId])
 
-  const refresh = useCallback(async () => {
-    if (!session) return
-    const data = await api.getSession(session.id)
+  const applySessionData = useCallback((
+    data: Awaited<ReturnType<typeof api.getSession>>,
+  ) => {
     setMessages(data.messages)
     applyPending(
       data.session.state === 'awaiting_confirm'
@@ -348,13 +363,189 @@ export default function AgentPanel({
     )
     setSession(data.session)
     if (data.session.task_id) setTaskId(data.session.task_id)
-  }, [applyPending, session])
+  }, [applyPending])
+
+  const refresh = useCallback(async () => {
+    if (!session) return null
+    const data = await api.getSession(session.id)
+    applySessionData(data)
+    return data
+  }, [applySessionData, session])
+
+  const resolveStreamWaiters = useCallback(() => {
+    const waiters = streamWaitersRef.current
+    streamWaitersRef.current = []
+    for (const fn of waiters) fn()
+  }, [])
+
+  const resetStream = useCallback(() => {
+    streamRoundRef.current += 1
+    streamTargetRef.current = ''
+    streamShownRef.current = 0
+    streamStartedRef.current = 0
+    streamLastTsRef.current = 0
+    streamBudgetRef.current = 0
+    if (streamRafRef.current != null) {
+      window.cancelAnimationFrame(streamRafRef.current)
+      streamRafRef.current = null
+    }
+    resolveStreamWaiters()
+    setStreamText('')
+  }, [resolveStreamWaiters])
+
+  /** 等待当前草稿按节奏全部显示（或超时），用于和落库消息做无闪烁切换。 */
+  const waitStreamRevealed = useCallback((timeoutMs = 6000) => {
+    return new Promise<void>((resolve) => {
+      if (streamShownRef.current >= streamTargetRef.current.length) {
+        resolve()
+        return
+      }
+      let settled = false
+      let timer: number | undefined
+      const done = () => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) window.clearTimeout(timer)
+        resolve()
+      }
+      timer = window.setTimeout(done, timeoutMs)
+      streamWaitersRef.current.push(done)
+    })
+  }, [])
+
+  /**
+   * 逐字推进草稿。短回答也能看到平滑出现（最短约 0.3~0.9s），
+   * 模型输出很急/积压很多时加速追平，避免变成整段突然弹出。
+   * 用字符预算（累加 dt × 速率，保留小数）而不是整帧取整，
+   * 慢速时不会卡顿、快速变换时也不会一帧跳一大段。
+   */
+  const pumpStream = useCallback(() => {
+    streamRafRef.current = null
+    const target = streamTargetRef.current
+    const total = target.length
+    let shown = streamShownRef.current
+    if (shown >= total) {
+      resolveStreamWaiters()
+      return
+    }
+    const now = performance.now()
+    if (!streamStartedRef.current) streamStartedRef.current = now
+    if (!streamLastTsRef.current) streamLastTsRef.current = now
+    const dt = Math.max(8, Math.min(80, now - streamLastTsRef.current))
+    streamLastTsRef.current = now
+    const remaining = total - shown
+    const minMs = Math.min(1600, Math.max(420, total * 14 + 300))
+    const elapsed = now - streamStartedRef.current
+
+    // 字符/毫秒：积压越多越快；前段按回答长度保证最短展示时间
+    let rate = remaining > 160 ? 0.36 : remaining > 48 ? 0.16 : 0.07
+    if (elapsed < minMs) {
+      rate = Math.min(rate, Math.min(0.36, total / minMs))
+    }
+    streamBudgetRef.current += dt * rate
+    const take = Math.floor(streamBudgetRef.current)
+    if (take > 0) {
+      streamBudgetRef.current -= take
+      shown = Math.min(total, shown + take)
+      streamShownRef.current = shown
+      setStreamText(target.slice(0, shown))
+    }
+    if (shown >= total) {
+      resolveStreamWaiters()
+      return
+    }
+    streamRafRef.current = window.requestAnimationFrame(pumpStream)
+  }, [resolveStreamWaiters])
+
+  const appendStreamDelta = useCallback((text: string) => {
+    streamTargetRef.current += text
+    if (streamRafRef.current != null) return
+    streamLastTsRef.current = performance.now()
+    streamRafRef.current = window.requestAnimationFrame(pumpStream)
+  }, [pumpStream])
+
+  useEffect(() => () => {
+    if (streamRafRef.current != null) {
+      window.cancelAnimationFrame(streamRafRef.current)
+      streamRafRef.current = null
+    }
+    resolveStreamWaiters()
+  }, [resolveStreamWaiters])
+
+  /** 工具调用轮结束后：先让草稿显示完，再用落库消息替换（避免文字骤消）。 */
+  const syncAfterReveal = useCallback((round: number) => {
+    const sid = session?.id
+    if (!sid) return
+    void (async () => {
+      try {
+        await waitStreamRevealed(6000)
+        if (round !== streamRoundRef.current) return
+        const data = await api.getSession(sid)
+        if (round !== streamRoundRef.current) return
+        applySessionData(data)
+        if (round === streamRoundRef.current) resetStream()
+      } catch {
+        /* 草稿刷新失败由最终 refresh / 轮询兜底 */
+      }
+    })()
+  }, [applySessionData, resetStream, session?.id, waitStreamRevealed])
+
+  const handleStreamEvent = useCallback((event: string, data: unknown) => {
+    const obj = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
+    if (event === 'assistant_start') {
+      resetStream()
+      setStreamStep('模型正在生成…')
+      return
+    }
+    if (event === 'delta') {
+      const text = typeof obj.text === 'string' ? obj.text : ''
+      if (text) appendStreamDelta(text)
+      return
+    }
+    if (event === 'assistant_done') {
+      const names = Array.isArray(obj.tool_calls)
+        ? obj.tool_calls.map((v) => String(v)).filter(Boolean)
+        : []
+      setStreamStep(names.length ? `调用工具 ${names.join('、')}` : '')
+      // 最终回答由 send/confirm 在 SSE 结束后统一收尾；
+      // 带工具调用的中间回复先等草稿放完再刷新出工具轨迹。
+      if (names.length > 0) syncAfterReveal(streamRoundRef.current)
+      return
+    }
+    if (event === 'tool_start') {
+      const tool = typeof obj.tool === 'string' ? obj.tool : '工具'
+      // 不要在这里 resetStream：上一段文字可能还在逐字显示，清掉会显得突兀
+      setStreamStep(`正在执行 ${tool}`)
+      return
+    }
+    if (event === 'tool_result') {
+      const tool = typeof obj.tool === 'string' ? obj.tool : ''
+      setStreamStep(tool ? `已完成 ${tool}` : '工具已返回结果')
+      syncAfterReveal(streamRoundRef.current)
+      return
+    }
+    if (event === 'done') {
+      const r = data as AgentReply
+      setStreamStep('')
+      applyPending(r?.paused ? (r.pending ?? null) : null)
+      if (r?.error) setError(r.error)
+      if (r?.session?.task_id) setTaskId(r.session.task_id)
+      return
+    }
+    if (event === 'error') {
+      const msg = typeof obj.error === 'string' ? obj.error : 'Agent 执行失败'
+      resetStream()
+      setStreamStep('')
+      setError(msg)
+      void refresh().catch(() => undefined)
+    }
+  }, [appendStreamDelta, applyPending, refresh, resetStream, syncAfterReveal])
 
   useEffect(() => {
     const el = listRef.current
     // 用户往上翻看历史时，不要被每 2 秒的进度轮询强行拽回底部。
     if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight
-  }, [messages, pending])
+  }, [messages, pending, streamText])
 
   const onChatScroll = () => {
     const el = listRef.current
@@ -372,6 +563,9 @@ export default function AgentPanel({
     setBusy(true)
     setStopping(false)
     setError('')
+    streamActiveRef.current = true
+    resetStream()
+    setStreamStep('')
     if (textArg === undefined) setInput('')
     // 乐观显示用户消息，不等服务端返回（一轮工具调用可能跑几十秒）
     stickToBottomRef.current = true
@@ -388,17 +582,20 @@ export default function AgentPanel({
       },
     ])
     try {
-      const r = await api.sendMessage(session.id, text)
-      applyPending(r.paused ? r.pending : null)
-      if (r.error) setError(r.error)
-      await refresh()
-      if (r.session?.task_id) setTaskId(r.session.task_id)
+      await api.streamMessage(session.id, text, handleStreamEvent)
+      // 等草稿逐字显示完，再一次性切到落库消息，避免“最后一帧突然消失”
+      await waitStreamRevealed(6000)
+      const data = await api.getSession(session.id)
+      applySessionData(data)
     } catch (e) {
       // 请求没送达时旧选项仍然有效，放回来方便重试
       unmarkAnswered(previousPending)
       setPending(previousPending)
       setError(errorText(e))
     } finally {
+      streamActiveRef.current = false
+      resetStream()
+      setStreamStep('')
       setBusy(false)
       setStopping(false)
     }
@@ -425,17 +622,24 @@ export default function AgentPanel({
     setBusy(true)
     setStopping(false)
     setError('')
+    streamActiveRef.current = true
+    resetStream()
+    setStreamStep('')
     try {
       // tool_call_id 对同一张卡片稳定：超时重试时带上它，服务端能识别
       // 「这件事已经做过」并直接返回第一次的结果，而不是再建一个任务。
-      const r = await api.confirmSession(session.id, {
-        ...body,
-        idempotency_key: previous?.tool_call_id || undefined,
-      })
-      applyPending(r.paused ? r.pending : null)
-      if (r.error) setError(r.error)
-      await refresh()
-      const tid = (r.session as AgentSession | undefined)?.task_id
+      await api.streamConfirm(
+        session.id,
+        {
+          ...body,
+          idempotency_key: previous?.tool_call_id || undefined,
+        },
+        handleStreamEvent,
+      )
+      await waitStreamRevealed(6000)
+      const data = await api.getSession(session.id)
+      applySessionData(data)
+      const tid = (data?.session as AgentSession | undefined)?.task_id
       if (tid) {
         setTaskId(tid)
         onTaskCreated?.(tid)
@@ -455,6 +659,9 @@ export default function AgentPanel({
         setPending(previous)
       }
     } finally {
+      streamActiveRef.current = false
+      resetStream()
+      setStreamStep('')
       setBusy(false)
       setStopping(false)
     }
@@ -526,9 +733,10 @@ export default function AgentPanel({
 
   // 只有真正走「看图/探测」的工具才可能触发 SAM3/VLM 冷加载。
   // 纯文本问答慢是 LLM 本身在生成，不该误报成「SAM3 加载」。
+  const activeStep = streamStep || lastStep
   const coldStartStep = useMemo(
-    () => /probe_prompt|compare_tiling|vlm_review_task|inspect_image|verify_annotation|name_crop|score_crop/.test(lastStep),
-    [lastStep],
+    () => /probe_prompt|compare_tiling|vlm_review_task|inspect_image|verify_annotation|name_crop|score_crop/.test(activeStep),
+    [activeStep],
   )
 
   const isLocal = health?.auth_required === false
@@ -590,20 +798,28 @@ export default function AgentPanel({
         {visible.map((m) => (
           <ChatBubble key={m.id} message={m} onOpenSheet={onOpenSheet} />
         ))}
+        {busy && streamText && (
+          <div className="chat-bubble assistant streaming">
+            <div className="chat-stream-text">
+              {cleanSheetUrls(streamText)}
+              <span className="chat-stream-cursor">▍</span>
+            </div>
+          </div>
+        )}
         {busy && (
           <div className="chat-busy">
             <div className="chat-busy-head">
               <span>
                 Agent 正在处理…
                 {elapsed > 0 && <span className="muted"> {elapsed}s</span>}
-                {lastStep && <span className="chat-busy-step"> · {lastStep}</span>}
+                {activeStep && <span className="chat-busy-step"> · {activeStep}</span>}
               </span>
               <button
                 type="button"
                 className="btn-ghost tiny"
                 disabled={stopping}
                 onClick={() => void stopAgent()}
-                title="当前 LLM 请求或工具步骤结束后停止"
+                title="停止当前流式生成或工具步骤（当前步骤结束后生效）"
               >
                 {stopping ? '正在停止…' : '停止'}
               </button>

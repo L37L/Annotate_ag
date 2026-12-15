@@ -15,6 +15,7 @@ import type {
   ImageRow,
   ImportBatch,
   ImportPreview,
+  MasksResponse,
   Project,
   QualityReport,
   RefineResponse,
@@ -130,6 +131,104 @@ const patch = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: 'PATCH', body: body === undefined ? undefined : JSON.stringify(body) })
 const del = <T>(path: string) => request<T>(path, { method: 'DELETE' })
 
+export type SseHandler = (event: string, data: unknown) => void
+
+/**
+ * 解析 `text/event-stream` 响应并逐事件回调。
+ *
+ * 用 fetch + ReadableStream（EventSource 只支持 GET，而 Agent 发送/确认是
+ * POST + JSON body）。支持 `event:`/`data:`、多行 data、注释心跳（`: ping`）、
+ * 非 2xx 响应解析 FastAPI 的 `{detail}` 并抛 ApiError。
+ */
+async function streamSSE(
+  path: string,
+  body: unknown,
+  onEvent: SseHandler,
+  signal?: AbortSignal,
+): Promise<void> {
+  const started = performance.now()
+  let status = 0
+  try {
+    const res = await fetch(path, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify(body),
+      signal,
+    })
+    status = res.status
+    if (!res.ok) {
+      let detail: unknown = res.statusText
+      try {
+        const errBody = await res.json()
+        detail = errBody?.detail ?? errBody
+      } catch {
+        /* 非 JSON 错误体 */
+      }
+      throw new ApiError(res.status, detail)
+    }
+    if (!res.body) throw new Error('浏览器不支持流式响应')
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    const dispatch = (frame: string) => {
+      if (!frame) return
+      let event = 'message'
+      const dataLines: string[] = []
+      for (const rawLine of frame.split(/\r?\n/)) {
+        if (!rawLine || rawLine.startsWith(':')) continue
+        if (rawLine.startsWith('event:')) {
+          event = rawLine.slice(6).trim()
+        } else if (rawLine.startsWith('data:')) {
+          dataLines.push(rawLine.slice(5).replace(/^ /, ''))
+        }
+      }
+      if (dataLines.length === 0) return
+      const raw = dataLines.join('\n')
+      let data: unknown = raw
+      try {
+        data = JSON.parse(raw)
+      } catch {
+        /* 非 JSON 数据原样交给上层 */
+      }
+      onEvent(event, data)
+    }
+
+    const processBuffer = (flush = false) => {
+      const frames = buffer.split(/\r?\n\r?\n/)
+      buffer = frames.pop() ?? ''
+      for (const frame of frames) dispatch(frame)
+      if (flush && buffer.trim()) {
+        dispatch(buffer)
+        buffer = ''
+      }
+    }
+
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      processBuffer()
+    }
+    buffer += decoder.decode()
+    processBuffer(true)
+  } finally {
+    recordPerf({
+      path,
+      method: 'POST',
+      status,
+      total_ms: performance.now() - started,
+      server_ms: null,
+      at: Date.now(),
+    })
+  }
+}
+
 export const api = {
   // ---------------- 元信息 ----------------
   runtimeConfig: () => request<RuntimeConfig>('/api/config'),
@@ -165,7 +264,14 @@ export const api = {
   deleteProject: (id: string) => del<{ ok: boolean }>(`/api/projects/${id}`),
 
   indexProject: (id: string, body: { path?: string; recursive?: boolean; limit?: number }) =>
-    post<{ indexed: number; total: number; counts: Record<string, number> }>(
+    post<{
+      indexed: number
+      added?: number
+      total: number
+      counts: Record<string, number>
+      /** 项目根之外的新目录会作为额外来源，返回它的短别名 */
+      source_alias?: string | null
+    }>(
       `/api/projects/${id}/index`,
       body,
     ),
@@ -207,6 +313,8 @@ export const api = {
 
   getImage: (id: number) => request<{ image: ImageRow }>(`/api/images/${id}`),
   imageFileUrl: (id: number) => `/api/images/${id}/file`,
+  /** 画布/对比页显示用 WebP（服务端缓存，约 100KB；原图 2~10MB） */
+  displayUrl: (id: number) => `/api/images/${id}/display`,
   thumbnailUrl: (id: number) => `/api/images/${id}/thumbnail`,
   sheetUrl: (url: string) => url,
 
@@ -217,8 +325,13 @@ export const api = {
     ),
 
   // ---------------- 标注 ----------------
-  getAnnotations: (imageId: number) =>
-    request<AnnotationsResponse>(`/api/images/${imageId}/annotations`),
+  getAnnotations: (imageId: number, opts: { masks?: boolean } = {}) =>
+    request<AnnotationsResponse>(
+      `/api/images/${imageId}/annotations${opts.masks === false ? '?masks=0' : ''}`,
+    ),
+  /** 只取当前未删除标注引用的 mask（key 为绝对下标），与元数据接口分开加载 */
+  getMasks: (imageId: number) =>
+    request<MasksResponse>(`/api/images/${imageId}/masks`),
 
   replaceAnnotations: (
     imageId: number,
@@ -466,6 +579,13 @@ export const api = {
     ),
   sendMessage: (sessionId: string, content: string) =>
     post<AgentReply>(`/api/agent/sessions/${sessionId}/messages`, { content }),
+  /** 流式发送消息（SSE）：delta 增量、工具进度、最终 done 带完整 AgentReply */
+  streamMessage: (
+    sessionId: string,
+    content: string,
+    onEvent: SseHandler,
+    signal?: AbortSignal,
+  ) => streamSSE(`/api/agent/sessions/${sessionId}/messages/stream`, { content }, onEvent, signal),
   cancelAgentSession: (sessionId: string) =>
     post<{ ok: boolean; message: string }>(`/api/agent/sessions/${sessionId}/cancel`, {}),
   confirmSession: (sessionId: string, body: {
@@ -475,6 +595,18 @@ export const api = {
     /** 同一张确认卡片重试时保持不变；服务端据此返回第一次的结果 */
     idempotency_key?: string
   }) => post<AgentReply>(`/api/agent/sessions/${sessionId}/confirm`, body),
+  /** 流式确认（SSE）；保留服务端 pending/幂等语义 */
+  streamConfirm: (
+    sessionId: string,
+    body: {
+      approved?: boolean
+      spec?: Record<string, unknown>
+      answer?: string
+      idempotency_key?: string
+    },
+    onEvent: SseHandler,
+    signal?: AbortSignal,
+  ) => streamSSE(`/api/agent/sessions/${sessionId}/confirm/stream`, body, onEvent, signal),
 }
 
 export type Api = typeof api

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Group, Image as KonvaImage, Label, Layer, Line, Rect, Stage, Tag, Text,
 } from 'react-konva'
@@ -7,7 +7,8 @@ import type { ReactNode } from 'react'
 
 import type { Rle } from '../../api/types'
 import { getCachedImage, loadImage, peekCachedImage } from '../../utils/imageCache'
-import { maskToCanvas, type MaskCanvas } from '../../utils/rle'
+import { getMaskCanvas, maskArrayNamespace } from '../../utils/maskCache'
+import type { MaskCanvas } from '../../utils/rle'
 import {
   fitView,
   isZoomWheel,
@@ -34,12 +35,14 @@ export interface SplitShape {
 export interface SplitPane {
   key: string
   title: string
-  masks: Rle[]
+  masks: (Rle | undefined)[]
   shapes: SplitShape[]
   /** 隐藏该栏的标注（底图仍显示），用于对比页的开关 */
   hidden?: boolean
   /** mask 烘焙透明度，默认 0.32 */
   maskAlpha?: number
+  /** mask 缓存命名空间（同一图/同一详情版本）；不传则按 masks 数组对象身份 */
+  cacheNamespace?: string
   /** mask 在 Konva 上的整体透明度，默认 1 */
   maskOpacity?: number
 }
@@ -200,48 +203,53 @@ export default function SplitCanvas({
     setView((v) => ({ ...v, x: v.x + delta.x, y: v.y + delta.y }))
   }
 
-  // mask 解码比 polygon 重；按 (栏, mask_index, color, alpha) 缓存 canvas，
-  // 逐条决策/编辑导致 shapes 重建时不需要重新解码。
+  // mask 解码比 polygon 重：放到 Worker 并共享全局缓存（见 utils/maskCache），
+  // 选框/轮廓先渲染，mask 解码完成后分批补上。
   const maskCacheRef = useRef<Map<string, MaskCanvas>>(new Map())
-  const maskCanvases = useMemo(() => {
+  const [maskCanvases, setMaskCanvases] = useState<{
+    key: string
+    paneKey: string
+    canvas: HTMLCanvasElement
+    x: number
+    y: number
+    width: number
+    height: number
+    opacity: number
+  }[]>([])
+
+  useEffect(() => {
+    let cancelled = false
+    let frame: number | null = null
     const cache = maskCacheRef.current
     const alive = new Set<string>()
-    const out: {
-      key: string
+    const jobs: {
+      cacheKey: string
+      shapeKey: string
       paneKey: string
-      canvas: HTMLCanvasElement
-      x: number
-      y: number
-      width: number
-      height: number
+      rle: Rle
+      color: string
+      alpha: number
       opacity: number
     }[] = []
+
     for (const pane of panes) {
       const alpha = pane.maskAlpha ?? 0.32
       const opacity = pane.maskOpacity ?? 1
+      const namespace = pane.cacheNamespace ?? maskArrayNamespace(pane.masks)
       for (const shape of pane.shapes) {
         const idx = shape.maskIndex
         if (idx == null || idx < 0 || idx >= pane.masks.length) continue
-        const cacheKey = `${pane.key}|${idx}|${shape.color}|${alpha}`
+        const rle = pane.masks[idx]
+        if (!rle) continue
+        const cacheKey = `${namespace}|${idx}|${shape.color}|${alpha}`
         alive.add(cacheKey)
-        let mask = cache.get(cacheKey)
-        if (!mask) {
-          try {
-            mask = maskToCanvas(pane.masks[idx], shape.color, alpha)
-            cache.set(cacheKey, mask)
-          } catch {
-            // 单条 mask 坏掉不应让整幅画布失败
-            continue
-          }
-        }
-        out.push({
-          key: `${cacheKey}|${shape.key}`,
+        jobs.push({
+          cacheKey,
+          shapeKey: shape.key,
           paneKey: pane.key,
-          canvas: mask.canvas,
-          x: mask.x,
-          y: mask.y,
-          width: mask.width,
-          height: mask.height,
+          rle,
+          color: shape.color,
+          alpha,
           opacity,
         })
       }
@@ -249,7 +257,57 @@ export default function SplitCanvas({
     for (const key of cache.keys()) {
       if (!alive.has(key)) cache.delete(key)
     }
-    return out
+
+    const flush = () => {
+      if (cancelled) return
+      const out: {
+        key: string
+        paneKey: string
+        canvas: HTMLCanvasElement
+        x: number
+        y: number
+        width: number
+        height: number
+        opacity: number
+      }[] = []
+      for (const job of jobs) {
+        const mask = cache.get(job.cacheKey)
+        if (!mask || mask.width <= 0) continue
+        out.push({
+          key: `${job.cacheKey}|${job.shapeKey}`,
+          paneKey: job.paneKey,
+          canvas: mask.canvas,
+          x: mask.x,
+          y: mask.y,
+          width: mask.width,
+          height: mask.height,
+          opacity: job.opacity,
+        })
+      }
+      setMaskCanvases(out)
+    }
+    const scheduleFlush = () => {
+      if (cancelled || frame != null) return
+      frame = window.requestAnimationFrame(() => {
+        frame = null
+        flush()
+      })
+    }
+
+    flush()
+    for (const job of jobs) {
+      if (cache.has(job.cacheKey)) continue
+      void getMaskCanvas(job.cacheKey, job.rle, job.color, job.alpha).then((mask) => {
+        if (cancelled || !mask || mask.width <= 0) return
+        if (!alive.has(job.cacheKey)) return
+        cache.set(job.cacheKey, mask)
+        scheduleFlush()
+      })
+    }
+    return () => {
+      cancelled = true
+      if (frame != null) window.cancelAnimationFrame(frame)
+    }
   }, [panes])
 
   const renderShape = (shape: SplitShape, pane: SplitPane) => {

@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.2.12（2026-12-11）
+> 版本：0.2.17（2026-12-15）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -13,12 +13,12 @@
 │  项目列表 / 工作台(Konva) / 复核 / 导出        │
 │  Agent 对话面板                               │
 └───────────────┬──────────────────────────────┘
-                │ REST + WebSocket
+                │ REST + SSE + WebSocket
 ┌───────────────▼──────────────────────────────┐
 │ API (FastAPI, 无 torch) :8010                 │
 │  项目/图片/标注/任务/复核/导出/质量            │
 │  Agent: llm + tools + loop → DeepSeek/本地 LLM │
-│  SQLite (WAL) + 缩略图/拼图/导出               │
+│  SQLite(WAL/只读复用)+缩略图/显示图/拼图/导出  │
 └───────────────┬──────────────────────────────┘
                 │ worker 主动 pull（/internal/claim）
 ┌───────────────▼──────────────────────────────┐
@@ -31,7 +31,7 @@
 ┌──────────────────────────────────────────────┐
 │ Vision Service :9102                          │
 │  Qwen3-VL-Embedding-2B（常开）                │
-│  Qwen3-VL-4B-Instruct（按需加载/空闲卸载）     │
+│  Qwen3-VL-4B-Instruct（本地SSD/启动预热/空闲卸）│
 └──────────────────────────────────────────────┘
 ```
 
@@ -52,7 +52,7 @@
 | API | FastAPI + Uvicorn | Python 3.11 |
 | 校验 | Pydantic | TaskSpec 等 |
 | 数据库 | SQLite（WAL） | `data/annotate.db` |
-| 存储 | 本地文件 | 图片、缩略图、mask、导出 |
+| 存储 | 本地文件 | 图片、缩略图、显示 WebP、mask、导出 |
 | 标注模型 | SAM3 | 本地权重，GPU |
 | 视觉模型 | Qwen3-VL-Embedding-2B / Qwen3-VL-4B | 可选服务 |
 | LLM | DeepSeek Chat / 本地 OpenAI 兼容服务（vLLM 等） | function calling、JSON 模式 |
@@ -69,16 +69,17 @@
 |---|---|
 | `ProjectsPage` | 项目卡片：打开、重命名、重新索引、删除 |
 | `WorkspacePage` | 图库 + 当前图片只读预览 + Agent 对话；顶栏按是否选中图片显示「编辑当前图」/「复核队列」，画布右下角有「编辑此图」；模型与导入标注同时存在时中央自动上下对照 |
-| `ImageGrid` | 行虚拟化图库；当前显示图片带高亮框 + 「当前」徽标，切换图片自动滚动到可见区域；悬停 400ms 预取原图（全局限 2 并发、离开取消） |
+| `ImageGrid` | 行虚拟化图库；当前显示图片带高亮框 + 「当前」徽标，切换图片自动滚动到可见区域；悬停 400ms 预取 `/display` 显示 WebP（约 100KB，全局限 2 并发、离开取消） |
 | `ReviewPage` | 三栏编辑器：待复核队列 + 画布 + 复核/标注属性；手动/SAM 标注、接受/忽略/修正；支持 `?image=<id>` 直接编辑 |
 | `ExportPage` | 选择格式、划分、导出 |
 | `EditorToolbar` | 画布上方常驻工具栏：工具、类别、撤销/重做、保存；复核页专用 |
-| `AnnotationCanvas` | Konva 画布：框、多边形、Stage 级拖拽/缩放、SAM 提示；Ctrl+滚轮缩放、滚轮平移；`readOnly` 供工作台复用；`showLegend` 显示当前图类别颜色/数量；mask 只按自身外接框生成离屏 canvas |
-| `SplitCanvas` | 通用上下两栏只读画布：同一底图、共享缩放/平移，逐栏传 masks + 形状；两栏统一用调用方给的类别颜色 |
+| `AnnotationCanvas` | Konva 画布：框、多边形、Stage 级拖拽/缩放、SAM 提示；Ctrl+滚轮缩放、滚轮平移；`readOnly` 供工作台复用；`showLegend` 显示当前图类别颜色/数量；mask 只按自身外接框生成离屏 canvas，解码在 Web Worker 完成并走共享 LRU 缓存（无 Worker 时回退主线程） |
+| `SplitCanvas` | 通用上下两栏只读画布：同一底图、共享缩放/平移，逐栏传 masks + 形状；两栏统一用调用方给的类别颜色；mask 与普通画布共用 Worker 解码/缓存，先出框/轮廓后补 mask |
 | `CompareCanvas` | 对比适配层：上模型标注（新推理）、下导入标注（原标签），按 `ComparisonItemView` 生成两栏形状；虚线只标识导入侧 |
 | `WorkspaceSplitCanvas` | 工作台适配层：按 `import_id` 拆分模型 / 导入标注；两边都有时用 `SplitCanvas` 上下对照，只有导入标签时回退整图预览 |
-| `editorStore` | 当前图片的标注状态、选中项、撤销/重做 |
-| `AgentPanel` | 对话（Markdown 渲染）、工具轨迹、确认卡片（含「其他」自由输入）、任务进度、处理中进度轮询；对话列表吸收剩余高度并滚动，卡片区 `.agent-cards` 不参与压缩、超高时整体滚动，删除明细在卡片内独立滚动 |
+| `AddImagesDialog` | 往已有项目追加图片目录：浏览白名单目录、递归开关、扫描后刷新图库；root 外目录作为额外来源 |
+| `editorStore` | 当前图片的标注状态、选中项、撤销/重做；元数据与稀疏 mask 并行请求，元数据先回立即画框/轮廓、mask 回来再补（`masksLoading`，失败不阻塞编辑）；复核队列项带底图 hint 可立即切图 |
+| `AgentPanel` | 对话（Markdown 渲染 + SSE 流式草稿）、工具轨迹、确认卡片（含「其他」自由输入）、任务进度；草稿按 rAF + 字符预算平滑逐字显示（短回答保证最短展示时间、积压时加速追平），全部显示完再与落库 Markdown 消息原子切换；事件驱动刷新，流断开时回退轮询；对话列表吸收剩余高度并滚动，卡片区 `.agent-cards` 不参与压缩、超高时整体滚动，删除明细在卡片内独立滚动 |
 | `SheetViewer` | 中央区域查看探测拼图；Ctrl+滚轮缩放、滚轮/Shift+滚轮平移、拖动、`F` 适应窗口 |
 
 ### 3.2 API（FastAPI）
@@ -86,25 +87,25 @@
 | 模块 | 职责 |
 |---|---|
 | `api/projects.py` | 项目、类别、索引、文件夹统计、路径浏览 |
-| `api/images.py` | 图片列表、原图、缩略图、拼图 |
-| `api/annotations.py` | 标注读写、软删除、恢复 |
+| `api/images.py` | 图片列表（gzip JSON）、原图、缩略图（内存 LRU+ETag）、`/display` 画布 WebP、拼图 |
+| `api/annotations.py` | 标注读写、软删除、恢复；`/annotations?masks=0` 只返元数据，`/images/{id}/masks` 只返被引用 mask 的稀疏绝对下标 map |
 | `api/tasks.py` | 任务创建、进度、取消、重试、汇总、预览 |
-| `api/internal.py` | worker 专用：claim/heartbeat/progress/result |
+| `api/internal.py` | worker 专用：claim/heartbeat/release/progress/result；结果落库合并（单事务批量写 + 类别映射去重 + 任务推进） |
 | `api/review.py` | 复核队列与处理结果 |
 | `api/quality.py` | 重复/嵌套分析与清理预览 |
 | `api/exports.py` | 导出预览与执行 |
 | `api/imports.py` | COCO/YOLO 标签预览、导入、批次列表/删除 |
 | `api/comparisons.py` | 对比任务创建、进度、逐实例决策、收尾 |
-| `api/agent.py` | Agent 会话、消息、确认、记忆管理、健康检查 |
+| `api/agent.py` | Agent 会话、消息、确认、记忆管理、健康检查；`/messages/stream` 与 `/confirm/stream` 通过 SSE 推送增量/工具事件/最终结果，旧 JSON 端点兼容 |
 | `api/ws.py` | 任务进度、Agent 事件 WebSocket |
-| `api/http.py` | 重 JSON 按需 gzip；只处理 `application/json`，不压缩图片文件 |
+| `api/http.py` | JSON 直接 `json.dumps`（不可序列化时回退 `jsonable_encoder`）并按需 gzip；`SelectiveGZipMiddleware` 只压缩 JSON（图片/文件/SSE 直通）；不压缩图片 |
 
 ### 3.3 服务层
 
 | 模块 | 职责 |
 |---|---|
 | `services/tasks.py` | TaskSpec 解析、图片选择、拆 job、建任务 |
-| `services/storage.py` | 路径沙箱、索引、缩略图、拼图、目录 |
+| `services/storage.py` | 路径沙箱、索引、缩略图、显示图、拼图、目录；派生文件按路径锁串行并原子替换 |
 | `services/repository.py` | 所有 SQL 读写、软删除、复核、会话 |
 | `services/quality.py` | 重复/嵌套/贴边/极小/低置信分析 |
 | `services/exporters/` | YOLO/COCO/VOC/LabelMe 导出与划分 |
@@ -123,9 +124,9 @@
 | `worker/runtime.py` | 模型加载/卸载、OOM 保护、空闲卸载 |
 | `worker/adapters/sam3_adapter.py` | SAM3 文本/点/框推理 |
 | `worker/ops/annotate_batch.py` | 批量标注、tiling、NMS、mask 合并 |
-| `worker/pull.py` | 主动拉任务、心跳、回传结果 |
+| `worker/pull.py` | 主动拉任务、心跳、预认领（claim-ahead）、预解码、后台序列化、有界结果队列异步上传 |
 | `worker/server.py` | 内部 HTTP：annotate/refine/load/unload/health |
-| `worker/vision_server.py` | embedding 打分、VLM 描述/命名/查验；加载时自动选空闲卡 |
+| `worker/vision_server.py` | embedding 打分、VLM 描述/命名/查验；本地 SSD 权重优先、启动后台预加载 VLM、加载时自动选空闲卡 |
 
 **自动选卡**：`worker.devices` / `vision.device` / `vision.embedding.device` /
 `vision.vlm.device` 都支持 `auto`。加载前用 `select_idle_gpu` 按“空闲显存 −
@@ -144,13 +145,23 @@
 单次生成也会慢约 10 倍。加载时设置一次，并在每次 `_vlm_generate` 里再设置，
 保证线程池里任意线程都命中同一张卡。
 
+**权重本地化与启动预加载**：VLM/embedding 默认权重在 FUSE 挂载盘上，冷读 8.3GB
+曾占满挂载盘 I/O 数分钟（日志实测 5 分 31 秒），与 API 的 SQLite/图片读取争抢。
+`config.resolve_local_model_dir` 优先使用 `vision.*.local_model`（默认
+`/home/ddc/models/Qwen3-VL-4B-Instruct`、`Qwen3-VL-Embedding-2B`；要求
+`config.json` + 非空权重文件才视为完整副本，否则回退 `vision.*.model`）。
+视觉服务 lifespan 先加载 embedding，再由后台线程 `_preload_vlm` 预加载 VLM
+（`vision.vlm.warmup_on_startup`，默认 true），不阻塞 HTTP 服务启动；`/health`
+返回解析后的 `model`、`loading`、`load_seconds`。实测本地 SSD 首次冷加载
+16.4s、空闲卸载后热加载 3.7s（冷加载+一次 verify 合计 5.65s）。
+
 ### 3.5 Agent
 
 | 模块 | 职责 |
 |---|---|
-| `agent/llm.py` | OpenAI 兼容 provider（DeepSeek / 本地 vLLM / SGLang）、function calling、JSON 模式、`auth_required` / `supports_json_mode` / `tool_choice` / `extra_body`、可达性探测 |
+| `agent/llm.py` | OpenAI 兼容 provider（DeepSeek / 本地 vLLM / SGLang）、function calling、JSON 模式、`chat_stream` 增量正文与分片 tool_calls 解析/取消、`auth_required` / `supports_json_mode` / `tool_choice` / `extra_body`、可达性探测 |
 | `agent/tools.py` | 25 个确定性工具（探测、视觉、VLM 抽查、任务、导出等） |
-| `agent/loop.py` | 工具轮次、挂起/确认（含自由意见回灌）、取消、记忆召回/写入、摘要注入 |
+| `agent/loop.py` | 工具轮次、挂起/确认（含自由意见回灌）、取消（流式下个 chunk 前生效）、`on_event` 流式事件（assistant_start/delta/assistant_done/tool_start/tool_result）、记忆召回/写入、摘要注入 |
 | `agent/prompts/system.md` | 系统提示词：流程、视觉能力、成本约束、Markdown 回答风格 |
 | `services/session_summary.py` | 滚动会话摘要：按 user 边界取旧消息、后台调用 LLM、失败保留旧摘要 |
 | `services/warmup.py` | 可选的显式预热（`POST /api/agent/warmup` 或 `agent.warmup_on_startup: true`）；默认不随 API 启动加载 SAM3/VLM |
@@ -175,6 +186,28 @@
   → 前端更新 editorStore / 撤销栈
   → 该图 pending 的非对比复核项自动标为 fixed
 ```
+
+读数与显示（`editorStore.loadImage` + `api/annotations.py`）：
+```text
+GET /images/{id}/annotations?masks=0  与  GET /images/{id}/masks 并行发出
+  → 元数据先回：立即渲染 image/annotations/classes/fingerprint（框/多边形/侧栏先出现）
+  → masks 只取当前未删除标注引用的 mask（key=绝对下标，孤儿/已删不传，磁盘文件不变）
+  → 写入稀疏 masks 数组；fingerprint 不一致且未编辑时自动重载元数据
+GET /images/{id}/display
+  → 画布/对比页/预取的底图：data/display/<id>.webp（约 100KB；原图 2~10MB）
+  → 首次生成后按 mtime 复用；内存 LRU + ETag；标注坐标仍按原图宽高换算
+GET /images/{id}/thumbnail
+  → 256px WebP；首次生成后复用，API 内存 LRU + ETag + 一周浏览器缓存
+AnnotationCanvas / SplitCanvas
+  → mask 解码提交 Web Worker（OffscreenCanvas → ImageBitmap，或 RGBA buffer 回主线程）
+  → 全局 LRU 按字节上限缓存；无 Worker/失败时回退同步 maskToCanvas
+保存：PUT /annotations 仍由后端按提交的 annotations 压缩 mask 并重映射下标
+```
+
+**API 读延迟**：SQLite 只读查询复用线程内连接（FUSE 上每次 `sqlite3.connect`+PRAGMA
+约 8.5ms，复用后单条 SELECT 约 0.1ms；写连接仍是短连接+事务）；JSON 响应跳过
+`jsonable_encoder` 直接 `json.dumps`（约省 5ms），大列表用 gzip（500 张图片列表
+243KB→16KB）。
 
 画布交互对齐 x-AnyLabeling/LabelMe：
 
@@ -201,12 +234,25 @@ SAM 交互：
 ```text
 创建任务 POST /api/projects/{id}/tasks
   → API 写 task + 每个图片一个 job（queued）
-  → worker 每 2 秒 POST /internal/claim
-  → API 返回一个 job（带租约）
-  → worker /annotate 推理 → POST /internal/result
-  → API 写 annotation/mask + 更新 job/task 进度
-  → 达到条件写 review_item
+  → worker 认领当前 job 后立即预认领 1 个 lookahead job（claim-ahead；停止时 /internal/release 退回）
+  → API 按 image_id, job.id 返回 job（带租约；心跳线程覆盖当前 job、lookahead 与上传中的 job）
+  → worker 解码当前图（LRU 2；lookahead 图在后台预解码）→ /annotate 推理（job 特征池复用）
+  → 推理结果交给后台序列化线程（轮廓/RLE，不持 GPU 锁）；主线程继续下一 job 推理
+  → 上一 job 的序列化结果进入有界结果队列（背压）；上报线程异步 POST /internal/result
+  → API 单事务批量写 annotation/mask（同图 locked_image）+ 更新 job/task 进度
+  → 达到条件写 review_item；task_progress 事件节流，完成事件立即发
 ```
+
+多个任务同时排队时，`claim_job` 按 `image_id` 优先认领：同一张图的 job 连续执行，
+后一个任务命中前一个任务留在 job 特征池里的 backbone 编码；交互式精修/probe 使用
+独立的 `feature_cache`，不会被批量任务挤掉。代价是多个任务的进度会交错推进，
+单任务墙钟可能变长；衡量吞吐应看多个任务从首个 job 开始到最后一个 job 结束的聚合墙钟。
+
+流水线把墙钟关键路径拆成三段并行：GPU 推理（主线程）→ 轮廓/RLE 序列化（后台线程）
+→ HTTP 回传/落库（上报线程 + API）；下一张图的解码在上一张图推理期间由独立解码线程完成。
+所有阶段的有界队列/LRU 保证内存不随任务量增长；上传失败按临时错误退避重试、4xx 不重试。
+前端标注读取已拆成「元数据先出框 + 稀疏 mask 后台补 + Worker 解码/LRU」，
+切图邻居预取在空闲时触发（见 4.1）。
 
 为什么 worker 主动拉：
 
@@ -267,7 +313,8 @@ API 启动 / 打开 Agent 面板 / 聚焦输入框
   → 顺序执行工具（folder_stats / probe_prompt / compare_tiling / recommend_params / ...）
        probe 的 threshold_scan 只做分数后过滤，不额外跑模型；
        compare_tiling 用同一批图开/关各跑一次，由 plan_policy 给确定性建议；
-       SAM3/VLM 在第一次真正需要时由 worker/vision 懒加载；
+       SAM3 在第一次真正需要时由 worker 懒加载；VLM 由视觉服务启动后
+       后台预加载（本地 SSD 权重优先，空闲自动卸载）；
   → 若 create_task / create_comparison / delete_annotations / ask_human：
        写 pending，会话挂起 awaiting_confirm
         create_task 会把最近一次 probe 的复核校准值写入 verification.review
@@ -280,10 +327,31 @@ API 启动 / 打开 Agent 面板 / 聚焦输入框
     最近 summary_keep_recent 条保留原文；失败保留旧摘要，下轮再试
 ```
 
-处理期间前端每 2 秒回读一次会话：工具结果逐步落库，界面显示
-「正在执行 probe_prompt / 已完成 …」，而不是只有一个静止计时器。
-只有 probe/视觉类工具阶段才提示「SAM3/VLM 冷加载」；纯文本生成慢显示
-「模型正在生成回复」，避免误导。探测拼图在中央 `SheetViewer` 打开，
+SSE 流式（`AgentLoop(on_event=...)` → `api/agent.py` → 前端）：
+
+```text
+POST /api/agent/sessions/{id}/messages/stream  （或 /confirm/stream）
+  → 先非阻塞取得会话锁（忙则 409）；后台线程跑 AgentLoop.send/confirm
+  → provider.chat_stream(stream=True)：正文 delta 逐 chunk 回调；tool_calls 按 index
+    累积 id/name/arguments 分片；should_stop() 为真时关闭流返回 cancelled
+  → 事件队列 → SSE 帧：
+       event: assistant_start {round}
+       event: delta {text}*
+       event: assistant_done {content, tool_calls}
+       event: tool_start {tool} / tool_result {tool, ok}
+       event: done <与同步 /messages 相同 payload> 或 event: error {error}
+       空闲 15s 发注释心跳 `: ping`
+  → confirm/stream 保留 pending 原子认领与幂等键重放（done 重放一条 done 帧）
+  → 客户端断开后台线程继续落库；/cancel 在下一个 chunk 前停止生成（半截不落库）
+  → 前端 fetch + ReadableStream 解析 SSE；delta 写入草稿目标文本，rAF 按字符预算
+    逐字显示（短回答最短展示约 0.4~1.6s，积压时加速追平；不再一收到 assistant_done
+    就清草稿）；工具/落库事件先等草稿放完再刷新切换，最终消息仍用 Markdown 渲染
+```
+
+同步 `/messages`、`/confirm` JSON 端点保留兼容。工具结果逐步落库，界面显示
+「正在执行 probe_prompt / 已完成 …」，而不是只有一个静止计时器（SSE 事件驱动；
+流断开时回退到 2 秒轮询兜底）。只有 probe/视觉类工具阶段才提示「SAM3/VLM 冷加载」；
+纯文本生成慢显示「模型正在生成回复」，避免误导。探测拼图在中央 `SheetViewer` 打开，
 交互与普通画布一致（Ctrl+滚轮缩放、滚轮/Shift+滚轮平移、拖动、`F` 适应窗口）。
 
 长会话由 `services/session_summary.py` 压缩：数据库保留全部原文，
@@ -324,19 +392,21 @@ VLM 抽查（`services/vlm_review.py`）：
   → 不删除、不新增标注；已处理项 reopen=False
 ```
 自动抽查在 daemon 线程跑；同一任务有 per-task 锁和 `stats_json.vlm_review`
-状态，避免重复。VLM 不可用/超时只记错误，不影响任务完成。
+状态，避免重复。`VisionClient.verify` 支持超时参数，抽查使用
+`verify.vlm_review.timeout_seconds`（默认 300s，覆盖冷加载/排队）；VLM 不可用/超时
+只记错误，不影响任务完成。
 
 ### 4.5 固定回归评测（v1）
 
 ```text
 build（一次性）
-  → 按 seed=42 从 4 个数据集 val/test 抽样 450 张
+  → 按 seed=42 从 5 个数据集 val/test 抽样 2000 张（含 LLVIP VOC 行人框）
   → benchmarks/regression_v1.json（固定清单）
   → data/regression_v1/images/<dataset>/ 软链接树
 
 run（每次改动）
-  → 删除并重建「回归集 v1」项目（root=回归图片树，8 个代表类）
-  → 8 个（数据集, 类别）各开一轮 Agent 会话：
+  → 删除并重建「回归集 v1」项目（root=回归图片树，9 个代表类）
+  → 9 个（数据集, 类别）各开一轮 Agent 会话：
        固定消息（文件夹/类别/提示词）→ Agent 调 folder_stats / probe_prompt
        → 计划卡片 → 脚本校验（强制文件夹/类别/全部图片，保留 Agent 的
          confidence/tiling/precision/prompt）→ POST /confirm
@@ -347,13 +417,15 @@ run（每次改动）
   → GET /api/tasks/{id}/timing：引擎 s/图、墙钟 s/图、阶段占比（只报告，不参与门禁）
   → data/benchmarks/<run_id>/（metrics/per_image/report/agent transcript）
   → 与 benchmarks/baseline.json 比较 → 状态（improved/mixed/ok/regression）
+       manifest_sha1 不一致（固定集换过）→ set-changed，跳过回归判定；
        review_policy_version 不一致时复核召回不参与状态判定；
        GPU/dtype 不一致写 device_mismatch warning
-  → 追加 docs/spec/benchmarks.md；中断后用 --reuse-project --skip-existing 续跑
+  → 完整结果写 data/benchmarks/<run_id>/；benchmarks.md 只保留指标口径与汇总表
+  → 中断后用 --reuse-project --skip-existing 续跑
   → reevaluate 用同一个 write_run 重写四份产物，避免状态不一致
 
 baseline（仅第一次）
-  → 同样的 8 个单类任务，但直接 POST /api/projects/{id}/tasks，不经过 Agent
+  → 同样的 9 个单类任务，但直接 POST /api/projects/{id}/tasks，不经过 Agent
   → 写 benchmarks/baseline.json
 ```
 
@@ -386,7 +458,7 @@ run（每步改动前后）
 | mask 存未压缩 RLE | 浏览器几十行 JS 可解码；API 不需要 pycocotools | 文件比压缩 RLE 大 |
 | 自动标注逐图确定性执行 | LLM 只做规划和评述，不进热循环 | Agent 不能逐图精细决策 |
 | 自研 Agent loop | 场景确定性强，框架只增加抽象和版本风险 | 需要自己处理取消/挂起/记忆 |
-| 视觉方案 D（embedding 常开 + VLM 按需） | 兼顾成本和能力；VLM 显存占用大 | 需要独立视觉服务 |
+| 视觉方案 D（embedding 常开 + VLM 启动预加载/空闲卸载） | 兼顾成本、响应速度和能力；VLM 显存占用大但空闲可释放 | 需要独立视觉服务 |
 | Mem0 + NullMemory 降级 | 跨会话记忆；不可用不影响主流程 | 额外 CPU/模型依赖 |
 | 计划卡片必须人工确认 | 建任务代价高，提示词错会浪费 GPU 小时 | 多一步点击 |
 | 复核优先于追求全自动 | 模型不可能全对，挑出可疑样本更有价值 | 需要人工处理队列 |
@@ -404,7 +476,7 @@ run（每步改动前后）
 | 完成对比三选一 | 未处理差异不能静默丢；默认保留原标注最安全，也允许用户一次全部采用新推理 | 多一个弹窗 |
 | 顶栏只保留高频入口 | 隐藏画布、检查重复、新建对比都不再是独立按钮；检查在导出时自动做 | 功能仍保留在 Agent/导出流程里 |
 | 编辑统一到复核页 | 工作台只做图库/只读预览/Agent；所有手动与 SAM 标注在复核页完成，保存即收尾复核项 | 工作台不再是编辑入口，需通过「编辑当前图」/「编辑此图」进入 |
-| 任意图片可直接编辑 | `?image=<id>` 不要求存在 pending 复核项，直接编辑模式不创建 review_item；保存后停留当前图，完成后再回工作台 | 需要显式「完成编辑」退出，不能靠保存自动离开 |
+| 任意图片可直接编辑 | `?image=<id>` 不要求存在 pending 复核项，直接编辑模式不创建 review_item；保存后停留当前图，点「完成编辑」/「← 工作台」时先保存再离开（失败留在原图） | 退出动作多一次保存往返 |
 | 复核页三栏 + 常驻工具栏 | 左队列、中画布、右属性；工具/类别/保存不随「复核/标注」分页切换，画布占用视口剩余空间 | 左栏在 <1600px 默认折叠；右侧内容需要独立滚动 |
 | 画布用 Stage 级拖拽状态机 | 形状不再使用 Konva `draggable`，避免节点位置与 React 坐标互相覆盖；多边形同步 bbox | 形状组件只上报 pointerdown，交互逻辑集中在 AnnotationCanvas |
 | 不换第三方标注前端 | CVAT/Label Studio/Annotorious 无法直接覆盖 SAM mask、导入对比和复核收尾；Konva 已提供稳定的画布能力 | 需要自己维护拖拽/缩放状态机（已集中到共享画布） |
@@ -418,18 +490,19 @@ run（每步改动前后）
 | 复核页同时显示 mask 与轮廓 | 普通项复用 annotations+masks；对比项由 comparison detail 附带 baseline/candidate mask | mask 数据较大，只加载当前图并按 mask_index 缓存 |
 | 对比画布上下分栏 | 模型标注与导入标注并排叠加时互相遮挡，难以判断差异；改成上下两图、同一视角，并统一使用类别颜色 | 上下两栏各占一半高度，小图可用空间略小；隐藏某侧时该栏保留底图 |
 | mask 只渲染外接框 | 原实现为每条 mask 分配整图 ImageData（1920×1080≈8MB）；22 个目标切图时写 9100 万像素、阻塞主线程约 450ms。改成只分配 mask 外接框大小的 canvas，再按原图坐标贴回 | `maskToCanvas` 需要先扫描一次外接框；空 mask 返回 1×1 占位 |
-| 切图先换底图 + 预取 | 图库已给出目标图的尺寸/路径，`loadImage(id, imageRow)` 立刻切换底图并开始下载，不等待 annotations；悬停 400ms 才预取原图，全局最多 2 并发，离开时取消排队；相邻图按 500ms 预取各一张；慢网络/省流量模式跳过 | annotations 后返回时仍需清空旧标注，避免叠在新图上 |
+| 切图先换底图 + 预取显示图 | 图库/复核队列项已给出尺寸/缩略图，`loadImage(id, imageRow)` 立刻切换底图并用缩略图垫底，不等待 annotations；画布/对比页/预取统一用 `/display` WebP（约 100KB，原图 2~10MB）；悬停 400ms 才预取，全局最多 2 并发，离开取消；相邻图按 idle 预取各一张；慢网络/省流量模式跳过 | 首次访问某张图需服务端生成 WebP（约 0.15~0.3s，之后复用）；原图尺寸变化不影响标注坐标（按 DB 宽高缩放） |
 | Agent 回答用 Markdown | 长段数字/档位/类别结果需要标题、列表、表格和段落间距才能扫读；前端用 react-markdown + remark-gfm，禁止原始 HTML | 增加两个前端依赖，气泡样式要单独维护 |
 | 确认卡片始终有「其他」 | 固定选项来自 probe 档位，但用户常要改提示词、换类别或只跑部分图；自由输入不执行原动作，作为反馈回灌模型重新规划 | 需要前后端同时支持 answer 反馈字段 |
-| 模型按需加载 | 纯文本问答不需要 SAM3/VLM；去掉 API 启动、面板挂载、输入框聚焦的预热，第一次 probe/视觉工具时由 worker/vision 懒加载 | 首次 probe 多等 1~2 分钟；需要时可手动 `POST /api/agent/warmup` 或设 `agent.warmup_on_startup: true` |
+| 模型按需加载 + VLM 后台预加载 | 纯文本问答不需要 SAM3；去掉 API 启动、面板挂载、输入框聚焦的预热，SAM3 第一次 probe 时由 worker 懒加载。VLM 由视觉服务启动后后台预加载（本地 SSD 权重优先），避免首次视觉工具/FUSE 冷读卡数分钟；空闲自动卸载，下次请求从本地盘重载 | 视觉服务启动占显存（空闲 600s 后卸载）；需要 API 侧提前加载 SAM3 时可手动 `POST /api/agent/warmup` 或设 `agent.warmup_on_startup: true` |
 | 滚动摘要 + 最近原文 + Mem0 | 长会话的旧工具 JSON 会挤爆本地 4B 上下文；后台按阈值压缩旧消息，最近消息保留原文，Mem0 存长期事实 | 摘要调用会占一次 LLM；更早的尾巴不在一轮里硬压，可能只留在 Mem0/数据库 |
 | 拼图复用画布视口语义 | 拼图很宽，固定「适应/原始大小」看不清框；复用 viewport 纯函数，Ctrl+滚轮缩放、滚轮平移、拖动 | SheetViewer 从 `<img>` 改为 transform 视口 |
-| 固定回归集 + 双模式 | 同一 450 张清单上：第一次纯 SAM3 基线，之后每次走 Agent 计划确认；指标可跨改动比较 | Agent 非确定性；候选与基线差异是综合影响 |
+| 固定回归集 + 双模式 | 同一 2000 张清单上：第一次纯 SAM3 基线，之后每次走 Agent 计划确认；指标可跨改动比较（换清单时 manifest 指纹不一致，自动跳过回归判定） | Agent 非确定性；候选与基线差异是综合影响 |
 | 子目录任务的 rel_path 相对项目根 | `index_folder(rel_root=项目根)`，避免 Agent 预览/子目录任务把同一文件再插一行 | 多一个参数，但修复了重复图片行 |
 | 目录浏览与索引分离 | 浏览只 readdir + 后缀计数，不读图片头；索引才读尺寸/EXIF | 浏览显示的是“目录内图片数”，不是完整元信息 |
 | 索引并发自适应 | `indexing.workers=0` 时按 CPU 自动放大并封顶 64；NTFS/FUSE 单文件延迟高，必须靠并发掩盖 | 本地机械盘可手动调回 16 |
-| 缩略图预热让路 + 批量写库 | 索引期间、或最近 1 秒内有用户前台 HTTP 请求时暂停预热（worker `/internal/*` 不算）；默认只预热前 300 张；每 50 张合并一次 DB 更新 | 预热完成时间略长，但前台索引/浏览不被拖慢 |
+| 缩略图预热续跑 + 批量写库 | 每批只计新生成的缩略图（`storage.thumbnail_warmup_limit` 默认 2000，`<=0` 不限）；游标按项目持久化，重复打开继续往后补；索引/切图/看标注等前台请求时暂停让路，但 `/internal/*`、`GET /thumbnail`、`GET /display` 不计入 activity（滚动图库时预热仍可推进）；每 50 张合并一次 DB 更新；派生文件按路径锁串行并原子替换 | 预热完成前首次滚动仍可能按需生成；每个项目单线程后台预热，FUSE 仍有顺序读开销 |
 | 选中目录 = 当前目录 + 索引上限 | 避免“看着子目录、实际扫根目录”；后端 20 万张封顶 | 超大目录需先拆分子目录或调大 `indexing.max_images` |
+| 已有项目追加图片 = 多来源索引 | 不复制原图：root 内目录按项目根生成 rel_path（子目录扫描也不会重复），root 外目录登记为 `settings.sources` 并用稳定别名做 rel_path 前缀；按 abs_path 去重 | 项目存在 root 之外的图片；别名的来源目录被移动后需重新添加 |
 | 确认卡片原子认领 + 幂等键 | 先读 pending、干活、最后清状态，在并发/超时重试时会执行两次（最贵的是建任务）；改为 IMMEDIATE 事务原子取走 pending，并用 `idempotency_key` 重放第一次响应；`/tasks`、`/export` 也接受 `Idempotency-Key` | 会话在确认执行期间提前变为 active；进程中途崩溃时该卡片不能再重试，需要重新规划 |
 | 同一会话单轮互斥 | 一轮 Agent 可能跑几十秒，重复点发送/确认会让两个循环交错写消息历史；进程内非阻塞锁在第二个请求时直接回 409 | 多进程部署时进程内锁不够，需要换成数据库租约 |
 | job 尝试次数上限 | 租约过期无条件回收会让毒任务无限重派；达到 `job_max_attempts` 后标 failed 并收尾任务，手动重试清零 attempts | 正常的超长任务必须按时心跳，否则可能被计为一次失败尝试 |
@@ -438,11 +511,24 @@ run（每步改动前后）
 | 分块只对小目标、并做跨 tile 合并 | 大区域开分块会把一块水面拆成 2~4 条（gqyyz/water 精确率 .97→.31）；probe 用「框短边/图像短边」否决大目标，worker 用跨 tile mask 交集合并碎片（同 tile 或 mask 无交集不合并） | 合并阈值需按场景调；密集小目标可能依赖默认 0.15 |
 | 复核加数量与重复信号 | 城市类误检分数常在 0.9+，灰区信号抓不到；每图检出数相对 probe 均值、同图近重复框是更直接的多检证据。只改复核分，不改检测 | 需要 probe 校准值；旧任务或没有 probe 的任务不会触发数量信号 |
 | 推理阶段计时随 job 落库 | 不建新表：适配器把 load/encode/text/grounding/postprocess 写进 `timings`，worker 补充 decode/serialize 后经 `/internal/result` 存入 `job.result_json`；任务级由只读 `GET /api/tasks/{id}/timing` 聚合 | 每图 `result_json` 多十几个数；旧 job 没有阶段键，聚合按 0/None 处理 |
-| benchmark 记录 s/图但不参与门禁 | 引擎耗时取 `timings.total` 均值，墙钟取 `task.started_at/finished_at`；共享 GPU 上墙钟波动大，只用于报告，不改变 improved/regression 判定 | 历史 run 没有计时，历史表显示 `—` |
+| benchmark 记录 s/图但不参与门禁 | 引擎耗时取 `timings.total` 均值，墙钟取 `task.started_at/finished_at`；共享 GPU 上墙钟波动大，只用于报告，不改变 improved/regression 判定 | 旧 run 没有计时，表中显示 `—` |
 | 文本路径只编码、不提前 grounding | `Sam3Processor.set_text_prompt` 内部会跑一次 `_forward_grounding`，适配器随后再跑一次拿 presence，第一次结果被覆盖；改为 `_encode_text`（只跑 `forward_text`）+ `_grounding`，每次标注只 grounding 一次。自实现失败时先设阈值、再直接调库的 `_forward_grounding`（文本特征已编码好，不重复编码），回退再失败则向上抛（OOM 不能被吞成「成功但 0 检出」） | 依赖上游 `backbone.forward_text` 与 `_forward_grounding` 接口；回退路径只重跑 grounding（仅异常时） |
 | 多类别计划走独立 `classes` 数组 | `create_task` 支持单类 `prompt/class_name` 与多类 `classes` 二选一；每个类别都必须有 probe，开分块时每类都要有 `compare_tiling`；`ClassSpec` 可选 `confidence`/`nms_*`，`None` 继承 `MethodSpec`，worker 按类解析并传给 `annotate_image`（含同义词兜底）；未显式给 confidence 时用该类 probe 建议，`method.confidence` 写各类最小值仅作兼容；复核校准逐类写入 `classes[].review`，复核分按类计算后取最大值合并、计数求和，spec 仍是一个 job 多类、每条 detection 带 `class_name` | 逐类阈值让不同分数分布的类别各用各的松紧；旧任务无逐类字段时自动回退；tiling/precision 仍为任务级，对比任务不在本次范围 |
 | 多类别 tiling 按 tile 复用编码 | `annotate_image` 的 tiling 分支把 `cache_key` 扩成 `#tile{x0}_{y0}_{x1}_{y1}` 传给 `adapter.annotate`；同一张图的多类任务首类编码每个 tile，后续类别命中 LRU | 默认 `feature_cache_size: 12` 覆盖 2×2/3×3；4×4+ 会 LRU 抖动 |
+| 项目内跨任务特征复用（image-major 调度） | `claim_job` 按 `image_id, job.id` 排序，使同一张图在不同任务里的 job 相邻；所有 job 统一带 `image_path#job` 缓存键并走独立的 job 特征池，换图时清空。只对同时在队列中的任务复用，不持久化特征；交互式缓存与 job 池分开，互不淘汰 | 多个任务进度交错，单任务墙钟可能变长；`job_feature_cache_size` 可设 0 关闭；前一个任务跑完再建的后一个任务不复用 |
+| 文本 embedding 按 prompt 缓存 | `forward_text` 只依赖文本和 device；适配器用 `_text_cache` 按精确 prompt 缓存 `language_*` 输出，命中时 clone 后写回，避免 grounding 原地修改污染缓存；`text_calls/text_hits` 随 job 落库并聚合为 `text_cache_hit_rate` | 缓存随模型卸载清空；同一项目反复使用固定类别提示词收益最大 |
+| 去掉 job 间固定等待与被遮挡的墙钟 | 删除 `worker.pull_poll_interval`：完成后立即认领下一个 job，只有空队列才等 `pull_idle_interval`；同图第二个 job 复用解码结果并跳过 `decode_s`；`GET /api/tasks/{id}/timing` 增加 `text_cache_hit_rate` 与 `overhead_per_image_s`（wall − engine − decode） | 非推理开销仍含 HTTP/落库/排队；多任务交错时单任务 overhead 含等待时间 |
+| 结果异步上传 + 有界队列 | worker 完成后只入队，由独立上报线程 POST `/internal/result`；网络/5xx 退避重试，4xx 视为终态不重试；队列满时主循环背压；停止时等待队列排空（超时后放弃，租约回收） | 单张结果落库与下一张推理重叠；需要跟踪上传中的 job 心跳与 `upload_failed` 观测 |
+| 结果落库合并 | `/internal/result` 同一图写锁内完成 mask 单次读改写 + 一个事务「清旧 auto + 批量插入 + 图状态」；类别一次 SELECT 只建缺失；`complete_job_and_advance` 单事务推进 job/task；`task_progress` 事件最小间隔节流 | 同图并发写入串行化；结果顺序变化安全（按类清理 + 同图锁）；复核项更新暂时仍是独立小事务 |
+| claim-ahead + 预解码 + 后台序列化 | worker 维持当前 + 1 个 lookahead job；lookahead 图在当前图推理时后台解码（LRU 2）；`serialize_detections` 放独立线程、与下一 job 推理重叠；序列化失败保留 raw detections 重试，不丢 mask | `worker.claim_ahead` 为 true 时 worker 崩溃/停止最多多占 1 个 job（停止走 `/internal/release`，崩溃靠租约回收）；多 worker 时需可关闭该开关；流水线深度固定为 1 |
 | 幂等占坑可回收 | `begin()` 用 `BEGIN IMMEDIATE` 完成「TTL 清理 → 回读 running → 超过 `agent.confirm_stale_seconds` 删除并重占」；删除条件带 `updated_at`，避免误删并发重建的活记录 | 只回收 running，`done` 仍原样重放；stale=0 可关闭回收 |
+| 元数据与稀疏 mask 分开加载 | `/annotations?masks=0` 先画出框/轮廓；`/images/{id}/masks` 只返回被当前未删除标注引用的 mask 并保留磁盘绝对下标（不重映射、不改文件），保存仍由后端统一压缩重映射；前端稀疏数组按原下标取 | 多一次请求；mask 加载期间只有轮廓没有填充；孤儿 mask 被过滤但文件仍留到保存/清理时压缩 |
+| mask 解码放 Web Worker + 共享 LRU | RLE 扫描和 ImageData 写入移出 React 主线程（OffscreenCanvas→ImageBitmap，降级 RGBA buffer/同步兜底）；按图片版本/下标/颜色/透明度缓存，上限约 64MB；普通画布/分栏/对比共用 | 需要 Worker 模块与 OffscreenCanvas 特性检测；缓存 key 必须含数据版本避免换图下标撞车 |
+| Agent SSE 流式输出 | OpenAI 兼容 provider 流式累积正文与分片 tool_calls；loop 发事件，API 用 SSE 推送；`/confirm/stream` 复用 pending 幂等与 409 互斥；旧 JSON 端点保留；前端草稿用 rAF 字符预算平滑逐字显示并保留到落库消息原子替换 | 每个并发流占一个后台线程；客户端断开不杀执行线程（结果仍落库，需 /cancel 主动停）；半截内容不落库 |
+| 画布显示图 WebP + 内存 LRU | `/images/{id}/display` 生成 2048px 级 WebP（默认 q82/method2，约 100KB vs 原图 2.3MB），缓存 `data/display/<id>.webp`，按源文件 mtime 失效；缩略图/显示图端点用内存 LRU + ETag/304 + 浏览器一周缓存；画布/对比/预取全部替换原图 | 首次生成有 0.15~0.3s 编码开销；磁盘多一份约 100KB/图派生文件；显示图超过 `display_max_side`（2560）会等比缩小 |
+| SQLite 只读连接线程复用 | `db.connect(readonly=True)` 按线程+库路径复用连接；FUSE 上每次新连接+PRAGMA 约 8.5ms，复用后 SELECT 约 0.1ms；写连接仍短连接+显式事务 | 线程池每线程保留一个只读连接；库路径变化时自动关闭重建；写操作仍靠 WAL 可见性 |
+| 列表/复核 JSON gzip + 直接编码 | `gzip_json_response` 直接 `json.dumps`（失败才回退 `jsonable_encoder`），省约 5ms/次；500 张图片列表 243KB→16KB；`list_images`/`list_review` 走 `gzip_json_response`，其余大 JSON 由 `SelectiveGZipMiddleware` 压缩（只压 JSON，图片/文件/事件流直通） | 压缩消耗少量 CPU；客户端需支持 gzip（浏览器/fetch 自带） |
+| VLM 本地 SSD 权重 + 启动预加载 | `resolve_local_model_dir` 优先本地完整副本，否则回退配置路径；embedding 常开、VLM 启动后台线程预加载（`warmup_on_startup`），空闲卸载后按需从本地盘重载；抽查 verify 使用配置超时 300s | 本地副本需部署时同步（本机已放 `/home/ddc/models/`），未复制时自动回退 FUSE；预加载占一张空闲卡约 10GB 显存 |
 | 会话预算与工具 deadline 分层 | 会话层累计 token/工具数/墙钟，超限停止并补齐未执行 tool_call；工具层每次调用设置 `ToolContext.deadline`，probe/export/VLM 在图片/条目之间检查；单次 HTTP 另有 connect/read 超时 | 不杀线程（Python 线程无法安全终止）；单次 VLM/HTTP 由 client timeout 兜底；补历史保证下一次模型请求合法 |
 | 记忆写入与删除都带边界 | 失败回合（`out.error` 非空/失败前缀）不写 Mem0；删除前 `get_all(user_id)` 校验 id 归属；`reset` 逐条删指定 user，不用 Mem0 全局 reset | `get_all` 有 1000 条上限；更老记忆会拒绝删除，可先提高上限或分页 |
 | 类别改名以 synonyms 兼容在跑任务 | `update_class` 改 `class_label.name`，把旧名追加进 `synonyms_json`，并同步 pending/running 任务的 `spec_json`；worker 旧 `class_name` 经 `find_or_create_class` 的同义词匹配回到同一行 | 已完成任务保留原 spec/历史；导出名覆盖只在 `ExportIn.class_names`，不回写项目 |
@@ -463,7 +549,7 @@ run（每步改动前后）
 | `agent_session` | id, project_id, task_id, state, pending_json, spec_json, summary_text, summary_upto_id, summary_updated_at | 对话会话（v4 增加滚动摘要） |
 | `agent_message` | session_id, role, content, tool_calls_json, usage | 对话消息 |
 | `idempotency_key` | key, scope, status, response_json | 确认等副作用请求的幂等记录；重试返回第一次响应 |
-| `feature_cache` | cache_key, features | SAM3 特征缓存 |
+| `feature_cache` | cache_key, features, pool | SAM3 特征缓存（进程内 LRU；interactive 与 job 两个池，另有按 prompt 的文本 embedding 缓存） |
 | `event` | 任务/Agent 事件 | WebSocket 推送 |
 | `label_import` | id, project_id, format, source_path, class_map_json, stats_json, state | 一次导入批次 |
 | `label_import_image` | import_id, image_id, has_annotations | 批次覆盖图片（含负样本） |
@@ -471,8 +557,9 @@ run（每步改动前后）
 | `comparison_candidate` | id, comparison_id, image_id, class_id, bbox, polygon_json, mask_index, score | 新推理候选 |
 | `comparison_item` | id, comparison_id, image_id, diff_type, iou, baseline_*, candidate_id, state | 逐实例差异 |
 
-mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`。
-删除项目只删数据库/缩略图/mask，不删原始图片。
+mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`；
+缩略图存 `data/thumbs/<image_id>.webp`，画布显示图存 `data/display/<image_id>.webp`。
+删除项目只删数据库/缩略图/显示图/mask，不删原始图片。
 
 ---
 
@@ -481,15 +568,15 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`。
 | 前缀 | 分组 |
 |---|---|
 | `/api/projects` | 项目、类别、索引、文件夹统计 |
-| `/api/images` | 列表、原图、缩略图、拼图 |
-| `/api/annotations`、`/api/images/{id}/annotations` | 标注读写/软删除 |
+| `/api/images` | 列表、原图、缩略图、显示 WebP（`/display`）、拼图 |
+| `/api/annotations`、`/api/images/{id}/annotations`、`/api/images/{id}/masks` | 标注读写/软删除；元数据（`masks=0`）与稀疏引用 mask |
 | `/api/tasks` | 任务创建、进度、取消、重试、汇总、耗时聚合（`/timing`）、`rescore_clip`、`vlm_review` |
 | `/api/review` | 复核队列 |
 | `/api/projects/{id}/annotations/analyze|dedupe` | 质量分析 |
 | `/api/projects/{id}/export`、`/api/exports` | 导出 |
 | `/api/projects/{id}/imports` | 标签预览/导入/批次列表/删除 |
 | `/api/projects/{id}/comparisons`、`/api/comparisons/*` | 对比创建、详情、逐实例决策、收尾 |
-| `/api/agent` | Agent 会话、确认（含自由意见）、记忆、健康、手动模型预热 |
+| `/api/agent` | Agent 会话、确认（含自由意见）、`/messages/stream`、`/confirm/stream` SSE、记忆、健康、手动模型预热 |
 | `/internal/*` | worker 专用（claim/heartbeat/progress/result） |
 | `/ws/*` | WebSocket |
 
@@ -560,7 +647,6 @@ Annotate_ag/
 - 没有应用层鉴权，公网必须由反向代理保护；
 - 多类别 UI/计划卡片仍以单类为主；
 - stuff/语义分割、3D 尚未实现；
-- Agent 同步返回，不逐 token 流式；
 - 导入 v0.2 同步执行，默认 10 万条 / 512MB 上限；
 - 导入仍在前端对话框完成；对比由 Agent 发起（`list_imports` → `create_comparison`），
   没有独立对比入口；完成对比会删除候选几何，已关闭对比不能再展开候选。

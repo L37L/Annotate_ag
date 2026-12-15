@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import math
+import os
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
@@ -142,6 +144,7 @@ def make_thumbnail(
     """
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
 
     # JPEG 用 `draft` 让 libjpeg 直接按 1/2、1/4、1/8 解码（DCT 缩放），
     # 生成 256px 缩略图时不必先把 4K 原图完整解出来。对 PNG 等格式是 no-op。
@@ -167,8 +170,53 @@ def make_thumbnail(
         )
 
     save_kwargs = {"quality": 82, "method": 4} if fmt.upper() == "WEBP" else {}
-    im.save(dst, format=fmt, **save_kwargs)
+    try:
+        im.save(tmp, format=fmt, **save_kwargs)
+        os.replace(tmp, dst)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
     return im.width, im.height
+
+
+def make_display_webp(
+    src: str | Path,
+    dst: str | Path,
+    *,
+    max_side: int = 2560,
+    quality: int = 82,
+    method: int = 2,
+) -> tuple[int, int]:
+    """生成画布显示用的 WebP（缓存到 data/display）。
+
+    原图通常是 2~10MB PNG/JPEG，经 SSH 隧道/公网传给浏览器很慢，浏览器
+    还要完整解码；WebP 约 100KB（2048×1024 实测），画布只用于显示，标注
+    坐标始终按数据库中的原图尺寸换算。超过 ``max_side`` 时等比缩小（只缩
+    不放），EXIF 旋转与缩略图/导出保持同一套转正语义。
+    """
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with Image.open(src) as raw:
+            try:
+                raw.draft("RGB", (max_side * 2, max_side * 2))
+            except Exception:  # noqa: BLE001 - 某些格式不支持 draft
+                pass
+            im = ImageOps.exif_transpose(raw).convert("RGB")
+            if max_side > 0 and max(im.size) > max_side:
+                im.thumbnail((max_side, max_side), Image.LANCZOS)
+            im.save(tmp, format="WEBP", quality=int(quality),
+                    method=int(method))
+            os.replace(tmp, dst)
+            return im.width, im.height
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
 
 
 # --------------------------------------------------------------------------- #

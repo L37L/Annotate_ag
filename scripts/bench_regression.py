@@ -7,17 +7,17 @@
     /home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py build
 
     # 2) 第一次：纯 SAM3 固定基线（不经过 Agent，只允许跑一次）
-    ... baseline --change "初始纯 SAM3 固定基线" --record
+    ... baseline --change "初始纯 SAM3 固定基线"
 
-    # 3) 之后每次改动：Agent 多轮对话 → 计划确认 → 8 个单类任务 → 指标
-    ... run --change "worker NMS 包含度 0.85→0.9" --record
+    # 3) 之后每次改动：Agent 多轮对话 → 计划确认 → 9 个单类任务 → 指标
+    ... run --change "worker NMS 包含度 0.85→0.9"
 
     # 快速验证 Agent 链路（每组 1 张、每组第一个类）
     ... run --smoke 1 --change "smoke"
 
 设计：
-- 450 张固定回归集（Cityscapes 150 / gqyyz 100 / yz_seg 100 / YZ检测 100），
-  评测 8 个代表类；清单在 benchmarks/regression_v1.json。
+- 2000 张固定回归集（Cityscapes 400 / gqyyz 300 / yz_seg 300 / YZ检测 152 /
+  LLVIP 848），评测 9 个代表类；清单在 benchmarks/regression_v1.json。
 - 每次运行重建「回归集 v1」项目，避免跨 run 的标注/复核项污染；结果写 data/benchmarks/<run_id>。
 - 基线直接 POST /api/projects/{id}/tasks；candidate 走 /agent/sessions + /confirm。
 - 指标实现见 scripts/bench_metrics.py；口径说明见 docs/spec/benchmarks.md。
@@ -90,6 +90,11 @@ def _gt_path(ds: dict[str, Any], filename: str) -> Path:
             if candidate.exists():
                 return candidate
         raise FileNotFoundError(f"{ds.get('display', '')} 缺少 GT：{base}/{stem}.png")
+    if ds["gt_type"] == "voc":
+        path = root / ds["gt_dir"] / f"{stem}.xml"
+        if not path.exists():
+            raise FileNotFoundError(f"{ds.get('display', '')} 缺少 VOC 标注：{path}")
+        return path
     base = root / ds["labels_dir"]
     path = base / f"{stem}.txt"
     if not path.exists():
@@ -97,11 +102,13 @@ def _gt_path(ds: dict[str, Any], filename: str) -> Path:
     return path
 
 
-def _class_gt_map(ds: dict[str, Any]) -> dict[str, int]:
-    out: dict[str, int] = {}
+def _class_gt_map(ds: dict[str, Any]) -> dict[str, int | str]:
+    out: dict[str, int | str] = {}
     for name, spec in ds["classes"].items():
         if ds["gt_type"] == "semantic":
             out[str(name)] = int(spec["gt_value"])
+        elif ds["gt_type"] == "voc":
+            out[str(name)] = str(spec["gt_name"])
         else:
             out[str(name)] = int(spec["gt_id"])
     return out
@@ -652,6 +659,12 @@ def _load_gt(
             gt_mask, class_name, int(entry.get("min_instance_area", 0)),
         )
         return gts, gt_mask, valid, shape
+    if entry["gt_type"] == "voc":
+        gt_name = str(entry["classes"][class_name])
+        gts = bm.load_voc_gt(
+            entry["gt_path"], {gt_name: class_name}, image_width, image_height,
+        )
+        return gts, None, None, (image_height, image_width)
     gt_id = int(entry["classes"][class_name])
     gts = bm.load_yolo_gt(
         entry["gt_path"], {gt_id: class_name}, image_width, image_height,
@@ -906,9 +919,25 @@ REVIEW_POLICY_VERSION = 2
 
 
 def _compare(baseline: dict[str, Any] | None, agg: dict[str, Any],
-             cfg: dict[str, Any]) -> dict[str, Any]:
+             cfg: dict[str, Any],
+             manifest_sha1: str = "") -> dict[str, Any]:
     if not baseline:
         return {"status": "no-baseline", "deltas": {}, "warnings": []}
+    old_manifest = str(baseline.get("manifest_sha1") or "")
+    if manifest_sha1 and old_manifest and old_manifest != manifest_sha1:
+        # 固定集变了（例如 2026-12-11 从 450 扩到 2000 张）时，
+        # 跨清单的召回/精确率差异没有可比性，不能据此判 regression。
+        return {
+            "status": "set-changed",
+            "deltas": {},
+            "warnings": [
+                "固定回归集清单已变化"
+                f"（baseline={old_manifest[:12]}…, current={manifest_sha1[:12]}…），"
+                "本次不做回归判定；请重建 baseline 后再比较。"
+            ],
+            "review_policy_version": REVIEW_POLICY_VERSION,
+            "review_comparable": False,
+        }
     tol = cfg["tolerances"]
     old = baseline.get("overall") or {}
     new = agg["overall"]
@@ -1249,11 +1278,17 @@ def record_doc(
 ) -> None:
     doc = ROOT / cfg["doc"]
     if not doc.exists():
-        raise SystemExit(f"文档不存在：{doc}（先创建带 BENCH_HISTORY 标记的文档）")
+        raise SystemExit(f"文档不存在：{doc}")
     text = doc.read_text(encoding="utf-8")
     start = "<!-- BENCH_HISTORY_END -->"
     if start not in text:
-        raise SystemExit(f"{doc} 缺少 {start} 标记")
+        # 2026-12-14 起 benchmarks.md 只保留指标口径和汇总表，不再自动追加
+        # 每轮历史行；完整结果仍在 data/benchmarks/<run_id>/。
+        print(
+            f"{doc} 没有历史追加标记，跳过 --record；"
+            f"完整结果见 data/benchmarks/{meta['run_id']}/"
+        )
+        return
     o = agg["overall"]
     r = o.get("review") or {}
     timing = o.get("timing") or {}
@@ -1261,8 +1296,10 @@ def record_doc(
     order = [
         "cityscapes/car", "cityscapes/person", "cityscapes/bicycle",
         "cityscapes/traffic sign", "gqyyz/water", "yz_seg/water",
-        "yz_detect/boat", "yz_detect/buoy",
+        "yz_detect/boat", "yz_detect/buoy", "llvip/person",
     ]
+    # 以后再加数据集/类别时，新列自动追加到行尾，不会静默漏掉
+    order += sorted(k for k in classes if k not in order)
     recalls = " | ".join(
         _fmt((classes.get(k) or {}).get("recall"), 3) for k in order
     )
@@ -1673,7 +1710,9 @@ def run_agent(
             )
 
     agg = aggregate_results(results)
-    comparison = _compare(baseline, agg, cfg)
+    comparison = _compare(
+        baseline, agg, cfg, manifest_sha1=str(runtime.get("manifest_sha1", "")),
+    )
     bad_states = [
         r.get("task_state") for r in results.values()
         if r.get("task_state") != "done"
@@ -1781,7 +1820,9 @@ def reevaluate_run(cfg: dict[str, Any], run_id: str, api_base: str) -> int:
         results[key] = ev
     agg = aggregate_results(results)
     baseline = _load_baseline(cfg)
-    comparison = _compare(baseline, agg, cfg)
+    comparison = _compare(
+        baseline, agg, cfg, manifest_sha1=str(runtime.get("manifest_sha1", "")),
+    )
     comparison["device_mismatch"] = _device_mismatch(baseline, meta)
     backup = path / "metrics_before_reeval.json"
     if (path / "metrics.json").exists() and not backup.exists():

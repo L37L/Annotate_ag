@@ -39,10 +39,15 @@ paths:
 storage:
   thumbnail_size: 256          # 网格缩略图边长（px）
   thumbnail_format: WEBP
-  # 索引后后台预生成缩略图的上限（按图片顺序扫描，已存在的会跳过）。
-  # 本机数据盘是 NTFS/FUSE，完整解码缩略图会明显抢 I/O；预热只做首屏，
-  # 其余缩略图在网格滚动时按需生成。索引进行中、或有前台请求时预热自动让路。
-  thumbnail_warmup_limit: 300
+  # 画布/对比页显示用 WebP（原图 2~10MB → 约 100KB），生成后缓存 data/display。
+  # 超过 display_max_side 才等比缩小；显示尺寸变化不影响标注坐标（仍按原图宽高）。
+  display_max_side: 2560
+  display_quality: 82
+  display_method: 2
+  # 索引后后台预生成缩略图的批量上限（只计新生成的；已有缩略图与已生成文件
+  # 会跳过）。覆盖首屏之外的后台页面，避免滚动到 300 张之后才逐张同步解码。
+  # 索引/切图/看标注等前台请求时预热会让路；<=0 表示不设上限。
+  thumbnail_warmup_limit: 2000
   contact_sheet:
     tile: 320                  # 拼图每格边长（px）
     max_images: 16             # 单张拼图最多拼几张
@@ -94,6 +99,12 @@ worker:
   # 交互式重算 / Agent 探测的 backbone 特征 LRU 缓存张数。
   # 一次 probe 默认抽样 12 张，缓存 12 张能让第二轮 probe 不再重算 backbone。
   feature_cache_size: 12
+  # 批量任务专用的 backbone 特征缓存张数（与交互式缓存分开）。
+  # 同图多任务/多类别复用编码；换图即清空，仅保留当前图的 tile 特征。
+  # 显存紧张时设为 0 关闭；3x3 tiling 需要 9 条，4x4 需要 16 条。
+  job_feature_cache_size: 12
+  # SAM3 文本 embedding 缓存条数（按 prompt 去重）；0 关闭。
+  text_cache_size: 32
 
   # 从 API 主动拉取任务（见 worker/pull.py）。
   # worker 是「拉」而不是「被推」：可随时启停、API 重启不影响在跑的任务。
@@ -101,8 +112,17 @@ worker:
   api_base: http://127.0.0.1:8010   # 要与 app.port 一致（本机 8000 被占用）
   # API 反向调用 worker 的地址（探测、交互式精修、裁剪查验都走这里）
   internal_base: http://127.0.0.1:9101
-  pull_poll_interval: 2.0           # 有任务时的轮询间隔
-  pull_idle_interval: 5.0           # 空闲时的轮询间隔
+  pull_idle_interval: 5.0           # 队列为空时的空闲轮询间隔；有任务时立即取下一个
+  # 结果异步上传：有界队列 + 独立上报线程；队列满时主循环背压等待。
+  result_queue_size: 4
+  result_retry_attempts: 2          # 临时错误（网络/5xx）重试次数；4xx 不重试
+  result_retry_backoff: 1.0         # 指数退避基数（秒）
+  shutdown_drain_timeout: 30.0      # 停止时等待结果队列排空的超时（秒）
+  # 流水线：预认领 1 个 job + 预解码下一张图 + 后台序列化。
+  claim_ahead: true                 # 停止时会把未开始 job 退回队列
+  decode_prefetch: true
+  decode_cache_size: 2              # 同时保留当前图与预取的下一张图
+  heartbeat_interval: 0.0           # 0=自动 min(lease/3, 30s)
 
 tasks:
   # 单个任务最多处理的图片数（防误操作把整块盘跑光）
@@ -110,6 +130,8 @@ tasks:
   # 进度上报节流
   progress_every_n_images: 10
   progress_every_seconds: 2.0
+  # task_progress 事件广播最小间隔（秒）；task 表进度仍逐图更新，完成事件不节流。
+  progress_event_interval: 0.5
   job_lease_seconds: 900       # worker 认领任务后的租约；超时未心跳则回收
   # 同一个作业最多被认领几次。worker 崩溃/毒任务会反复超过租约，没有上限就
   # 会被无限重派；达到上限后作业标 failed，可在任务详情里手动「重试」。

@@ -4,7 +4,8 @@
   - API 进程不 import torch（现有边界）；
   - SAM3 worker 独占一张卡、显存紧张；视觉服务默认绑 A6000（48GB），
     与 2080 Ti 上的标注 worker 隔离；
-  - VLM 首次请求才加载，空闲自动卸载；embedding（2B）常开，用于便宜的
+  - VLM 启动后后台预加载、空闲自动卸载（下次请求从本地 SSD 重载）；
+    embedding（2B）常开，用于便宜的
     裁剪-类别相似度打分。
 
 端点：
@@ -43,7 +44,11 @@ for _p in (ROOT, ROOT / "backend"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from annotate_ag.config import apply_runtime_env, get_config  # noqa: E402
+from annotate_ag.config import (  # noqa: E402
+    apply_runtime_env,
+    get_config,
+    resolve_local_model_dir,
+)
 from annotate_ag.services import storage  # noqa: E402
 from worker import device as device_utils  # noqa: E402
 
@@ -107,6 +112,22 @@ _VLM_DTYPE = ""
 _VLM_LOCK = threading.RLock()
 _VLM_LAST_ACTIVE = 0.0
 _VLM_LAST_ERROR = ""
+_VLM_LOADING = False
+_VLM_LOAD_SECONDS = 0.0
+
+
+def _embedding_model_path() -> Path:
+    return resolve_local_model_dir(
+        _cfg.get("vision.embedding.model", ""),
+        _cfg.get("vision.embedding.local_model"),
+    )
+
+
+def _vlm_model_path() -> Path:
+    return resolve_local_model_dir(
+        _cfg.get("vision.vlm.model", ""),
+        _cfg.get("vision.vlm.local_model"),
+    )
 
 
 def _dtype(name: str) -> torch.dtype:
@@ -145,7 +166,7 @@ def _load_embedder() -> Any:
     ``torch.cuda.set_device``，再构造。
     """
     global _EMBED_DEVICE, _EMBED_DTYPE, _EMBED_LAST_ERROR
-    model_path = Path(str(_cfg.get("vision.embedding.model", ""))).expanduser()
+    model_path = _embedding_model_path()
     if not model_path.exists():
         raise RuntimeError(f"embedding 模型不存在：{model_path}")
     script = model_path / "scripts" / "qwen3_vl_embedding.py"
@@ -185,7 +206,7 @@ def _ensure_embedder() -> Any:
     global _EMBEDDER
     with _EMBED_LOCK:
         if _EMBEDDER is None:
-            logger.info("加载 embedding 模型：%s", _cfg.get("vision.embedding.model"))
+            logger.info("加载 embedding 模型：%s", _embedding_model_path())
             _EMBEDDER = _load_embedder()
             logger.info("embedding 模型就绪")
         return _EMBEDDER
@@ -195,7 +216,7 @@ def _load_vlm() -> tuple[Any, Any]:
     global _VLM_DEVICE, _VLM_DTYPE, _VLM_LAST_ERROR
     from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
-    model_path = str(_cfg.get("vision.vlm.model", ""))
+    model_path = str(_vlm_model_path())
     if not Path(model_path).exists():
         raise RuntimeError(f"VLM 模型不存在：{model_path}")
 
@@ -276,11 +297,22 @@ def _load_vlm() -> tuple[Any, Any]:
 
 
 def _ensure_vlm() -> tuple[Any, Any]:
-    global _VLM, _VLM_PROCESSOR
+    global _VLM, _VLM_PROCESSOR, _VLM_LOADING, _VLM_LOAD_SECONDS
+    global _VLM_LAST_ACTIVE
     with _VLM_LOCK:
         if _VLM is None:
-            _VLM, _VLM_PROCESSOR = _load_vlm()
-            logger.info("VLM 就绪（%s）", _VLM_DEVICE)
+            _VLM_LOADING = True
+            started = time.time()
+            try:
+                _VLM, _VLM_PROCESSOR = _load_vlm()
+                _VLM_LOAD_SECONDS = round(time.time() - started, 2)
+                _VLM_LAST_ACTIVE = time.time()
+                logger.info(
+                    "VLM 就绪（%s，加载 %.1fs，权重 %s）",
+                    _VLM_DEVICE, _VLM_LOAD_SECONDS, _vlm_model_path(),
+                )
+            finally:
+                _VLM_LOADING = False
         return _VLM, _VLM_PROCESSOR
 
 
@@ -500,6 +532,16 @@ def _verdict(value: Any) -> str:
 # App
 # --------------------------------------------------------------------------- #
 
+def _preload_vlm() -> None:
+    """启动后在后台预加载 VLM（不阻塞视觉服务对外提供 embedding）。"""
+    started = time.time()
+    try:
+        _ensure_vlm()
+        logger.info("VLM 启动预加载完成：%.1fs", time.time() - started)
+    except Exception as exc:  # noqa: BLE001 - 首次请求会重试
+        logger.warning("VLM 启动预加载失败（首次请求再试）：%s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     threading.Thread(target=_idle_watchdog, name="vlm-idle", daemon=True).start()
@@ -508,6 +550,12 @@ async def lifespan(app: FastAPI):
             _ensure_embedder()
         except Exception as exc:  # noqa: BLE001
             logger.warning("embedding 预加载失败（首次请求再试）：%s", exc)
+    if bool(_cfg.get("vision.vlm.enabled", True)) and bool(
+        _cfg.get("vision.vlm.warmup_on_startup", True)
+    ):
+        threading.Thread(
+            target=_preload_vlm, name="vlm-prewarm", daemon=True,
+        ).start()
     yield
     _unload_vlm()
 
@@ -529,16 +577,18 @@ def health() -> dict:
             "device": _EMBED_DEVICE.describe() if _EMBED_DEVICE else None,
             "dtype": _EMBED_DTYPE or None,
             "last_error": _EMBED_LAST_ERROR,
-            "model": str(_cfg.get("vision.embedding.model", "")),
+            "model": str(_embedding_model_path()),
         },
         "vlm": {
             "enabled": vlm_enabled,
             "available": bool(vlm_enabled and not _VLM_LAST_ERROR),
             "loaded": _VLM is not None,
+            "loading": bool(_VLM_LOADING),
+            "load_seconds": _VLM_LOAD_SECONDS or None,
             "device": _VLM_DEVICE or None,
             "dtype": _VLM_DTYPE or None,
             "last_error": _VLM_LAST_ERROR,
-            "model": str(_cfg.get("vision.vlm.model", "")),
+            "model": str(_vlm_model_path()),
             "idle_seconds": int(_cfg.get("vision.vlm.idle_unload_seconds", 600)),
         },
     }

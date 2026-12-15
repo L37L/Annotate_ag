@@ -101,6 +101,8 @@ vision:
     enabled: true
     # 本地 Qwen3-VL-Embedding-2B（模型目录自带 scripts/qwen3_vl_embedding.py）
     model: ${VISION_EMBED_MODEL:-/media/ddc/新加卷/hys/hysnew3/model/Qwen3-VL-Embedding-2B}
+    # 本地 SSD 副本（存在且权重完整时优先，避免从 FUSE 读 4GB 权重）
+    local_model: ${VISION_EMBED_LOCAL_MODEL:-/home/ddc/models/Qwen3-VL-Embedding-2B}
     device: ${VISION_EMBED_DEVICE:-auto}
     vram_estimate_gb: ${VISION_EMBED_VRAM_GB:-3}
     # auto -> 按选中卡算力选 bf16/fp16
@@ -112,6 +114,10 @@ vision:
     enabled: ${VISION_VLM_ENABLED:-true}
     base_url: ${VISION_VLM_BASE_URL:-http://127.0.0.1:9102}
     model: ${VISION_VLM_MODEL:-/media/ddc/新加卷/hys/hysnew3/model/Qwen3-VL-4B-Instruct}
+    # 本地 SSD 副本优先（8.3GB 权重从 FUSE 加载会占满挂载盘 I/O 数分钟）
+    local_model: ${VISION_VLM_LOCAL_MODEL:-/home/ddc/models/Qwen3-VL-4B-Instruct}
+    # 视觉服务启动后在后台预先加载 VLM，避免任务结束后的自动抽查首次等冷加载
+    warmup_on_startup: ${VISION_VLM_WARMUP_ON_STARTUP:-true}
     # auto=加载时选空闲卡；显式 bfloat16 在 2080 Ti 上会自动回退 float16
     device: ${VISION_VLM_DEVICE:-auto}
     vram_estimate_gb: ${VISION_VLM_VRAM_GB:-10}

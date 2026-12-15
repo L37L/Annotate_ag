@@ -155,6 +155,7 @@ class VisionClient:
         box: list[float] | None = None, class_name: str = "",
         class_name_en: str = "", mask_rle: dict | None = None,
         full_image: bool = False, max_new_tokens: int = 160,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         payload = self._image_payload(image_path, image_b64, box)
         payload["class_name"] = class_name
@@ -163,7 +164,7 @@ class VisionClient:
         if mask_rle:
             payload["mask_rle"] = mask_rle
         payload["max_new_tokens"] = int(max_new_tokens)
-        return self._post("/verify", payload)
+        return self._post("/verify", payload, timeout=timeout)
 
 
 _VISION: VisionClient | None = None

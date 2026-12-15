@@ -19,7 +19,7 @@ class _TimingAdapter:
         self.calls = 0
 
     def annotate(self, image, *, text, confidence, label="", cache_key=None,
-                 timings=None):
+                 cache_pool="interactive", timings=None):
         self.calls += 1
         if timings is not None:
             for key, value in self.stage.items():

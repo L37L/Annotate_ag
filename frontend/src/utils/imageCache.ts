@@ -144,3 +144,38 @@ export function cancelPrefetch(src: string | null | undefined): void {
   queued.delete(src)
 }
 
+type IdleWindow = Window & {
+  requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+  cancelIdleCallback?: (id: number) => void
+}
+
+/**
+ * 在当前渲染空闲时预取一组图片（没有 requestIdleCallback 时短延时回退）。
+ * 返回取消函数：快速切图/翻页时取消尚未触发的预取，避免把旧邻居排进队列。
+ */
+export function prefetchImagesOnIdle(
+  srcs: (string | null | undefined)[],
+  timeout = 400,
+): () => void {
+  if (typeof window === 'undefined') return () => undefined
+  if (typeof document !== 'undefined' && document.hidden) return () => undefined
+  let cancelled = false
+  const run = () => {
+    if (cancelled) return
+    for (const src of srcs) prefetchImage(src)
+  }
+  const w = window as IdleWindow
+  if (typeof w.requestIdleCallback === 'function') {
+    const id = w.requestIdleCallback(run, { timeout })
+    return () => {
+      cancelled = true
+      w.cancelIdleCallback?.(id)
+    }
+  }
+  const id = window.setTimeout(run, 120)
+  return () => {
+    cancelled = true
+    window.clearTimeout(id)
+  }
+}
+

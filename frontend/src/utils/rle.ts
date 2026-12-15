@@ -9,6 +9,9 @@ import type { Rle } from '../api/types'
  * ⚠️ 坐标约定：COCO RLE 按 **Fortran 序**（先列后行）展平，即扁平下标
  * `i = x * height + y`。而 canvas 的 ImageData 是**行优先**的
  * （`i = y * width + x`）。搞反了 mask 会看起来像被转置——必须在解码时换过来。
+ *
+ * 纯解码函数（decodeMaskPixels）不依赖 DOM，可同时在主线程兜底和 Web Worker
+ * 中使用；maskToCanvas 供不支持 Worker/OffscreenCanvas 的环境同步兜底。
  */
 
 /** 裁剪后的 mask canvas：绘制到画布的 (x, y)，尺寸为 width×height。 */
@@ -18,6 +21,15 @@ export interface MaskCanvas {
   y: number
   width: number
   height: number
+}
+
+/** 裁剪后的 RGBA 像素块，可直接 putImageData 或转成 ImageBitmap。 */
+export interface MaskPixels {
+  x: number
+  y: number
+  width: number
+  height: number
+  data: Uint8ClampedArray
 }
 
 /** mask 外接框（half-open：x1/y1 不含），无像素时返回 null。 */
@@ -61,26 +73,20 @@ function maskBounds(rle: Rle): [number, number, number, number] | null {
 const MASK_PADDING = 1
 
 /**
- * 把 mask 画到离屏 canvas 上，供 Konva.Image 使用。
+ * 解码 RLE 并只生成 mask 外接框内的 RGBA 像素。
  *
- * 只分配 mask **自身外接框** 大小的 canvas，而不是整张图：
- * 1920×1080 图里一条 100×100 的小目标，原来要创建 8MB ImageData、
- * 写入 200 万像素；现在只要 100×100，切图时不会再被几十条 mask 卡住。
- * 返回值带 x/y，Konva 按原图坐标贴回去即可。
+ * 1920×1080 图里一条 100×100 的小目标只分配 100×100 的像素，而不是整张图。
+ * 返回 null 表示 mask 为空或尺寸非法。不触碰 DOM，可在 Worker 中执行。
  */
-export function maskToCanvas(
+export function decodeMaskPixels(
   rle: Rle,
   color: string,
   alpha = 0.38,
-): MaskCanvas {
+): MaskPixels | null {
   const [height, width] = rle.size
+  if (!(width > 0) || !(height > 0)) return null
   const bounds = maskBounds(rle)
-  if (!bounds) {
-    const empty = document.createElement('canvas')
-    empty.width = 1
-    empty.height = 1
-    return { canvas: empty, x: 0, y: 0, width: 0, height: 0 }
-  }
+  if (!bounds) return null
 
   const [x0, y0, x1, y1] = [
     Math.max(0, bounds[0] - MASK_PADDING),
@@ -90,16 +96,8 @@ export function maskToCanvas(
   ]
   const cropW = x1 - x0
   const cropH = y1 - y0
-  const canvas = document.createElement('canvas')
-  canvas.width = cropW
-  canvas.height = cropH
-
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return { canvas, x: x0, y: y0, width: cropW, height: cropH }
-
+  const px = new Uint8ClampedArray(cropW * cropH * 4)
   const rgb = hexToRgb(color)
-  const img = ctx.createImageData(cropW, cropH)
-  const px = img.data
   const a = Math.round(alpha * 255)
   const total = width * height
 
@@ -138,8 +136,39 @@ export function maskToCanvas(
     if (pos >= total) break
   }
 
-  ctx.putImageData(img, 0, 0)
-  return { canvas, x: x0, y: y0, width: cropW, height: cropH }
+  return { x: x0, y: y0, width: cropW, height: cropH, data: px }
+}
+
+/** 把像素块画到离屏 canvas 上（主线程用，像素来自 Worker 或同步解码）。 */
+export function pixelsToCanvas(px: MaskPixels): MaskCanvas {
+  const canvas = document.createElement('canvas')
+  canvas.width = px.width
+  canvas.height = px.height
+  const ctx = canvas.getContext('2d')
+  if (ctx) {
+    const img = ctx.createImageData(px.width, px.height)
+    img.data.set(px.data)
+    ctx.putImageData(img, 0, 0)
+  }
+  return { canvas, x: px.x, y: px.y, width: px.width, height: px.height }
+}
+
+/**
+ * 同步解码并画到离屏 canvas（不支持 Worker 时的兜底；也已保留给单元/小结果）。
+ */
+export function maskToCanvas(
+  rle: Rle,
+  color: string,
+  alpha = 0.38,
+): MaskCanvas {
+  const px = decodeMaskPixels(rle, color, alpha)
+  if (!px) {
+    const empty = document.createElement('canvas')
+    empty.width = 1
+    empty.height = 1
+    return { canvas: empty, x: 0, y: 0, width: 0, height: 0 }
+  }
+  return pixelsToCanvas(px)
 }
 
 function hexToRgb(hex: string): [number, number, number] {

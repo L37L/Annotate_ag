@@ -379,6 +379,21 @@ def sample_refs_stratified(
 # 派生文件（缩略图 / 拼图 / 金字塔）
 # --------------------------------------------------------------------------- #
 
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+
+
+def _path_lock(dst: Path) -> threading.Lock:
+    """同一派生文件串行生成：预热线程与前台请求不会重复解码/写坏文件。"""
+    key = str(dst)
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
 def thumbnail_path(image_id: int, cfg: Config | None = None) -> Path:
     cfg = cfg or get_config()
     return cfg.subdir("thumbs") / f"{image_id}.webp"
@@ -390,12 +405,42 @@ def ensure_thumbnail(image_id: int, src: str | Path, *, cfg: Config | None = Non
     """生成（或复用）缩略图。"""
     cfg = cfg or get_config()
     dst = thumbnail_path(image_id, cfg)
-    if dst.exists() and not force:
+    with _path_lock(dst):
+        if dst.exists() and not force:
+            return dst
+        size = int(cfg.get("storage.thumbnail_size", 256))
+        fmt = str(cfg.get("storage.thumbnail_format", "WEBP"))
+        imageio.make_thumbnail(src, dst, size=size, fmt=fmt, box=box)
         return dst
-    size = int(cfg.get("storage.thumbnail_size", 256))
-    fmt = str(cfg.get("storage.thumbnail_format", "WEBP"))
-    imageio.make_thumbnail(src, dst, size=size, fmt=fmt, box=box)
-    return dst
+
+
+def display_path(image_id: int, cfg: Config | None = None) -> Path:
+    """画布显示用 WebP 的缓存路径（与缩略图分开，质量更高）。"""
+    cfg = cfg or get_config()
+    return cfg.subdir("display") / f"{image_id}.webp"
+
+
+def ensure_display(image_id: int, src: str | Path, *, cfg: Config | None = None,
+                   force: bool = False) -> Path:
+    """生成（或复用）画布显示图；原图更新后按 mtime 自动重建。"""
+    cfg = cfg or get_config()
+    dst = display_path(image_id, cfg)
+    src_path = Path(src)
+    with _path_lock(dst):
+        if not force:
+            try:
+                st = dst.stat()
+                if st.st_size > 0 and st.st_mtime >= src_path.stat().st_mtime:
+                    return dst
+            except OSError:
+                pass
+        max_side = int(cfg.get("storage.display_max_side", 2560))
+        quality = int(cfg.get("storage.display_quality", 82))
+        method = int(cfg.get("storage.display_method", 2))
+        imageio.make_display_webp(
+            src_path, dst, max_side=max_side, quality=quality, method=method,
+        )
+        return dst
 
 
 def sheet_path(name: str, cfg: Config | None = None) -> Path:

@@ -14,7 +14,7 @@ import AnnotationList from '../components/AnnotationList'
 import ClassPanel from '../components/ClassPanel'
 import EditorToolbar from '../components/EditorToolbar'
 import { useEditor } from '../store/editorStore'
-import { prefetchImage } from '../utils/imageCache'
+import { prefetchImagesOnIdle } from '../utils/imageCache'
 
 const DIFF_LABEL: Record<string, string> = {
   unchanged: '基本一致',
@@ -212,6 +212,22 @@ export default function ReviewPage() {
   const canEdit = Boolean(current && !currentComparisonId)
   const isComparison = Boolean(detail)
 
+  /**
+   * 离开页面前的保存。以前只有「切换队列项/接受/忽略」会保存，
+   * 顶栏「完成编辑」和「返回工作台」是直接离开——用户画完框/多边形、
+   * 采用 SAM 结果后点这两个按钮，标注就静默丢了。这里统一成：
+   * 有未保存修改就先落库，失败则留在原地并显示原因。
+   */
+  const saveBeforeLeave = useCallback(async (): Promise<boolean> => {
+    if (!useEditor.getState().dirty) return true
+    const ok = await saveEditor(false)
+    if (!ok) {
+      setError(useEditor.getState().error || '保存失败，已取消离开')
+      return false
+    }
+    return true
+  }, [saveEditor])
+
   useEffect(() => {
     try {
       localStorage.setItem(QUEUE_KEY, showQueue ? '1' : '0')
@@ -246,7 +262,14 @@ export default function ReviewPage() {
   // 对比项走 CompareCanvas，不碰编辑 store。
   useEffect(() => {
     if (!current || currentComparisonId) return
-    void loadEditorImage(current.image_id)
+    // 复核队列项自带尺寸/缩略图：立刻切底图与占位缩略图，不等 annotations
+    void loadEditorImage(current.image_id, {
+      id: current.image_id,
+      rel_path: current.rel_path,
+      width: current.width,
+      height: current.height,
+      thumb_path: current.thumb_path,
+    })
   }, [current?.image_id, currentComparisonId, loadEditorImage])
 
   // 换项目/换筛选时不要沿用上一个对比的横幅
@@ -323,14 +346,13 @@ export default function ReviewPage() {
   }, [current?.id, current?.image_id, currentComparisonId, compareReload])
 
   // 预取前后各一张复核图，←/→ 切换基本秒开。
-  // 延迟 500ms：快速翻页时不把旧邻居排进全局预取队列。
+  // 当前图渲染后的空闲时段预取；快速翻页时取消尚未触发的旧邻居。
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      for (const neighbor of [items[index - 1], items[index + 1]]) {
-        if (neighbor) prefetchImage(api.imageFileUrl(neighbor.image_id))
-      }
-    }, 500)
-    return () => window.clearTimeout(timer)
+    return prefetchImagesOnIdle(
+      [items[index - 1], items[index + 1]].map((neighbor) =>
+        neighbor ? api.displayUrl(neighbor.image_id) : null,
+      ),
+    )
   }, [items, index])
 
   const dropCurrentReview = useCallback(() => {
@@ -574,9 +596,12 @@ export default function ReviewPage() {
             to={`/p/${projectId}`}
             className="review-back"
             onClick={(e) => {
-              if (editorDirty && !window.confirm('当前图片有未保存的标注，离开会丢失。确定离开？')) {
-                e.preventDefault()
-              }
+              // 交给我们自己处理：先保存再离开；按住修饰键/中键时保留浏览器默认新开页行为
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return
+              e.preventDefault()
+              void (async () => {
+                if (await saveBeforeLeave()) nav(`/p/${projectId}`)
+              })()
             }}
           >
             ← 工作台
@@ -652,11 +677,10 @@ export default function ReviewPage() {
                 type="button"
                 className="btn-primary tiny"
                 onClick={() => {
-                  if (
-                    editorDirty
-                    && !window.confirm('当前图片有未保存的标注，离开会丢失。确定离开？')
-                  ) return
-                  nav(`/p/${projectId}`)
+                  // 「完成编辑」= 保存并返回；保存失败时留在当前图并显示原因。
+                  void (async () => {
+                    if (await saveBeforeLeave()) nav(`/p/${projectId}`)
+                  })()
                 }}
               >
                 完成编辑
@@ -764,7 +788,7 @@ export default function ReviewPage() {
               <>
                 {/* 先显示底图：对比详情里的 mask 可能很大，不能等它回来才有画面 */}
                 <CompareCanvas
-                  imageUrl={api.imageFileUrl(current.image_id)}
+                  imageUrl={api.displayUrl(current.image_id)}
                   thumbUrl={api.thumbnailUrl(current.image_id)}
                   width={current.width}
                   height={current.height}

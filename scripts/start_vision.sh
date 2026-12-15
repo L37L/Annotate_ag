@@ -2,7 +2,7 @@
 # 启动本地视觉服务（embedding 常开 + Qwen3-VL 按需）。
 #
 # 默认用 drop 环境（已含 transformers/accelerate/qwen_vl_utils），绑 A6000。
-# 首次 VLM 请求会加载 Qwen3-VL-4B（约 50 秒），之后常驻；空闲自动卸载。
+# 启动后后台预加载 VLM（优先读本地 SSD 权重副本），不阻塞 HTTP 就绪；空闲自动卸载。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

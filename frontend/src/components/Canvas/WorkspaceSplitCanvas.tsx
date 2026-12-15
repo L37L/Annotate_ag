@@ -91,7 +91,7 @@ export default function WorkspaceSplitCanvas({
 
   return (
     <SplitCanvas
-      imageUrl={api.imageFileUrl(image.id)}
+      imageUrl={api.displayUrl(image.id)}
       thumbUrl={api.thumbnailUrl(image.id)}
       width={image.width}
       height={image.height}

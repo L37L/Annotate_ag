@@ -110,9 +110,16 @@ export interface EditAnnotation {
 export interface AnnotationsResponse {
   image: ImageRow
   annotations: Annotation[]
-  masks: Rle[]
+  /** 稀疏数组：部分下标可能是 undefined（只加载了被引用 mask 时） */
+  masks: (Rle | undefined)[]
   classes: ClassLabel[]
   /** 当前标注内容指纹；保存时带回，防止覆盖任务/Agent 的新结果 */
+  fingerprint: string
+}
+
+export interface MasksResponse {
+  /** key 为 mask 文件绝对下标（字符串），与 annotation.mask_index 对应 */
+  masks: Record<string, Rle>
   fingerprint: string
 }
 

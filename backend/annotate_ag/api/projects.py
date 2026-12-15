@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +25,8 @@ router = APIRouter()
 # 每张图都同步解码原图（大盘上首屏会明显卡顿）。
 _THUMB_WARMING: set[str] = set()
 _THUMB_CANCEL: set[str] = set()
+_THUMB_CURSOR: dict[str, int] = {}
+_THUMB_DONE_TOTAL: dict[str, int] = {}
 _THUMB_LOCK = threading.Lock()
 
 # 前台正在索引时，缩略图预热主动让路。NTFS/FUSE 上缩略图需要完整解码原图，
@@ -58,21 +61,26 @@ def _warm_cancelled(project_id: str) -> bool:
 def _cancel_warmup(project_id: str) -> None:
     with _THUMB_LOCK:
         _THUMB_CANCEL.add(project_id)
+        _THUMB_CURSOR.pop(project_id, None)
+        _THUMB_DONE_TOTAL.pop(project_id, None)
 
 
 def _warm_thumbnails(project_id: str) -> None:
     """后台预生成缩略图（每个项目同一时间只跑一个线程）。"""
+    total_at_start = repo.count_images(project_id)
     with _THUMB_LOCK:
+        if _THUMB_DONE_TOTAL.get(project_id) == total_at_start:
+            return
         if project_id in _THUMB_WARMING:
             return
         _THUMB_WARMING.add(project_id)
         _THUMB_CANCEL.discard(project_id)
 
-    limit = int(get_config().get("storage.thumbnail_warmup_limit", 300))
+    limit = int(get_config().get("storage.thumbnail_warmup_limit", 2000))
 
     def run() -> None:
         made = failed = scanned = 0
-        cursor = 0
+        cursor = _THUMB_CURSOR.get(project_id, 0)
         pending_updates: list[tuple[int, str]] = []
 
         def flush() -> None:
@@ -84,26 +92,38 @@ def _warm_thumbnails(project_id: str) -> None:
         try:
             # 让建项目/首次打开网格的请求先走，避免一上来就抢 I/O
             time.sleep(2.0)
-            while scanned < limit and not _warm_cancelled(project_id):
-                rows = repo.list_images(
-                    project_id, cursor=cursor, limit=min(200, limit - scanned)
-                )
+            exhausted = False
+            hit_limit = False
+            while (limit <= 0 or made < limit) and not _warm_cancelled(project_id):
+                rows = repo.list_images(project_id, cursor=cursor, limit=200)
                 if not rows:
+                    exhausted = True
                     break
-                cursor = int(rows[-1]["id"])
+                hit_limit = False
                 for r in rows:
                     if _warm_cancelled(project_id):
                         break
-                    # 前台在浏览图库/切图/看标注时让路。普通浏览不触发
-                    # _foreground_busy（那只包住索引），所以还要看最近的
-                    # HTTP 活动时间戳，否则预热会和用户抢 FUSE 磁盘。
+                    # 索引/切图/看标注等前台请求时让路；图库滚动只请求
+                    # thumbnail/display（不计入 activity），预热可以继续补后面的图。
                     while (
                         _foreground_busy() or activity.busy(1.0)
                     ) and not _warm_cancelled(project_id):
                         time.sleep(0.2)
+                    if _warm_cancelled(project_id):
+                        break
                     scanned += 1
+                    cursor = int(r["id"])
+                    with _THUMB_LOCK:
+                        _THUMB_CURSOR[project_id] = cursor
                     thumb = r.get("thumb_path")
                     if thumb and Path(thumb).exists():
+                        continue
+                    # 旧数据可能文件已生成但 DB 里 thumb_path 还是空
+                    actual = storage.thumbnail_path(int(r["id"]))
+                    if actual.exists():
+                        pending_updates.append((int(r["id"]), str(actual)))
+                        if len(pending_updates) >= 50:
+                            flush()
                         continue
                     src = Path(r["abs_path"])
                     if not src.exists():
@@ -121,7 +141,18 @@ def _warm_thumbnails(project_id: str) -> None:
                     # 让出一点 CPU/磁盘，别和前台请求抢
                     if made % 10 == 0:
                         time.sleep(0.02)
+                    if limit > 0 and made >= limit:
+                        hit_limit = True
+                        break
+                if hit_limit:
+                    break
+                if len(rows) < 200:
+                    exhausted = True
+                    break
             flush()
+            if exhausted and not _warm_cancelled(project_id):
+                with _THUMB_LOCK:
+                    _THUMB_DONE_TOTAL[project_id] = total_at_start
             logger.info("项目 %s 缩略图预热结束：生成 %d，失败 %d，扫描 %d（取消=%s）",
                         project_id, made, failed, scanned,
                         _warm_cancelled(project_id))
@@ -440,9 +471,39 @@ class IndexIn(BaseModel):
     limit: int | None = None
 
 
+def _register_source(settings: dict, path: Path) -> str:
+    """记住「额外图片来源目录」的短别名。
+
+    项目只有一个 ``root_dir``，但用户经常想把另一个目录（例如新一批数据）
+    加进已有项目。这里不改 root_dir，而是给外部目录分配一个稳定的别名，
+    rel_path 用 ``<别名>/...`` 前缀，重复扫描同一目录不会产生新前缀。
+    """
+    resolved = str(path.resolve())
+    sources = settings.get("sources")
+    if not isinstance(sources, list):
+        sources = []
+        settings["sources"] = sources
+    for item in sources:
+        if isinstance(item, dict) and item.get("path") == resolved and item.get("alias"):
+            return str(item["alias"])
+    used = {str(i.get("alias")) for i in sources if isinstance(i, dict)}
+    base = re.sub(r"[^\w\-.]+", "_", path.name).strip("._") or "source"
+    alias, n = base, 2
+    while alias in used:
+        alias = f"{base}-{n}"
+        n += 1
+    sources.append({"path": resolved, "alias": alias})
+    return alias
+
+
 @router.post("/projects/{project_id}/index")
 def index_project(project_id: str, body: IndexIn | None = None) -> dict:
-    """扫描文件夹并把图片登记进库（幂等，可重复调用以发现新图）。"""
+    """扫描文件夹并把图片登记进库（幂等，可重复调用以发现新图）。
+
+    ``path`` 可以在项目 root_dir 之内，也可以是白名单里的另一个目录：
+    - root 之内的子目录按「相对 root」存 rel_path（重复扫描不会重复入库）；
+    - root 之外的新目录作为额外来源，rel_path 加 ``<别名>/`` 前缀。
+    """
     p = repo.get_project(project_id)
     if p is None:
         raise HTTPException(status_code=404, detail="项目不存在")
@@ -453,7 +514,36 @@ def index_project(project_id: str, body: IndexIn | None = None) -> dict:
         raise HTTPException(status_code=400, detail="项目未设置图片目录，请先指定 path")
 
     try:
-        n = _index_project(project_id, root, recursive=body.recursive, limit=body.limit)
+        root_path = storage.resolve_dir(root)
+    except storage.PathNotAllowed as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except storage.PathNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    project_root = Path(p["root_dir"]).resolve() if p.get("root_dir") else None
+    inside_root = bool(project_root) and (
+        root_path == project_root or project_root in root_path.parents
+    )
+    settings = dict(p.get("settings_json") or {})
+    source_alias = ""
+    rel_prefix = ""
+    if inside_root:
+        # 关键：子目录也以项目根为基准，否则之后扫描整个根目录时
+        # 同一张图会以另一个 rel_path 再入库一次。
+        rel_root = project_root
+    else:
+        source_alias = _register_source(settings, root_path)
+        repo.update_project(project_id, settings=settings)
+        rel_root = root_path
+        rel_prefix = f"{source_alias}/"
+
+    before = repo.count_images(project_id)
+    try:
+        n = _index_project(
+            project_id, str(root_path),
+            recursive=body.recursive, limit=body.limit,
+            rel_root=rel_root, rel_prefix=rel_prefix,
+        )
     except storage.PathNotAllowed as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except storage.PathNotFound as exc:
@@ -463,26 +553,44 @@ def index_project(project_id: str, body: IndexIn | None = None) -> dict:
 
     return {
         "indexed": n,
+        "added": repo.count_images(project_id) - before,
         "total": repo.count_images(project_id),
         "counts": repo.image_status_counts(project_id),
+        "source_alias": source_alias or None,
     }
 
 
 def _index_project(project_id: str, root: str, *, recursive: bool = True,
-                   limit: int | None = None) -> int:
+                   limit: int | None = None, rel_root: str | Path | None = None,
+                   rel_prefix: str = "") -> int:
     _foreground_enter()
     try:
         t0 = time.perf_counter()
         max_images = int(get_config().get("indexing.max_images", 200000) or 0) or None
+        # 图片行索引
         refs = storage.index_folder(
             root, recursive=recursive, limit=limit, max_images=max_images,
+            rel_root=rel_root,
         )
+        if rel_prefix:
+            for ref in refs:
+                ref.rel_path = f"{rel_prefix}{ref.rel_path}"
+        # 同一个文件可能已经通过 root 入库；按 abs_path 去重，避免重复图片
+        # （rel 相同则保留，用于刷新尺寸/修改时间）。
+        known = repo.image_rel_abs(project_id)
+        known_abs = set(known.values())
+        refs = [
+            ref for ref in refs
+            if str(ref.rel_path) in known or str(ref.abs_path) not in known_abs
+        ]
+        added = sum(1 for ref in refs if str(ref.rel_path) not in known)
         t1 = time.perf_counter()
+        # 图片索引后入库
         n = repo.upsert_images(project_id, refs)
         repo.touch_project(project_id)
         logger.info(
-            "项目 %s 索引 %d 张：扫描 %.2fs，写库 %.2fs（目录 %s）",
-            project_id, n, t1 - t0, time.perf_counter() - t1, root,
+            "项目 %s 索引 %d 张（新增 %d）：扫描 %.2fs，写库 %.2fs（目录 %s）",
+            project_id, n, added, t1 - t0, time.perf_counter() - t1, root,
         )
     finally:
         _foreground_leave()

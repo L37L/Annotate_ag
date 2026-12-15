@@ -633,6 +633,9 @@ code, pre, kbd {
 
 /* Agent 回答的 Markdown：标题、列表、表格、代码块。 */
 .chat-md { font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.chat-stream-text { white-space: pre-wrap; word-break: break-word; line-height: 1.55; overflow-wrap: anywhere; }
+.chat-stream-cursor { display: inline-block; margin-left: 1px; animation: chat-cursor-blink 1s steps(2, start) infinite; }
+@keyframes chat-cursor-blink { to { visibility: hidden; } }
 .chat-md > :first-child { margin-top: 0; }
 .chat-md > :last-child { margin-bottom: 0; }
 .chat-md p { margin: 0 0 8px; }

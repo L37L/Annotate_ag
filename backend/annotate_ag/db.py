@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import threading
 import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -142,6 +143,8 @@ CREATE TABLE IF NOT EXISTS job (
     UNIQUE (task_id, image_id)
 );
 CREATE INDEX IF NOT EXISTS idx_job_claim ON job(state, lease_until, id);
+-- image-major 调度：让 claim 能按 state + image_id 顺序扫描，避免大任务全表排序
+CREATE INDEX IF NOT EXISTS idx_job_claim_image ON job(state, image_id, id);
 CREATE INDEX IF NOT EXISTS idx_job_task  ON job(task_id, state);
 
 -- 复核项：为什么这张图需要人看一眼，以及各信号明细
@@ -340,23 +343,57 @@ def _db_file() -> Path:
     return get_config().db_path
 
 
+# 只读查询复用线程内连接：数据盘在 FUSE 上，每次 sqlite3.connect + PRAGMA
+# 实测约 8ms（单条 SELECT 只要 0.1ms）。读接口（图片列表/标注/缩略图）每个
+# 请求有 2~5 次查询，反复开连接会白白吃掉几十毫秒。WAL 下复用只读连接
+# 每次执行 SELECT 都能看到最新已提交数据；写连接仍然短连接/事务，不改。
+_READ_LOCAL = threading.local()
+
+
+def _readonly_conn(path: Path) -> sqlite3.Connection:
+    key = str(path)
+    cached = getattr(_READ_LOCAL, "entry", None)
+    if cached is not None:
+        conn_key, conn = cached
+        if conn_key == key:
+            try:
+                if not conn.in_transaction:
+                    return conn
+            except Exception:  # noqa: BLE001 - 连接已失效则重建
+                pass
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _READ_LOCAL.entry = None
+    uri = f"file:{path}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    _READ_LOCAL.entry = (key, conn)
+    return conn
+
+
 @contextlib.contextmanager
 def connect(readonly: bool = False) -> Iterator[sqlite3.Connection]:
-    """开一个短连接。WAL 模式下并发读写是安全的。
+    """打开数据库连接。
 
-    不启用 `check_same_thread=False`：每个连接只在创建它的线程里用，
-    因为我们每次都是现开现关。
+    读连接（``readonly=True``）按线程+库路径复用，避免 FUSE 上每次查询
+    8ms 的打开/PRAGMA 开销；写连接仍是短连接 + 显式事务，保证隔离级别。
     """
     path = _db_file()
-    uri = f"file:{path}?mode=ro" if readonly else f"file:{path}"
+    if readonly:
+        yield _readonly_conn(path)
+        return
+    uri = f"file:{path}"
     conn = sqlite3.connect(uri, uri=True, timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys = ON")
-        if not readonly:
-            # WAL 是持久属性，但每次连接设一遍无害且能覆盖新库
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
+        # WAL 是持久属性，但每次连接设一遍无害且能覆盖新库
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA busy_timeout = 30000")
         yield conn
     finally:

@@ -2,8 +2,8 @@
 
 被 `scripts/bench_regression.py` 和 `tests/test_bench_metrics.py` 共用。
 语义 GT（Cityscapes / gqyyz / yz_seg）用类别 mask 的连通域作为实例；
-检测 GT（YZ检测）用 YOLO 框；预测实例来自系统 `/api/images/{id}/annotations`
-的 mask/polygon/bbox 回退。
+检测 GT 中 YZ检测读 YOLO 框、LLVIP 读 Pascal VOC XML 框；预测实例来自
+系统 `/api/images/{id}/annotations` 的 mask/polygon/bbox 回退。
 """
 
 from __future__ import annotations
@@ -175,6 +175,59 @@ def load_yolo_gt(
         if x2 <= x1 or y2 <= y1:
             continue
         out.append(Instance(class_name=name, bbox=(x1, y1, x2, y2)))
+    return out
+
+
+def load_voc_gt(
+    xml_path: str | Path, class_map: dict[str, str],
+    width: int, height: int,
+) -> list[Instance]:
+    """读 Pascal VOC XML 标注，返回像素框实例（LLVIP 行人框用）。
+
+    ``class_map`` 是 XML 里的 object/name -> 项目类别名；未映射的 object 忽略。
+    XML 里的 size 可能与实际图片不同（例如被缩放过的副本），按实际尺寸换算。
+    """
+    import xml.etree.ElementTree as ET
+
+    out: list[Instance] = []
+    try:
+        root = ET.parse(str(xml_path)).getroot()
+    except (OSError, ET.ParseError):
+        return out
+
+    size = root.find("size")
+    xw = xh = 0
+    if size is not None:
+        try:
+            xw = int(float(size.findtext("width", "0") or 0))
+            xh = int(float(size.findtext("height", "0") or 0))
+        except ValueError:
+            xw = xh = 0
+    sx = (float(width) / xw) if xw > 0 and width > 0 else 1.0
+    sy = (float(height) / xh) if xh > 0 and height > 0 else 1.0
+
+    for obj in root.findall("object"):
+        name = (obj.findtext("name") or "").strip()
+        mapped = class_map.get(name)
+        if not mapped:
+            continue
+        box = obj.find("bndbox")
+        if box is None:
+            continue
+        try:
+            x1 = float(box.findtext("xmin", "0") or 0) * sx
+            y1 = float(box.findtext("ymin", "0") or 0) * sy
+            x2 = float(box.findtext("xmax", "0") or 0) * sx
+            y2 = float(box.findtext("ymax", "0") or 0) * sy
+        except ValueError:
+            continue
+        x1 = max(0.0, min(x1, float(width)))
+        y1 = max(0.0, min(y1, float(height)))
+        x2 = max(0.0, min(x2, float(width)))
+        y2 = max(0.0, min(y2, float(height)))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        out.append(Instance(class_name=mapped, bbox=(x1, y1, x2, y2)))
     return out
 
 

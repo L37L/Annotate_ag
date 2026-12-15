@@ -9,6 +9,7 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'reac
 
 import { api, errorText } from '../api/client'
 import type { ClassLabel, ImageRow, Project, Task } from '../api/types'
+import AddImagesDialog, { type AddImagesResult } from '../components/AddImagesDialog'
 import AgentPanel from '../components/AgentPanel'
 import WorkspaceSplitCanvas from '../components/Canvas/WorkspaceSplitCanvas'
 import ImportDialog from '../components/ImportDialog'
@@ -17,9 +18,9 @@ import ImageGrid from '../components/ImageGrid'
 import SheetViewer from '../components/SheetViewer'
 import TaskProgress from '../components/TaskProgress'
 import { useEditor } from '../store/editorStore'
-import { prefetchImage } from '../utils/imageCache'
+import { prefetchImage, prefetchImagesOnIdle } from '../utils/imageCache'
 
-const PAGE_SIZE = 300
+const PAGE_SIZE = 500
 const MIN_CENTER = 320
 
 const LEFT_KEY = 'annotate.workspace.leftWidth'
@@ -85,6 +86,8 @@ export default function WorkspacePage() {
 
   const [viewerUrl, setViewerUrl] = useState<string | null>(null)
   const [showImport, setShowImport] = useState(false)
+  const [showAddImages, setShowAddImages] = useState(false)
+  const [addImagesNotice, setAddImagesNotice] = useState('')
   const [showGrid, setShowGrid] = useState(() =>
     readStoredBool('annotate.workspace.showGrid', true),
   )
@@ -224,7 +227,7 @@ export default function WorkspacePage() {
     focusApplied.current = focusId
     setStatusFilter('')
     setSearch('')
-    prefetchImage(api.imageFileUrl(focusId))
+    prefetchImage(api.displayUrl(focusId))
     void loadImage(focusId, images.find((i) => i.id === focusId))
   }, [focusId, images, loadImage])
 
@@ -380,7 +383,7 @@ export default function WorkspacePage() {
       // 同一张图加载失败后，再点一次应该是重试，而不是被提前 return 吃掉
       if (id === imageId && !useEditor.getState().error) return
       // 先把目标图放进缓存，和「保存当前图」并行；大图切起来会明显更快
-      prefetchImage(api.imageFileUrl(id))
+      prefetchImage(api.displayUrl(id))
       if (dirty) {
         // 马上要切走，不需要再回读当前图的标注；省一次往返
         const ok = await useEditor.getState().save(false)
@@ -403,18 +406,15 @@ export default function WorkspacePage() {
   }, [imageId, images, loadImage])
 
   // 只预取前后各一张：←/→ 连续切图基本秒开，又不至于一次拖 3 张原图。
-  // 全局预取队列最多 2 并发，慢网络/省流量模式会自动跳过（见 imageCache）。
+  // 当前图开始加载后的空闲时段就预取（不必固定等 500ms）；全局队列限 2 并发，
+  // 慢网络/省流量模式会自动跳过（见 imageCache）。
   useEffect(() => {
     if (imageId == null || images.length === 0) return
     const idx = images.findIndex((i) => i.id === imageId)
     if (idx < 0) return
-    const timer = window.setTimeout(() => {
-      for (const offset of [1, -1]) {
-        const neighbor = images[idx + offset]
-        if (neighbor) prefetchImage(api.imageFileUrl(neighbor.id))
-      }
-    }, 500)
-    return () => window.clearTimeout(timer)
+    return prefetchImagesOnIdle(
+      [images[idx + 1], images[idx - 1]].map((n) => (n ? api.displayUrl(n.id) : null)),
+    )
   }, [imageId, images])
 
   // ←/→ 在当前列表（项目或任务批次）里切换；输入框/多边形绘制时不抢键
@@ -456,6 +456,23 @@ export default function WorkspacePage() {
     setShowImport(true)
   }
 
+  const openAddImages = async () => {
+    if (!(await saveBeforeDialog())) return
+    setShowAddImages(true)
+  }
+
+  const onImagesAdded = async (result: AddImagesResult) => {
+    setShowAddImages(false)
+    const added = result.added ?? result.indexed
+    setAddImagesNotice(
+      added > 0
+        ? `已添加 ${added} 张图片，项目共 ${result.total} 张。`
+        : `没有发现新图片，项目共 ${result.total} 张。`,
+    )
+    await loadProject()
+    void loadImages(true)
+  }
+
   const counts = project?.image_counts ?? {}
   const reviewCount = (project?.review_counts?.pending ?? 0)
 
@@ -471,6 +488,9 @@ export default function WorkspacePage() {
         <div className="topbar-right">
           <button type="button" className="btn-ghost tiny" onClick={toggleGrid}>
             {showGrid ? '隐藏图库' : '显示图库'}
+          </button>
+          <button type="button" className="btn-ghost" onClick={() => void openAddImages()}>
+            添加图片
           </button>
           <button type="button" className="btn-ghost" onClick={() => void openImport()}>
             导入标签
@@ -506,7 +526,25 @@ export default function WorkspacePage() {
         />
       )}
 
+      {showAddImages && (
+        <AddImagesDialog
+          projectId={projectId}
+          projectRoot={project?.root_dir ?? ''}
+          onClose={() => setShowAddImages(false)}
+          onAdded={(result) => void onImagesAdded(result)}
+        />
+      )}
+
       {error && <div className="err top-err">{error}</div>}
+
+      {addImagesNotice && (
+        <div className="notice top-err">
+          <span>{addImagesNotice}</span>
+          <button type="button" className="btn-ghost tiny" onClick={() => setAddImagesNotice('')}>
+            知道了
+          </button>
+        </div>
+      )}
 
       {comparisonDone && (
         <div className="notice top-err compare-done">

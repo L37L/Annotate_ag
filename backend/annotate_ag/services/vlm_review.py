@@ -355,6 +355,7 @@ def review_task_vlm(
         floor = float(cfg.get("verify.vlm_review.review_score_floor", 0.85))
         zero_score = float(cfg.get("verify.vlm_review.zero_score", 0.9))
         min_conf = float(cfg.get("verify.vlm_review.min_confidence", 0.6))
+        verify_timeout = float(cfg.get("verify.vlm_review.timeout_seconds", 300))
 
         class_review = {c.name: c.review for c in spec.classes if c.review is not None}
         legacy = len(spec.classes) > 1 and not class_review
@@ -403,6 +404,7 @@ def review_task_vlm(
                 class_name=item["class_name"],
                 class_name_en=item["class_name_en"],
                 mask_rle=mask_rle, full_image=False, max_new_tokens=160,
+                timeout=verify_timeout,
             )
             if not result.get("available"):
                 unavailable = True
@@ -428,6 +430,7 @@ def review_task_vlm(
                     class_name=zero["class_name"],
                     class_name_en=zero["class_name_en"],
                     full_image=True, max_new_tokens=160,
+                    timeout=verify_timeout,
                 )
                 if not result.get("available"):
                     unavailable = True

@@ -328,3 +328,27 @@ def test_merge_summaries_carries_timing():
     merged = bm.merge_summaries([a, b], name="all")
     assert merged["timing"]["images"] == 2
     assert merged["timing"]["engine_per_image_s"] == pytest.approx(3.0)
+
+
+def test_load_voc_gt_maps_names_and_scales(tmp_path):
+    xml = tmp_path / "000001.xml"
+    xml.write_text(
+        """<?xml version="1.0" ?>
+<annotation>
+  <size><width>1280</width><height>1024</height></size>
+  <object>
+    <name>person</name>
+    <bndbox><xmin>64</xmin><ymin>100</ymin><xmax>128</xmax><ymax>300</ymax></bndbox>
+  </object>
+  <object>
+    <name>car</name>
+    <bndbox><xmin>0</xmin><ymin>0</ymin><xmax>10</xmax><ymax>10</ymax></bndbox>
+  </object>
+</annotation>""",
+        encoding="utf-8",
+    )
+    # 图片被缩小到一半：框坐标也应同比缩放
+    out = bm.load_voc_gt(xml, {"person": "person"}, width=640, height=512)
+    assert len(out) == 1
+    assert out[0].class_name == "person"
+    assert out[0].bbox == pytest.approx((32.0, 50.0, 64.0, 150.0))

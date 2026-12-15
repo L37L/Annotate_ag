@@ -264,6 +264,97 @@ def find_or_create_class(project_id: str, name: str, name_en: str = "") -> dict[
     return add_class(project_id, name=name, name_en=name_en or "")
 
 
+def ensure_task_classes(
+    project_id: str, spec_classes: Sequence[Any],
+) -> tuple[dict[str, int], int, str, bool]:
+    """一次结果回传只查一次类别表；只为缺失类别建行。
+
+    与 ``find_or_create_class`` 保持相同的匹配优先级（name、name_en、
+    synonyms），但放在一个事务里完成，避免每张图重复多次 SELECT/INSERT 和
+    无条件 ``normalize_class_colors``。
+
+    Returns:
+        (name -> class_id, 主类别 id, 主类别 name, 是否新建/需要修色)
+    """
+    ts = db.now()
+    created = 0
+    needs_normalize = False
+    with db.transaction(immediate=True) as conn:
+        rows = conn.execute(
+            "SELECT * FROM class_label WHERE project_id = ? ORDER BY order_index, id",
+            (project_id,),
+        ).fetchall()
+        classes: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["synonyms"] = json.loads(item.get("synonyms_json") or "[]")
+            except (TypeError, ValueError):
+                item["synonyms"] = []
+            classes.append(item)
+            if not str(item.get("color") or "").strip():
+                needs_normalize = True
+        next_order = max((int(c["order_index"]) for c in classes), default=-1) + 1
+
+        def match(name: str, name_en: str) -> dict[str, Any] | None:
+            for c in classes:
+                syn = c.get("synonyms") or []
+                if c["name"] == name:
+                    return c
+                if name_en and (
+                    c.get("name_en") == name_en or name_en in syn
+                ):
+                    return c
+                if name in syn:
+                    return c
+            return None
+
+        wanted: list[tuple[str, str, dict[str, Any]]] = []
+        for c in spec_classes:
+            if isinstance(c, dict):
+                name = str(c.get("name") or "")
+                name_en = str(c.get("name_en") or "")
+            else:
+                name = str(getattr(c, "name", "") or "")
+                name_en = str(getattr(c, "name_en", "") or "")
+            if not name:
+                continue
+            wanted.append((name, name_en, c))
+
+        class_rows: dict[str, int] = {}
+        primary_id = 0
+        primary_name = ""
+        for name, name_en, _raw in wanted:
+            row = match(name, name_en)
+            if row is None:
+                from ..utils.colors import color_for_name
+
+                color = color_for_name(name)
+                cur = conn.execute(
+                    "INSERT INTO class_label (project_id, name, name_en, "
+                    "synonyms_json, color, order_index, created_at) "
+                    "VALUES (?, ?, ?, '[]', ?, ?, ?)",
+                    (project_id, name, name_en, color, next_order, ts),
+                )
+                next_order += 1
+                row = {
+                    "id": int(cur.lastrowid), "name": name,
+                    "name_en": name_en, "synonyms": [], "color": color,
+                }
+                classes.append(row)
+                created += 1
+            class_rows[name] = int(row["id"])
+            if not primary_name:
+                primary_id = int(row["id"])
+                primary_name = name
+        if not primary_name and classes:
+            primary_id = int(classes[0]["id"])
+            primary_name = str(classes[0]["name"])
+    if created:
+        needs_normalize = True
+    return class_rows, primary_id, primary_name, needs_normalize
+
+
 def normalize_class_colors(project_id: str) -> int:
     """修复重复/缺失的类别颜色，返回修改条数。
 
@@ -329,6 +420,19 @@ def upsert_images(project_id: str, refs: Iterable[Any]) -> int:
 
 def get_image(image_id: int) -> dict[str, Any] | None:
     return db.row_to_dict(db.query_one("SELECT * FROM image WHERE id = ?", (image_id,)))
+
+
+def image_rel_abs(project_id: str) -> dict[str, str]:
+    """项目的 rel_path -> abs_path 映射。
+
+    新增图片目录时需要判断「这张文件是不是已经以别的 rel_path 入库」：
+    同一个文件既可能在项目根下被索引，也可能通过额外来源目录再次被扫到。
+    没有这份映射就会插入重复图片（标注也会被拆成两份）。
+    """
+    rows = db.query_all(
+        "SELECT rel_path, abs_path FROM image WHERE project_id = ?", (project_id,)
+    )
+    return {str(r["rel_path"]): str(r["abs_path"]) for r in rows}
 
 
 def list_images(
@@ -702,25 +806,40 @@ def _norm_polygon(points: Sequence[Sequence[float]] | None) -> tuple:
     )
 
 
-def annotations_fingerprint(image_id: int) -> str:
+def annotations_fingerprint(
+    image_id: int,
+    annotations: Sequence[dict[str, Any]] | None = None,
+) -> str:
     """当前标注内容的指纹，用于乐观并发控制。
 
     为什么不用 annotation.version：整图替换会 soft-delete 再插入新行，新行
     version 恒为 1；用「最大 version」做乐观锁在并发写入时几乎永远相等，
     等于没有锁。指纹包含 id/几何/类别/mask 下标/分数/来源，任何一方改写都会变。
+
+    调用方已经拿到 ``list_annotations`` 时可直接传入，避免同一次读请求
+    对 annotation 表做第二遍查询。
     """
-    rows = db.query_all(
-        "SELECT id, class_id, bbox_x1, bbox_y1, bbox_x2, bbox_y2, polygon_json, "
-        "mask_index, score, source FROM annotation "
-        "WHERE image_id = ? AND deleted_at IS NULL ORDER BY id",
-        (image_id,),
-    )
+    if annotations is None:
+        rows: Sequence[Any] = db.query_all(
+            "SELECT id, class_id, bbox_x1, bbox_y1, bbox_x2, bbox_y2, polygon_json, "
+            "mask_index, score, source FROM annotation "
+            "WHERE image_id = ? AND deleted_at IS NULL ORDER BY id",
+            (image_id,),
+        )
+    else:
+        rows = annotations
     payload = []
     for r in rows:
-        try:
-            polygon = json.loads(r["polygon_json"] or "[]")
-        except (TypeError, json.JSONDecodeError):
+        raw_polygon = r["polygon_json"]
+        if isinstance(raw_polygon, str):
+            try:
+                polygon = json.loads(raw_polygon or "[]")
+            except (TypeError, json.JSONDecodeError):
+                polygon = []
+        elif raw_polygon is None:
             polygon = []
+        else:
+            polygon = raw_polygon
         payload.append([
             int(r["id"]), int(r["class_id"]),
             *[round(float(r[k]), 3) for k in
@@ -764,6 +883,38 @@ def annotations_equal(image_id: int, items: Sequence[dict[str, Any]]) -> bool:
     return sorted(sig_existing(a) for a in existing) == sorted(
         sig_item(it) for it in items
     )
+
+
+def persist_auto_annotations(
+    image_id: int,
+    class_ids: Sequence[int],
+    items: Sequence[dict[str, Any]],
+    *,
+    status: str,
+) -> int:
+    """在一个写事务里完成 worker 结果的「清旧 auto + 插新 + 改图状态」。
+
+    与逐条 ``add_annotation`` 相比少了 N 次连接/提交；保留人工标注
+    （``source != 'auto'``）与既有覆盖语义。调用方应持有该图
+    ``locked_image`` 锁，避免与人工保存/其他 worker 结果交错。
+    """
+    cids = sorted({int(c) for c in class_ids})
+    ts = db.now()
+    with db.transaction(immediate=True) as conn:
+        if cids:
+            marks = ",".join("?" for _ in cids)
+            conn.execute(
+                f"UPDATE annotation SET deleted_at = ?, updated_at = ? "
+                f"WHERE image_id = ? AND class_id IN ({marks}) "
+                f"AND source = 'auto' AND deleted_at IS NULL",
+                [ts, ts, image_id, *cids],
+            )
+        for it in items:
+            _insert_annotation_row(conn, image_id, it, ts)
+        conn.execute(
+            "UPDATE image SET status = ? WHERE id = ?", (status, image_id),
+        )
+    return len(items)
 
 
 def replace_annotations(image_id: int, items: Sequence[dict[str, Any]]) -> int:
@@ -1038,6 +1189,9 @@ def task_timing(task_id: str) -> dict[str, Any] | None:
     totals: list[float] = []
     stages = {key: 0.0 for key in _TIMING_STAGE_KEYS}
     encode_calls = encode_hits = grounding_calls = 0
+    text_calls = text_hits = 0
+    decode_prefetched = 0
+    decode_wait_total = serialize_wait_total = pipeline_overlap_total = 0.0
     missing = 0
 
     for row in rows:
@@ -1071,7 +1225,14 @@ def task_timing(task_id: str) -> dict[str, Any] | None:
             stages["decode_s"] += float(timings.get("decode_s", 0.0) or 0.0)
         encode_calls += int(timings.get("encode_calls") or 0)
         encode_hits += int(timings.get("encode_hits") or 0)
+        text_calls += int(timings.get("text_calls") or 0)
+        text_hits += int(timings.get("text_hits") or 0)
         grounding_calls += int(timings.get("grounding_calls") or 0)
+        if timings.get("decode_prefetched"):
+            decode_prefetched += 1
+        decode_wait_total += float(timings.get("decode_wait_s") or 0.0)
+        serialize_wait_total += float(timings.get("serialize_wait_s") or 0.0)
+        pipeline_overlap_total += float(timings.get("pipeline_overlap_s") or 0.0)
 
     images = len(totals)
     total_images = int(task.get("total") or 0) or images
@@ -1096,27 +1257,54 @@ def task_timing(task_id: str) -> dict[str, Any] | None:
         if residual > 0:
             stage_share["other_s"] = round(residual / measured_s, 4)
 
+    engine_per_image = (
+        round(engine_s / images, 4) if engine_s is not None and images else None
+    )
+    wall_per_image = (
+        round(wall_s / total_images, 4)
+        if wall_s is not None and total_images else None
+    )
+    overhead_per_image = None
+    if wall_per_image is not None and engine_per_image is not None:
+        decode_per_image = (
+            stage_values.get("decode_s", 0.0) / images if images else 0.0
+        )
+        overhead_per_image = round(
+            max(0.0, wall_per_image - engine_per_image - decode_per_image), 4,
+        )
+
     return {
         "images": images,
         "missing": missing,
         "engine_s": engine_s,
-        "engine_per_image_s": (
-            round(engine_s / images, 4) if engine_s is not None and images else None
-        ),
+        "engine_per_image_s": engine_per_image,
         "p50_s": _percentile(totals, 0.5),
         "p90_s": _percentile(totals, 0.9),
         "wall_s": wall_s,
-        "wall_per_image_s": (
-            round(wall_s / total_images, 4)
-            if wall_s is not None and total_images else None
-        ),
+        "wall_per_image_s": wall_per_image,
+        "overhead_per_image_s": overhead_per_image,
         "stages": stage_values,
         "stage_share": stage_share,
         "encode_cache_hit_rate": (
             round(encode_hits / encode_calls, 4) if encode_calls else None
         ),
+        "text_cache_hit_rate": (
+            round(text_hits / text_calls, 4) if text_calls else None
+        ),
         "grounding_calls_per_image": (
             round(grounding_calls / images, 4) if images else None
+        ),
+        "decode_prefetched_rate": (
+            round(decode_prefetched / images, 4) if images else None
+        ),
+        "decode_wait_s": round(decode_wait_total, 4),
+        "serialize_wait_s": round(serialize_wait_total, 4),
+        "serialize_wait_per_image_s": (
+            round(serialize_wait_total / images, 4) if images else None
+        ),
+        "pipeline_overlap_s": round(pipeline_overlap_total, 4),
+        "pipeline_overlap_per_image_s": (
+            round(pipeline_overlap_total / images, 4) if images else None
         ),
     }
 
@@ -1247,7 +1435,10 @@ def claim_job(worker_id: str, lease_seconds: int = 900,
                    JOIN task t ON t.id = j.task_id
                   WHERE j.state = 'queued' AND t.state IN ('pending', 'running')
                     AND (? <= 0 OR j.attempts < ?)
-                  ORDER BY j.id
+                  -- 按图片优先：同一张图在不同任务里的 job 连续被认领，
+                  -- 后一个 job 可以直接命中前一个 job 留下的 backbone 编码。
+                  -- 单任务时 image_id 顺序与原来的 job.id 顺序一致，行为不变。
+                  ORDER BY j.image_id, j.id
                   LIMIT 1
              )
             RETURNING id, task_id, image_id, payload_json, attempts
@@ -1283,11 +1474,94 @@ def heartbeat_job(job_id: int, lease_seconds: int = 900) -> None:
               "id = ? AND state = 'running'", (job_id,))
 
 
+def release_job(job_id: int, worker_id: str = "") -> bool:
+    """把尚未开始执行的预认领 job 退回队列（claim-ahead 取消/优雅停止用）。
+
+    只允许退回 ``running`` 且属于该 worker 的作业；attempts 减回 1，避免
+    预认领被算作一次失败尝试。重复调用/状态不符直接返回 False。
+    """
+    with db.transaction(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT state, worker_id FROM job WHERE id = ?", (int(job_id),),
+        ).fetchone()
+        if row is None or row["state"] != "running":
+            return False
+        if worker_id and row["worker_id"] and row["worker_id"] != worker_id:
+            return False
+        cur = conn.execute(
+            "UPDATE job SET state = 'queued', worker_id = '', lease_until = NULL, "
+            "attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, "
+            "updated_at = ? WHERE id = ? AND state = 'running'",
+            (db.now(), int(job_id)),
+        )
+        return cur.rowcount > 0
+
+
 def complete_job(job_id: int, result: dict, state: str = "done", error: str = "") -> None:
     db.update("job", {
         "state": state, "result_json": json.dumps(result, ensure_ascii=False),
         "error": error, "lease_until": None, "updated_at": db.now(),
     }, "id = ?", (job_id,))
+
+
+def complete_job_and_advance(
+    job_id: int, task_id: str, result: dict, state: str = "done", error: str = "",
+) -> dict[str, Any]:
+    """同一个事务里完成 job 并推进 task 进度/收尾。
+
+    返回 ``{"progress": {...}, "finished": bool, "task_state": str}``。
+    事件、VLM 复核、对比同步等副作用由调用方在事务提交后做，避免长事务里
+    跑其它服务逻辑。
+    """
+    ts = db.now()
+    payload = json.dumps(result, ensure_ascii=False)
+    with db.transaction(immediate=True) as conn:
+        conn.execute(
+            "UPDATE job SET state = ?, result_json = ?, error = ?, "
+            "lease_until = NULL, updated_at = ? WHERE id = ?",
+            (state, payload, error, ts, int(job_id)),
+        )
+        row = conn.execute(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END) AS done, "
+            "SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END) AS failed, "
+            "SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END) AS running "
+            "FROM job WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        progress = {
+            "total": int((row["total"] if row else 0) or 0),
+            "done": int((row["done"] if row else 0) or 0),
+            "failed": int((row["failed"] if row else 0) or 0),
+            "running": int((row["running"] if row else 0) or 0),
+        }
+        task_row = conn.execute(
+            "SELECT state FROM task WHERE id = ?", (task_id,),
+        ).fetchone()
+        task_state = str(task_row["state"]) if task_row else ""
+        finished = bool(
+            task_state in ("pending", "running")
+            and progress["total"]
+            and progress["done"] + progress["failed"] >= progress["total"]
+        )
+        if finished:
+            new_state = "done" if progress["failed"] == 0 else "partial"
+            conn.execute(
+                "UPDATE task SET done = ?, failed = ?, state = ?, finished_at = ? "
+                "WHERE id = ?",
+                (progress["done"], progress["failed"], new_state, ts, task_id),
+            )
+            task_state = new_state
+        elif task_row is not None:
+            conn.execute(
+                "UPDATE task SET done = ?, failed = ? WHERE id = ?",
+                (progress["done"], progress["failed"], task_id),
+            )
+    return {
+        "progress": progress,
+        "finished": finished,
+        "task_state": task_state,
+    }
 
 
 def jobs_for_task(task_id: str, state: str | None = None) -> list[dict[str, Any]]:

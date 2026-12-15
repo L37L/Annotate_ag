@@ -148,7 +148,7 @@ function GridCell({
   // 悬停 400ms 后再预取原图：用户点开前图片已经在下载/解码，
   // 快速划过整屏时又不会把带宽和 LRU 缓存冲掉（原图 2~10MB，隧道下很贵）。
   const prefetchTimer = useRef<number | null>(null)
-  const prefetchUrl = api.imageFileUrl(image.id)
+  const prefetchUrl = api.displayUrl(image.id)
   const cancelPrefetch = () => {
     if (prefetchTimer.current != null) {
       window.clearTimeout(prefetchTimer.current)

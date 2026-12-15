@@ -48,12 +48,15 @@ def _make_adapter():
     calls: dict = {}
 
     adapter.load = lambda: None
-    adapter.encode = lambda image, cache_key=None: state
+    adapter.encode = lambda image, cache_key=None, cache_pool="interactive": state
     adapter._autocast = lambda: contextlib.nullcontext()
 
-    def fake_encode_text(state_, text):
+    def fake_encode_text(state_, text, timings=None):
         calls["text"] = text
         state_["backbone_out"]["language_features"] = text
+        if timings is not None:
+            timings["text_calls"] = int(timings.get("text_calls", 0)) + 1
+            timings["text_hits"] = 0
 
     def fake_grounding(state_, threshold):
         calls["grounding"] = threshold
@@ -95,7 +98,7 @@ def test_annotate_with_boxes_encodes_text_once():
 def test_annotate_with_boxes_without_text_uses_visual_prompt():
     adapter, _state, calls = _make_adapter()
     adapter._append_boxes_bulk = lambda boxes, state_, **_: None
-    adapter._ensure_visual_text = lambda state_: calls.update(visual=True)
+    adapter._ensure_visual_text = lambda state_, timings=None: calls.update(visual=True)
     image = Image.new("RGB", (10, 10))
     assert adapter.annotate_with_boxes(
         image, boxes=[(0.5, 0.5, 0.2, 0.2, True)],

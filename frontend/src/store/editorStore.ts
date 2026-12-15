@@ -6,11 +6,39 @@ import { nextUid } from '../utils/format'
 
 export type ToolMode = 'select' | 'box' | 'polygon' | 'point' | 'prompt_box'
 
+/** 切图时可以先传的最小底图信息（复核队列项也够用）。 */
+export type ImageHint = Pick<ImageRow, 'id' | 'rel_path' | 'width' | 'height'>
+  & Partial<ImageRow>
+
 /** 撤销栈深度上限。标注一张图的操作量不大，50 步足够且不会吃内存。 */
 const HISTORY_LIMIT = 50
 
-/** 防止快速切图时旧图的 annotations 响应覆盖新图。 */
+/** 防止快速切图时旧图的 annotations/masks 响应覆盖新图。 */
 let loadToken = 0
+
+/** 最近的 mask 响应缓存（按 imageId+fingerprint），切回前几张图少一次请求。 */
+const MASK_CACHE_LIMIT = 3
+const maskResponseCache = new Map<string, Record<string, Rle>>()
+
+function cacheMaskResponse(key: string, masks: Record<string, Rle>): void {
+  maskResponseCache.delete(key)
+  maskResponseCache.set(key, masks)
+  while (maskResponseCache.size > MASK_CACHE_LIMIT) {
+    const oldest = maskResponseCache.keys().next().value
+    if (oldest === undefined) break
+    maskResponseCache.delete(oldest)
+  }
+}
+
+/** `/masks` 的绝对下标 map → 稀疏数组；AnnotationCanvas 按原下标取。 */
+function sparseMasks(map: Record<string, Rle>): (Rle | undefined)[] {
+  const arr: (Rle | undefined)[] = []
+  for (const [rawIndex, rle] of Object.entries(map)) {
+    const idx = Number(rawIndex)
+    if (Number.isInteger(idx) && idx >= 0) arr[idx] = rle
+  }
+  return arr
+}
 
 interface EditorState {
   projectId: string | null
@@ -18,7 +46,8 @@ interface EditorState {
   image: ImageRow | null
   classes: ClassLabel[]
   annotations: EditAnnotation[]
-  masks: Rle[]
+  /** 稀疏数组：只加载当前标注引用的 mask，未加载/无 mask 的下标可能是 undefined */
+  masks: (Rle | undefined)[]
   /** 打开图片时的标注内容指纹，保存时带回做并发校验 */
   fingerprint: string
 
@@ -29,6 +58,8 @@ interface EditorState {
   activeClassId: number | null
 
   loading: boolean
+  /** 元数据已加载，正在补拉 mask（不阻塞选框/轮廓显示与编辑） */
+  masksLoading: boolean
   saving: boolean
   dirty: boolean
   error: string
@@ -48,7 +79,7 @@ interface EditorState {
    * 下载/显示新图），再等 annotations 返回；不传时保持旧行为（等接口回来
    * 才换图，供保存后 reload 使用）。
    */
-  loadImage: (imageId: number, imageRow?: ImageRow) => Promise<void>
+  loadImage: (imageId: number, imageRow?: ImageHint) => Promise<void>
   reload: () => Promise<void>
   setClasses: (classes: ClassLabel[]) => void
 
@@ -114,6 +145,7 @@ export const useEditor = create<EditorState>((set, get) => ({
   tool: 'select',
   activeClassId: null,
   loading: false,
+  masksLoading: false,
   saving: false,
   dirty: false,
   error: '',
@@ -137,15 +169,16 @@ export const useEditor = create<EditorState>((set, get) => ({
 
   loadImage: async (imageId, imageRow) => {
     const token = ++loadToken
-    // 图库已知这张图的尺寸/路径：先把底图切过去，画布不必等 annotations
-    // 接口返回才开始下载/解码。旧标注同时清空，避免叠在新图上。
+    // 图库已知这张图的尺寸/路径：先把底图切过去，画布不必等接口返回
+    // 才开始下载/解码。旧标注同时清空，避免叠在新图上。
     set({
       loading: true,
+      masksLoading: false,
       error: '',
       ...(imageRow
         ? {
             imageId,
-            image: imageRow,
+            image: imageRow as ImageRow,
             annotations: [],
             masks: [],
             selected: [],
@@ -156,15 +189,24 @@ export const useEditor = create<EditorState>((set, get) => ({
           }
         : {}),
     })
+    // 元数据与 mask 并行请求：mask 响应体积大但互不依赖，不必等元数据
+    // 回来才开始下一趟往返。结果先包成不 reject 的 Promise，避免元数据
+    // 失败时留下 unhandledrejection。
+    const masksTask = api.getMasks(imageId).then(
+      (res) => ({ ok: true as const, res }),
+      (err) => ({ ok: false as const, err }),
+    )
     try {
-      const data = await api.getAnnotations(imageId)
-      // 快速切图/复核队列连续切换时，旧请求可能后返回；只接受最新一次
+      // 元数据（框/多边形/类别/指纹）先渲染：首帧不必等 RLE 的 JSON 解析
+      // 与前端解码。
+      const data = await api.getAnnotations(imageId, { masks: false })
       if (token !== loadToken) return
+      const fingerprint = data.fingerprint ?? ''
       set({
         imageId,
         image: data.image,
         classes: data.classes.length ? data.classes : get().classes,
-        masks: data.masks,
+        masks: [],
         annotations: data.annotations.map((a) => ({
           uid: nextUid('srv'),
           id: a.id,
@@ -180,7 +222,7 @@ export const useEditor = create<EditorState>((set, get) => ({
           version: a.version,
           dirty: false,
         })),
-        fingerprint: data.fingerprint ?? '',
+        fingerprint,
         selected: [],
         dirty: false,
         past: [],
@@ -190,9 +232,53 @@ export const useEditor = create<EditorState>((set, get) => ({
         activeClassId:
           get().activeClassId ?? (data.classes[0]?.id ?? null),
       })
+
+      const needsMasks = data.annotations.some((a) => a.mask_index >= 0)
+      if (!needsMasks) {
+        void masksTask
+        return
+      }
+      const cacheKey = `${imageId}:${fingerprint}`
+      const cached = maskResponseCache.get(cacheKey)
+      if (cached) {
+        maskResponseCache.delete(cacheKey)
+        maskResponseCache.set(cacheKey, cached)
+        set({ masks: sparseMasks(cached), masksLoading: false })
+        void masksTask
+        return
+      }
+      set({ masksLoading: true })
+      void (async () => {
+        try {
+          const result = await masksTask
+          if (token !== loadToken) return
+          if (get().imageId !== imageId) return
+          if (!result.ok) throw result.err
+          const res = result.res
+          if (res.fingerprint !== fingerprint) {
+            // 打开元数据之后标注又被改了（任务/另一个窗口）：不拿旧 mask 配新图。
+            // 用户还没改过就自动重载元数据；正在编辑则留给保存时的指纹冲突提示。
+            if (!get().dirty) {
+              void get().loadImage(imageId)
+            } else {
+              set({ masksLoading: false })
+            }
+            return
+          }
+          cacheMaskResponse(cacheKey, res.masks)
+          set({ masks: sparseMasks(res.masks), masksLoading: false })
+        } catch (err) {
+          if (token !== loadToken) return
+          // mask 失败不阻塞编辑/保存，保留框/轮廓显示；可 reload 重试
+          set({
+            masksLoading: false,
+            error: `mask 加载失败：${errorText(err)}`,
+          })
+        }
+      })()
     } catch (err) {
       if (token === loadToken) {
-        set({ loading: false, error: errorText(err) })
+        set({ loading: false, masksLoading: false, error: errorText(err) })
       }
     }
   },
@@ -364,7 +450,11 @@ export const useEditor = create<EditorState>((set, get) => ({
 
   save: async (reload = true) => {
     const { imageId, annotations, fingerprint } = get()
-    if (imageId == null) return false
+    if (imageId == null) {
+      // 调用方（保存按钮/离开页面）需要一条明确的失败原因，不能静默返回 false。
+      set({ error: '图片尚未加载完成，无法保存' })
+      return false
+    }
     set({ saving: true, error: '' })
     try {
       const r = await api.replaceAnnotations(imageId, {

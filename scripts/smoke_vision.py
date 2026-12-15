@@ -1,7 +1,7 @@
 """本地视觉服务（方案 D）验收脚本。
 
 前置：`./scripts/start_vision.sh` 已启动（默认 :9102）。
-首次 VLM 请求会加载 Qwen3-VL-4B（约 30~60 秒），之后常驻。
+服务启动后会在后台预加载 VLM（本地 SSD 副本优先），空闲后会自动卸载并在下次请求时重载。
 
 用法：
     /home/ddc/miniconda3/envs/drop/bin/python scripts/smoke_vision.py
@@ -65,7 +65,7 @@ def main() -> int:
           f"top={top}")
     print("     " + json.dumps(r.get("scores"), ensure_ascii=False))
 
-    print("\n[3] VLM 命名（首次会加载模型）")
+    print("\n[3] VLM 命名（空闲卸载后首次会重载模型）")
     r = c.post(f"{args.api}/name_crop", json={
         "image_path": image, "box": box,
         "candidates": [args.class_name_en, "boat", "sky", "ground"],

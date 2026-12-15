@@ -1,31 +1,101 @@
-"""图片列表、原图/缩略图服务、拼图。"""
+"""图片列表、原图/缩略图/显示图服务、拼图。"""
 
 from __future__ import annotations
 
 import logging
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from ..services import repository as repo
 from ..services import storage
+from .http import gzip_json_response
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+_IMAGE_CACHE_CONTROL = "public, max-age=604800"
+
+
+class _ByteLRU:
+    """按总字节数限制的字节缓存（有序字典，线程安全）。
+
+    缩略图/显示图已经落盘，但盘在 FUSE 上，每次请求仍要读盘并走网络；
+    正在浏览的图会反复访问，放进内存可把服务端耗时压到亚毫秒级。
+    """
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = int(max_bytes)
+        self._data: OrderedDict[tuple, bytes] = OrderedDict()
+        self._size = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple) -> bytes | None:
+        with self._lock:
+            value = self._data.get(key)
+            if value is not None:
+                self._data.move_to_end(key)
+            return value
+
+    def put(self, key: tuple, value: bytes) -> None:
+        with self._lock:
+            old = self._data.pop(key, None)
+            if old is not None:
+                self._size -= len(old)
+            self._data[key] = value
+            self._size += len(value)
+            while self._size > self.max_bytes and self._data:
+                _, dropped = self._data.popitem(last=False)
+                self._size -= len(dropped)
+
+
+_THUMB_CACHE = _ByteLRU(32 * 1024 * 1024)
+_DISPLAY_CACHE = _ByteLRU(64 * 1024 * 1024)
+
+
+def _served_image(
+    request: Request,
+    path: Path,
+    media_type: str,
+    cache: _ByteLRU,
+    *,
+    label: str,
+) -> Response:
+    """从内存 LRU/磁盘返回派生图，带 ETag 与一周浏览器缓存。"""
+    try:
+        st = path.stat()
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail=f"{label}不存在") from exc
+    etag = f'"{path.stem}-{st.st_mtime_ns}-{st.st_size}"'
+    headers = {"Cache-Control": _IMAGE_CACHE_CONTROL, "ETag": etag}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    data = cache.get(key)
+    if data is None:
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail=f"{label}读取失败") from exc
+        cache.put(key, data)
+    return Response(content=data, media_type=media_type, headers=headers)
 
 
 @router.get("/projects/{project_id}/images")
 def list_images(
     project_id: str,
+    request: Request,
     status: str | None = None,
     split: str | None = None,
     search: str | None = None,
     cursor: int = 0,
     limit: int = Query(200, ge=1, le=1000),
     warmup: bool = True,
-) -> dict:
+):
     """游标分页列出图片。
 
     用 id > cursor 而不是 OFFSET：10 万张图时 OFFSET 会越翻越慢。
@@ -39,6 +109,8 @@ def list_images(
         cursor=cursor, limit=limit,
     )
     next_cursor = rows[-1]["id"] if len(rows) == limit else None
+    status_counts = repo.image_status_counts(project_id)
+    total = sum(int(v) for v in status_counts.values())
 
     # 标注数量：一次批量查，避免每张图一条 SQL
     counts = repo.annotation_counts([r["id"] for r in rows])
@@ -57,12 +129,12 @@ def list_images(
         except Exception as exc:  # noqa: BLE001 - 预热失败不影响列表
             logger.debug("缩略图预热启动失败: %s", exc)
 
-    return {
+    return gzip_json_response(request, {
         "images": rows,
         "next_cursor": next_cursor,
-        "total": repo.count_images(project_id),
-        "counts": repo.image_status_counts(project_id),
-    }
+        "total": total,
+        "counts": status_counts,
+    })
 
 
 @router.get("/images/{image_id}")
@@ -75,7 +147,7 @@ def get_image(image_id: int) -> dict:
 
 @router.get("/images/{image_id}/file")
 def image_file(image_id: int):
-    """原图。前端画布用它作为底图。"""
+    """原图（下载/导出等兼容入口）；画布显示请用 ``/display``。"""
     img = repo.get_image(image_id)
     if img is None:
         raise HTTPException(status_code=404, detail="图片不存在")
@@ -86,8 +158,30 @@ def image_file(image_id: int):
     return FileResponse(path, headers={"Cache-Control": "public, max-age=604800"})
 
 
+@router.get("/images/{image_id}/display")
+def image_display(image_id: int, request: Request, force: bool = False):
+    """画布显示用 WebP（约 100KB，首次生成后缓存到 data/display）。
+
+    前端画布/对比页/预取都用它，而不是 2~10MB 的原图；标注坐标仍按数据库
+    里保存的原图宽高换算，EXIF 方向与导出保持一致。
+    """
+    img = repo.get_image(image_id)
+    if img is None:
+        raise HTTPException(status_code=404, detail="图片不存在")
+    src = Path(img["abs_path"])
+    if not src.exists():
+        raise HTTPException(status_code=410, detail=f"原图已不存在：{src}")
+    try:
+        display = storage.ensure_display(image_id, src, force=force)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("显示图生成失败 image_id=%s: %s", image_id, exc)
+        raise HTTPException(status_code=500, detail=f"显示图生成失败: {exc}") from exc
+    return _served_image(request, display, "image/webp", _DISPLAY_CACHE,
+                         label="显示图")
+
+
 @router.get("/images/{image_id}/thumbnail")
-def image_thumbnail(image_id: int, force: bool = False):
+def image_thumbnail(image_id: int, request: Request, force: bool = False):
     """网格缩略图。首次访问时生成并落盘，后续直接复用。"""
     img = repo.get_image(image_id)
     if img is None:
@@ -106,8 +200,8 @@ def image_thumbnail(image_id: int, force: bool = False):
     if not img.get("thumb_path"):
         repo.set_image_thumbnail(image_id, str(thumb))
 
-    return FileResponse(thumb, media_type="image/webp",
-                        headers={"Cache-Control": "public, max-age=604800"})
+    return _served_image(request, thumb, "image/webp", _THUMB_CACHE,
+                         label="缩略图")
 
 
 class ThumbnailBatchIn(BaseModel):

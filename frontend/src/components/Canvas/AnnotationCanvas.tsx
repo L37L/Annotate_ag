@@ -18,7 +18,8 @@ import {
   loadImage,
   peekCachedImage,
 } from '../../utils/imageCache'
-import { maskToCanvas, type MaskCanvas } from '../../utils/rle'
+import { getMaskCanvas, maskArrayNamespace } from '../../utils/maskCache'
+import type { MaskCanvas } from '../../utils/rle'
 import BoxShape from './BoxShape'
 import LegendName from './LegendName'
 import PolygonShape from './PolygonShape'
@@ -163,65 +164,124 @@ function boundsOf(points: number[][]): [number, number, number, number] {
   return Number.isFinite(x1) ? [x1, y1, x2, y2] : [0, 0, 0, 0]
 }
 
-/** 把每条的 mask 合成为一张离屏 canvas，供 Konva 作为图像绘制。 */
+/**
+ * 把每条的 mask 合成为一张离屏 canvas，供 Konva 作为图像绘制。
+ *
+ * 解码在 Worker（见 utils/maskCache）完成，结果按 key 走全局 LRU；新结果异步
+ * 分批合入 state。选框/多边形不依赖它，因此接口返回后先画框、mask 随后补齐，
+ * 换图/编辑时旧请求结果会被取消或忽略。
+ */
 function useMaskCanvases(
-  masks: Rle[],
+  masks: (Rle | undefined)[],
   annotations: EditAnnotation[],
   colorOf: (classId: number) => string,
+  namespace: string,
 ): (MaskCanvas & { uid: string })[] {
   const [rendered, setRendered] = useState<(MaskCanvas & { uid: string })[]>([])
-  // mask 解码 + 建 canvas 是最贵的一步：2K 图单条整图 canvas 就 ~8MB ImageData。
-  // 现在 maskToCanvas 只分配外接框大小，并按 (maskIndex, color) 复用：
-  // 新增/删除一条标注时不必把所有 mask 重新分配一遍。
   const cacheRef = useRef<Map<string, MaskCanvas>>(new Map())
-  const masksRef = useRef<Rle[] | null>(null)
 
   // 只有 mask 内容或颜色真正变化时才重算。
   // 注意**不要**把 bbox 放进 key：拖动/缩放框、拖动多边形顶点都会改变 bbox，
-  // 但 mask 本身没变。之前每次 mousemove 都重新解码全图所有 mask。
+  // 但 mask 本身没变。
   const key = useMemo(
     () => JSON.stringify(annotations.map((a) => [a.uid, a.maskIndex, a.classId])),
     [annotations],
   )
 
   useEffect(() => {
-    // 换图时 masks 数组是新的：旧缓存里的 canvas 属于上一张图，必须清掉，
-    // 否则 maskIndex 会撞车，新图会显示旧图的 mask。
-    if (masksRef.current !== masks) {
-      cacheRef.current.clear()
-      masksRef.current = masks
-    }
+    let cancelled = false
+    let frame: number | null = null
     const cache = cacheRef.current
     const alive = new Set<string>()
-    const out: (MaskCanvas & { uid: string })[] = []
+    const jobs: {
+      uid: string
+      cacheKey: string
+      rle: Rle
+      color: string
+    }[] = []
 
     for (const a of annotations) {
       if (a.maskIndex < 0 || a.maskIndex >= masks.length) continue
-      const cacheKey = `${a.maskIndex}|${colorOf(a.classId)}`
+      const rle = masks[a.maskIndex]
+      if (!rle) continue
+      const color = colorOf(a.classId)
+      const cacheKey = `${namespace}|${a.maskIndex}|${color}|0.38`
       alive.add(cacheKey)
-      let canvas = cache.get(cacheKey)
-      if (!canvas) {
-        try {
-          canvas = maskToCanvas(masks[a.maskIndex], colorOf(a.classId))
-          cache.set(cacheKey, canvas)
-        } catch {
-          // 单条 mask 渲染失败不该让整张图画不出来
-          continue
-        }
-      }
-      out.push({ ...canvas, uid: a.uid })
+      jobs.push({ uid: a.uid, cacheKey, rle, color })
     }
-
-    // 丢弃已经不再引用的 canvas，避免内存随编辑操作持续增长
     for (const k of cache.keys()) {
       if (!alive.has(k)) cache.delete(k)
     }
-    setRendered(out)
-    // colorOf 通过闭包读取，故意只依赖 key / masks 触发重算
+
+    const flush = () => {
+      if (cancelled) return
+      const out: (MaskCanvas & { uid: string })[] = []
+      for (const job of jobs) {
+        const canvas = cache.get(job.cacheKey)
+        if (canvas) out.push({ ...canvas, uid: job.uid })
+      }
+      setRendered(out)
+    }
+    const scheduleFlush = () => {
+      if (cancelled || frame != null) return
+      frame = window.requestAnimationFrame(() => {
+        frame = null
+        flush()
+      })
+    }
+
+    // 已有的（同 namespace 的）结果可以先显示；换图时 alive 已清理旧缓存，会立即清空。
+    flush()
+    for (const job of jobs) {
+      if (cache.has(job.cacheKey)) continue
+      void getMaskCanvas(job.cacheKey, job.rle, job.color, 0.38).then((canvas) => {
+        if (cancelled || !canvas || canvas.width <= 0) return
+        // 条目可能在等待期间被新 effect 清掉；只恢复仍存活的 key
+        if (!alive.has(job.cacheKey)) return
+        cache.set(job.cacheKey, canvas)
+        scheduleFlush()
+      })
+    }
+    return () => {
+      cancelled = true
+      if (frame != null) window.cancelAnimationFrame(frame)
+    }
+    // colorOf 通过闭包读取，故意只依赖 key / masks / namespace 触发重算
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, masks])
+  }, [key, masks, namespace])
 
   return rendered
+}
+
+/** SAM 辅助预览的 mask：与主 mask 共用 Worker 解码/缓存。 */
+function useSamMaskCanvases(samResult: SamResult | null): (MaskCanvas | null)[] {
+  const [canvases, setCanvases] = useState<(MaskCanvas | null)[]>([])
+  useEffect(() => {
+    if (!samResult) {
+      setCanvases([])
+      return
+    }
+    let cancelled = false
+    const namespace = maskArrayNamespace(samResult.masks)
+    const out: (MaskCanvas | null)[] = samResult.detections.map(() => null)
+    setCanvases(out.slice())
+    samResult.detections.forEach((det, i) => {
+      const local = det.mask_index - samResult.maskIndexBase
+      if (local < 0 || local >= samResult.masks.length) return
+      const cacheKey = `${namespace}|${local}|${SAM_COLOR}|0.38`
+      void getMaskCanvas(cacheKey, samResult.masks[local], SAM_COLOR, 0.38).then(
+        (canvas) => {
+          if (cancelled || !canvas) return
+          out[i] = canvas
+          setCanvases(out.slice())
+        },
+      )
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [samResult])
+  return canvases
 }
 
 export default function AnnotationCanvas({
@@ -241,6 +301,8 @@ export default function AnnotationCanvas({
   const image = useEditor((s) => s.image)
   const annotations = useEditor((s) => s.annotations)
   const masks = useEditor((s) => s.masks)
+  const imageId = useEditor((s) => s.imageId)
+  const fingerprint = useEditor((s) => s.fingerprint)
   const classes = useEditor((s) => s.classes)
   const selected = useEditor((s) => s.selected)
   const tool = useEditor((s) => s.tool)
@@ -259,7 +321,7 @@ export default function AnnotationCanvas({
   } = useEditor()
 
   const { img, status: imageStatus } = useHtmlImage(
-    image ? api.imageFileUrl(image.id) : null,
+    image ? api.displayUrl(image.id) : null,
   )
 
   const [scale, setScale] = useState(1)
@@ -337,21 +399,14 @@ export default function AnnotationCanvas({
     return items
   }, [annotations, classes, colorOf, showLegend])
 
-  const maskCanvases = useMaskCanvases(masks, annotations, colorOf)
-
+  const maskCanvases = useMaskCanvases(
+    masks,
+    annotations,
+    colorOf,
+    `editor:${imageId ?? 0}:${fingerprint}`,
+  )
   // SAM 预览 mask：返回的 mask 是本次新增的那一段，detection.mask_index 是绝对下标
-  const samCanvases = useMemo(() => {
-    if (!samResult) return []
-    return samResult.detections.map((det) => {
-      const local = det.mask_index - samResult.maskIndexBase
-      if (local < 0 || local >= samResult.masks.length) return null
-      try {
-        return maskToCanvas(samResult.masks[local], SAM_COLOR)
-      } catch {
-        return null
-      }
-    })
-  }, [samResult])
+  const samCanvases = useSamMaskCanvases(samResult)
 
   // ---- 适应窗口 ----
   const fit = useCallback(() => {
@@ -507,12 +562,24 @@ export default function AnnotationCanvas({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
-      // 正在输入框里打字时不要抢快捷键
-      if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return
       // 弹窗/拼图查看器打开时，画布快捷键让位
       if (document.querySelector('.modal-backdrop, .sheet-viewer')) return
+      const mod = e.ctrlKey || e.metaKey
+      // Ctrl+S 是全局保存：焦点停在类别下拉/输入框里时也必须生效。
+      // Ctrl+S 不会往输入框里写字符，提前处理不会影响正常打字。
+      if (mod && e.key.toLowerCase() === 's') {
+        if (!readOnly) {
+          e.preventDefault()
+          void useEditor.getState().save().then((ok) => {
+            if (ok) onSaved?.()
+          })
+        }
+        return
+      }
+      // 正在输入框里打字时不要抢其它快捷键
+      if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return
       // 只读预览也允许适应窗口；其它编辑快捷键在下面直接返回
-      if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if ((e.key === 'f' || e.key === 'F') && !mod && !e.altKey) {
         e.preventDefault()
         fit()
         return
@@ -526,13 +593,7 @@ export default function AnnotationCanvas({
         return
       }
 
-      const mod = e.ctrlKey || e.metaKey
-      if (mod && e.key.toLowerCase() === 's') {
-        e.preventDefault()
-        void useEditor.getState().save().then((ok) => {
-          if (ok) onSaved?.()
-        })
-      } else if (mod && e.key.toLowerCase() === 'z') {
+      if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault()
         if (e.shiftKey) redo()
         else undo()

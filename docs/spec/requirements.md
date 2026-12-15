@@ -1,6 +1,6 @@
 # Annotate_ag 需求文档
 
-> 版本：0.2.12（2026-12-11）
+> 版本：0.2.17（2026-12-15）
 > 一句话：用自然语言驱动 SAM3，完成图像检测/分割标注、复核与导出的视觉标注工作台。
 
 ---
@@ -61,7 +61,7 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | R15 | 3D 检测标注 | 点云 3D 框、跟踪、点级 mask（见调研文档） |
 | R16 | stuff/语义分割 | 道路、建筑、天空等非实例类 |
 | R17 | 应用层鉴权 | 当前只有反向代理 Basic Auth，无用户体系 |
-| R18 | 流式输出 | Agent 逐 token 推送；当前是同步返回 + 停止按钮 |
+| R18 | 流式输出 | 已由 R60 实现（2026-12-15）：Agent 逐 token / 事件 SSE 推送 + 停止按钮 |
 | R19 | 多机 worker | 当前支持多 worker 拉取，但部署/监控仍需完善 |
 
 ### 3.4 v0.2 新增：已有标签导入与对比
@@ -86,8 +86,8 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 
 | 编号 | 需求 | 说明 |
 |---|---|---|
-| R28 | 固定回归评测集 | 450 张四数据集（Cityscapes 150 / gqyyz 100 / yz_seg 100 / YZ检测 100）、8 个代表类，seed=42 抽样后清单固定；指标：实例召回/精确率@0.5、像素 micro IoU、零检出率、复核命中率/召回率、人工修正率 |
-| R29 | 纯 SAM3 基线 + Agent 候选 | 第一次跑纯 SAM3 固定基线（不经过 Agent），写入 `benchmarks/baseline.json`；之后每次改动走 Agent 多轮对话 + 计划确认的完整流程，结果与基线比较并记录到 `docs/spec/benchmarks.md` |
+| R28 | 固定回归评测集 | 2000 张五数据集（Cityscapes 400 / gqyyz 300 / yz_seg 300 / YZ检测 152 / LLVIP 848）、9 个代表类，seed=42 抽样后清单固定；指标：实例召回/精确率@0.5、像素 micro IoU、零检出率、复核命中率/召回率、人工修正率；清单变化时旧基线判为 `set-changed`，不参与回归判定 |
+| R29 | 纯 SAM3 基线 + Agent 候选 | 第一次跑纯 SAM3 固定基线（不经过 Agent），写入 `benchmarks/baseline.json`；之后每次改动走 Agent 多轮对话 + 计划确认的完整流程，结果与基线比较；每轮完整产物在 `data/benchmarks/<run_id>/`，汇总表和指标口径见 `docs/spec/benchmarks.md` |
 
 ### 3.7 Agent 体验（2026-12-03）
 
@@ -110,7 +110,7 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 
 | 编号 | 需求 | 说明 |
 |---|---|---|
-| R37 | 模型按需加载 | 默认不在 API 启动、打开 Agent 面板或聚焦输入框时预热 SAM3/VLM；只有真正调用 probe/视觉工具时才加载。纯文本问答不占额外显存；`agent.warmup_on_startup: true` 与 `POST /api/agent/warmup` 保留为显式提前加载入口 |
+| R37 | 模型按需加载 | 默认不在 API 启动、打开 Agent 面板或聚焦输入框时预热 SAM3；SAM3 只有真正调用 probe/视觉工具时才由 worker 加载。VLM 由独立视觉服务启动后在后台预加载（本地 SSD 权重优先，见 R62），空闲后自动卸载、下次请求重载；纯文本问答不触发 API 侧模型加载。`agent.warmup_on_startup: true` 与 `POST /api/agent/warmup` 保留为显式提前加载 SAM3 入口 |
 | R38 | 长会话滚动摘要 | 较早消息异步压缩成摘要，最近 `summary_keep_recent` 条保留原文，Mem0 继续存长期事实；按 user 消息边界切分，不拆开 tool_call/tool 结果；摘要注入系统提示词（项目上下文之后、Mem0 之前）。`list_messages` 返回最近 N 条而不是最旧 N 条。摘要失败保留旧摘要，`_trim_history` 仍作最后防线；可用 `agent.history.summary_enabled: false` 关闭 |
 | R39 | 慢请求可定位 | 所有 HTTP 响应带 `Server-Timing: app;dur=<ms>` 与 `X-Response-Time-ms`；超过 `app.slow_request_ms`（默认 800ms）记 warning。`scripts/perf_probe.py` 对比直连/Vite 代理/隧道，区分服务端处理与网络传输；`GET /projects/{id}/images` 支持 `warmup=0` 避免诊断触发缩略图预热 |
 
@@ -135,7 +135,7 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 
 | 编号 | 需求 | 说明 |
 |---|---|---|
-| R47 | 单图耗时可拆解、可比较 | `annotate_image` 记录 `decode/load/encode/text/grounding/postprocess/nms/preprocess/serialize` 各阶段耗时与 `grounding_calls`，随 `job.result_json` 落库；`GET /api/tasks/{id}/timing` 聚合引擎 s/图、墙钟 s/图、p50/p90、阶段占比、encoder 缓存命中率。回归评测把 `s/图` 写进报告与运行历史（旧 run 显示 `—`）。耗时指标只做报告，**不参与** improved/regression 状态判定；不改变任何检出结果 |
+| R47 | 单图耗时可拆解、可比较 | `annotate_image` 记录 `decode/load/encode/text/grounding/postprocess/nms/preprocess/serialize` 各阶段耗时与 `grounding_calls`，随 `job.result_json` 落库；`GET /api/tasks/{id}/timing` 聚合引擎 s/图、墙钟 s/图、p50/p90、阶段占比、encoder 缓存命中率。回归评测把 `s/图` 写进每轮报告（旧 run 显示 `—`）。耗时指标只做报告，**不参与** improved/regression 状态判定；不改变任何检出结果 |
 
 ### 3.13 逐类别推理参数（2026-12-11）
 
@@ -151,6 +151,36 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | R50 | 类别改名全项目同步、导出名可改 | `PATCH /api/projects/{project_id}/classes/{class_id}` 修改名称/英文名/颜色/同义词；同项目类别名唯一，旧名自动进入 `synonyms`，运行中 worker 的旧 `class_name` 仍归到同一类别；pending/running 任务的 `spec_json` 同步替换类别名。工作台图例双击可改名；导出 `ExportIn.class_names` 支持 class_id→输出名覆盖，只影响本次 `classes.txt`/`categories`/各类 writer，不改项目数据 |
 | R51 | 幂等 stale-running 回收 | `idempotency.begin()` 读到 `running` 且 `updated_at` 超过 `agent.confirm_stale_seconds`（默认 300s）时，在同一事务内删除并重新占坑；进程 kill -9/重启后同一确认卡片可在 5 分钟内恢复，正常 running 仍返回 409 |
 | R52 | 长期记忆的两个安全边界 | 模型调用失败（`out.error` 非空或失败前缀文案）的回合不写 Mem0；`delete_agent_memory` 删除前用当前项目的 `memory_user_id` 校验 `memory_id` 归属，A 项目不能删 B 项目记忆 |
+| R53 | 已有项目追加图片 + 离开编辑先保存 | `POST /api/projects/{id}/index` 可传项目根之外的目录：作为额外来源登记到 `project.settings.sources`，rel_path 用稳定别名前缀；root 内子目录以项目根为基准，重复扫描/全量扫描都不产生重复行；按 abs_path 去重。工作台「添加图片」提供目录浏览与扫描，扫描后刷新图库与计数。直接编辑模式下「完成编辑」「← 工作台」先保存再离开，保存失败留在原图并显示原因；Ctrl+S 即使焦点在类别下拉/输入框也触发保存 |
+
+### 3.15 项目内跨任务特征复用与墙钟优化（2026-12-14）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R54 | 同一项目中相邻 job 自动复用图片编码 | `claim_job` 按 `image_id, job.id` 排序，使同一张图在不同任务里的 job 连续执行；所有批量 job 带 `image_path#job` 缓存键并使用独立 `job_feature_cache`，换图时清空；交互式精修/probe 仍用 `feature_cache`，互不淘汰。只覆盖同时在队列中的任务，不持久化特征；`worker.job_feature_cache_size` 默认 12，设 0 关闭 |
+| R55 | 单图墙钟优化与可观测项 | 删除 job 完成后固定 2 秒等待，队列有任务时立即认领下一 job（空队列才等 `pull_idle_interval`）；同图后续 job 复用解码结果（`decode_cached`、`decode_s=0`）；SAM3 文本 embedding 按 prompt 缓存（`worker.text_cache_size` 默认 32，命中 clone 后写回），`timings` 记录 `text_calls/text_hits`；`GET /api/tasks/{id}/timing` 增加 `text_cache_hit_rate` 与 `overhead_per_image_s`。多任务交错时单任务墙钟可能变长，吞吐以聚合墙钟衡量 |
+
+### 3.16 结果异步上传、落库合并与解码/序列化流水线（2026-12-15）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R56 | worker 结果异步上传 | `JobPuller` 完成 job 后把结果放入有界队列（`worker.result_queue_size`，默认 4），由独立 `_ResultReporter` 线程 FIFO POST `/internal/result`；网络错误/5xx 按 `worker.result_retry_attempts`（默认 2）指数退避重试，`worker.result_retry_backoff` 默认 1.0s，每次重试前心跳续租；4xx 视为终态不重试。队列满时主循环背压阻塞。停止时等待队列排空（`worker.shutdown_drain_timeout` 默认 30s），超时后放弃，未完成 job 由租约回收；`/health` 的 `pull` 增加 `upload_failed/result_queue_depth/uploading_job_id/claim_ahead` |
+| R57 | `/internal/result` 落库合并 | 同图写锁（`locked_image`）内完成：mask 文件最多读一次、有新 mask 时只写一次；一个 immediate 事务内清掉任务的 auto 标注（保留人工标注）+ 批量插入检测 + 更新图片状态；`ensure_task_classes` 一次查询补齐缺失类别，仅新建/缺色时才 `normalize_class_colors`；`complete_job_and_advance` 在同一个事务内更新 job 结果与 task 进度/完成状态（不覆盖已取消任务），事件/VLM 复核/对比同步在提交后执行；`task_progress` 事件默认最小间隔 `tasks.progress_event_interval`（0.5s），`task_finished` 不节流。结果不变：未知类别仍归主类别并 warning |
+| R58 | 解码/序列化/GPU 流水线与 claim-ahead | worker 维护当前 job + 最多 1 个 lookahead job（`worker.claim_ahead` 默认 true）；停止时通过 `POST /internal/release`（`repo.release_job`，仅允许本 worker 的 running job，`attempts` 回退）退回未开始 job。后台心跳线程覆盖当前、lookahead 与上传中的 job。解码缓存改为小 LRU（`worker.decode_cache_size` 默认 2，含 stat 失效），lookahead 图片在当前图推理时后台预解码（`worker.decode_prefetch` 默认 true）；`serialize_detections` 在独立线程执行且不持 GPU 推理锁，与下一 job 推理重叠；序列化失败保留 raw detections 重试，仍失败才上报 job error。`timings` 增加 `decode_prefetched/decode_wait_s/serialize_wait_s/pipeline_overlap_s`，`GET /api/tasks/{id}/timing` 汇总 `decode_prefetched_rate/decode_wait_s/serialize_wait_*/pipeline_overlap_*`。流水线深度固定为 1、结果队列有界，内存不随任务量增长 |
+
+### 3.17 前端读取显示优化与 Agent SSE 流式输出（2026-12-15）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R59 | 前端标注读取/显示优化 | 后端 `GET /api/images/{id}/annotations?masks=0` 返回轻量元数据（默认仍返回全部 masks 兼容旧客户端）；新增 `GET /api/images/{id}/masks` 只返回被当前未删除标注引用的 mask，key 为磁盘绝对下标（不重映射、不改文件，过滤孤儿/已删引用），响应带同一 fingerprint。前端 `editorStore.loadImage` 先拉元数据立即渲染框/多边形/侧栏（`loading=false`），再异步拉稀疏 mask（`masksLoading`，缓存最近 3 张 imageId+fingerprint 响应；fingerprint 不一致且未编辑时自动重载；mask 失败不阻塞编辑/保存）。mask 解码移入 Web Worker（`utils/maskWorker.ts`，OffscreenCanvas→ImageBitmap，否则 RGBA buffer 回主线程），`utils/maskCache.ts` 提供单 Worker 请求队列与约 64MB LRU，key 含数据版本+下标+颜色+透明度；无 Worker/失败回退同步 `maskToCanvas`；AnnotationCanvas/SplitCanvas/SAM 预览共用，选框/轮廓先画、mask 异步补齐，换图取消旧结果。切图相邻图预取改为当前图加载后 `requestIdleCallback`（回退 120ms）；不改变 mask/polygon 双存与保存压缩语义 |
+| R60 | Agent 大模型 SSE 流式输出 | `OpenAICompatProvider.chat_stream` 用 `stream=True` 逐 chunk 累积正文并解析分片 `tool_calls`（id/name/arguments）、usage/finish_reason；`should_stop()` 为真时关闭流返回 `cancelled=True`；其他 provider 默认回退 `chat` 并一次性回调全文。`AgentLoop(on_event=...)` 推送 `assistant_start` / `delta` / `assistant_done` / `tool_start` / `tool_result`；流式取消不落库半截 assistant 消息。新增 `POST /api/agent/sessions/{id}/messages/stream` 与 `/confirm/stream`（`text/event-stream`，`Cache-Control: no-cache`、`X-Accel-Buffering: no`，帧 `event: <type>\ndata: <json>\n\n`，空闲 15s 发 `: ping` 心跳，最终 `done` payload 与同步接口一致、异常 `error`）；会话忙返回 409；confirm 保留 pending 原子认领与幂等键重放（已 done 重放只发一条 done SSE，线程完成前写幂等，断连仍落库）；`/cancel` 可在下一个 chunk 前停止生成。保留旧 `/messages`、`/confirm` JSON 端点。前端 `client.streamMessage/streamConfirm` 用 fetch+ReadableStream 解析 SSE；AgentPanel 用 rAF + 字符预算平滑逐字显示草稿（短回答保证 0.42~1.6s 最短展示，积压加速追平；assistant_done/tool_start 不再清空草稿），等草稿全部显示完再用落库消息原子替换，最终回答仍用 Markdown；SSE 期间不轮询，流断开后回退轮询兜底 |
+
+### 3.18 图像/图库加载加速与 VLM 冷启动优化（2026-12-15）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R61 | 前端图像与图库真实加速 | 新增 `GET /api/images/{id}/display`：按需生成并缓存 `data/display/<id>.webp`（默认 2560 长边、q82/method2；2048×1024 实测约 107KB vs 原图 2.3MB，源文件 mtime 更新时重建），画布/分栏/对比页/悬停与相邻图预取统一使用 `/display`；`/thumbnail` 与 `/display` 响应进 API 内存 LRU（32MB/64MB）+ ETag/304 + 一周浏览器缓存；`editorStore.loadImage` 并发请求 `annotations?masks=0` 与 `/masks`，元数据先渲染；复核页把队列项的 `width/height/thumb_path` 作为 hint 传给 `loadImage` 立即切底图与缩略图占位；图库页大小 300→500。后端：SQLite 只读连接按线程+库路径复用（FUSE 约 8.5ms/次连接→约 0.1ms/查询）；`gzip_json_response` 跳过 `jsonable_encoder` 直接序列化（保存不可序列化回退）；`list_images` 与 `list_review` 走 gzip JSON，其他大 JSON 由 `SelectiveGZipMiddleware` 压缩（只压 JSON，图片/文件/SSE 直通）；`list_images` 用状态计数求和省一次 count 查询；`annotations_fingerprint` 可复用已加载 annotations 免二次查询；缩略图预热批量默认 2000、按项目游标续跑，`/thumbnail` 与 `/display` 不再算前台 activity 阻塞预热；派生文件按路径锁串行并原子写入 |
+| R62 | VLM/embedding 加载不再被 FUSE 拖慢 | `config.resolve_local_model_dir` 优先使用 `vision.embedding.local_model` / `vision.vlm.local_model`（需含 `config.json` 与非空权重，否则回退 `vision.*.model`）；视觉服务启动完成 embedding 预加载后由后台线程预加载 VLM（`vision.vlm.warmup_on_startup` 默认 true），不阻塞 HTTP 服务就绪；`_ensure_vlm` 记录 `_VLM_LOADING/_VLM_LOAD_SECONDS`，`/health` 返回解析后的模型路径与加载状态；空闲卸载后再次请求从本地 SSD 重载；`VisionClient.verify` 接受 timeout，`review_task_vlm` 使用 `verify.vlm_review.timeout_seconds`（默认 300s） |
 
 ---
 
@@ -194,7 +224,9 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | 逐实例决策 | 采用新/保留原/两者都留/删原标注均落到正式标注；导出只含最终 active 标注 |
 | 完成对比 | 未处理差异按弹窗选择收尾（默认保留原）；候选行与候选 mask 被清理，差异记录和统计保留；回到工作台看到最终标注 |
 | 对比决策速度 | 单条决策 1 次请求；「本图全部采用新」100 条 <200ms（2026-11-25 实测 41ms） |
-| 回归评测 | `scripts/bench_regression.py` 能构建固定 450 张清单、跑纯 SAM3 基线、走 Agent 计划确认跑 8 类，并把 8 类指标 + 变更/状态写入 `docs/spec/benchmarks.md`；2026-11-26 首次 Agent 候选已跑通（状态 mixed） |
+| 流式输出 | Agent 文本回复逐段 SSE 增量到达（`delta`），工具阶段事件可见，停止按钮可中断生成，最终落库消息与 `done` 一致 |
+| 标注读取优化 | 打开带 mask 图片先出现框/轮廓再补 mask；`/masks` 过滤孤儿且保存后下标正确；Worker 解码与缓存生效、回退可用 |
+| 回归评测 | `scripts/bench_regression.py` 能构建固定 2000 张清单（含 LLVIP VOC GT）、跑纯 SAM3 基线、走 Agent 计划确认跑 9 类，并把 9 类指标 + 变更/状态写入 `data/benchmarks/<run_id>/`；2026-12-14 当前 Agent 全量跑通（`20261214-142004_agent`，状态 improved） |
 | 续跑与状态 | 中断后用 `--reuse-project --skip-existing` 续跑，任务按「类别 + 图片集」复用；状态含 improved/mixed/ok/regression，精确率降 ≥0.05、修正率升 ≥0.02 也视为 regression |
 | 人工修正率 | 按实例匹配 IoU≥0.5、完全正确≥0.9 估算 (补标+删除+微调)/(GT+误检)，作为人工成本上限 |
 

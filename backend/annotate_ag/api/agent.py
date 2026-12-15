@@ -7,16 +7,22 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import queue
+import threading
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..agent.loop import (
     AgentBusy,
     AgentLoop,
     ConfirmConflict,
+    acquire_session_guard,
     request_cancel,
     session_guard,
 )
@@ -302,6 +308,187 @@ def confirm(session_id: str, body: ConfirmIn) -> dict:
         except Exception:  # noqa: BLE001 - 记录失败不该让已完成的确认变成 500
             logger.exception("保存确认幂等记录失败 key=%s", key)
     return payload
+
+
+# --------------------------------------------------------------------------- #
+# SSE 流式输出
+# --------------------------------------------------------------------------- #
+
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "X-Accel-Buffering": "no",
+}
+_SSE_HEARTBEAT_SECONDS = 15.0
+
+
+def _sse_frame(kind: str, payload: Any) -> str:
+    body = json.dumps(
+        jsonable_encoder(payload), ensure_ascii=False, separators=(",", ":"),
+        default=str,
+    )
+    return f"event: {kind}\ndata: {body}\n\n"
+
+
+def _sse_response(
+    events: "queue.Queue[tuple[str, dict] | None]",
+    lease: threading.Lock,
+) -> StreamingResponse:
+    """把后台线程的事件队列转成 SSE；空闲时发注释心跳。"""
+    def generate():
+        try:
+            while True:
+                try:
+                    item = events.get(timeout=_SSE_HEARTBEAT_SECONDS)
+                except queue.Empty:
+                    yield ": ping\n\n"
+                    continue
+                if item is None:
+                    break
+                kind, payload = item
+                yield _sse_frame(kind, payload)
+        except GeneratorExit:
+            # 客户端断开：后台线程继续跑完并落库（可由 /cancel 主动停止）
+            raise
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )
+
+
+def _start_agent_stream(
+    session_id: str,
+    run,
+    *,
+    after=None,
+    on_error=None,
+) -> StreamingResponse:
+    """在后台线程跑一轮 Agent，通过 SSE 推送事件并最终发 done/error。
+
+    ``run(loop)`` 实际执行 send/confirm；``after(result, payload)`` 在 done
+    之前同步调用（确认幂等记录）；``on_error()`` 在异常时清理（abort 幂等占位）。
+    会话锁在调用本函数前已由调用方取得，线程 finally 释放。
+    """
+    events: "queue.Queue[tuple[str, dict] | None]" = queue.Queue()
+    lease = None
+    try:
+        lease = acquire_session_guard(session_id)
+        loop = AgentLoop(session_id, on_event=lambda kind, payload: events.put((kind, payload)))
+    except AgentBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LLMError as exc:
+        if lease is not None:
+            lease.release()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception:
+        if lease is not None:
+            lease.release()
+        raise
+
+    def worker() -> None:
+        try:
+            result = run(loop)
+            payload = _result_payload(session_id, result)
+            if after is not None:
+                try:
+                    after(result, payload)
+                except Exception:  # noqa: BLE001 - 幂等记录失败不该丢已完成结果
+                    logger.exception("保存流式确认幂等记录失败 session=%s", session_id)
+            if result.error:
+                logger.warning("会话 %s 出错：%s", session_id, result.error)
+            events.put(("done", payload))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("流式 Agent 执行异常 session=%s", session_id)
+            if on_error is not None:
+                try:
+                    on_error()
+                except Exception:  # noqa: BLE001
+                    logger.exception("流式 Agent 异常清理失败 session=%s", session_id)
+            events.put(("error", {"error": str(exc)}))
+        finally:
+            lease.release()
+            events.put(None)
+
+    try:
+        threading.Thread(
+            target=worker, name=f"agent-stream-{session_id}", daemon=True,
+        ).start()
+    except Exception:
+        lease.release()
+        raise
+    return _sse_response(events, lease)
+
+
+@router.post("/agent/sessions/{session_id}/messages/stream")
+def send_message_stream(session_id: str, body: MessageIn) -> StreamingResponse:
+    """发一条消息并以 SSE 流式返回模型增量与工具进度；最终事件 done 带完整结果。"""
+    if repo.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return _start_agent_stream(
+        session_id,
+        lambda loop: loop.send(body.content),
+    )
+
+
+@router.post("/agent/sessions/{session_id}/confirm/stream")
+def confirm_stream(session_id: str, body: ConfirmIn) -> StreamingResponse:
+    """流式版本的确认；保留 pending 原子取走与幂等重放语义。"""
+    session = repo.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    pending = session.get("pending_json") or {}
+    key = _confirm_key(session_id, body, pending)
+    if key:
+        status, stored = idempotency.begin(key, "agent_confirm")
+        if status == "done":
+            def replay():
+                yield _sse_frame("done", stored)
+            return StreamingResponse(
+                replay(), media_type="text/event-stream", headers=_SSE_HEADERS,
+            )
+        if status == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="这次确认正在处理中，请稍候刷新会话。",
+            )
+    owned = bool(key)
+
+    if session.get("state") != "awaiting_confirm":
+        if owned:
+            idempotency.abort(key)
+        raise HTTPException(
+            status_code=409,
+            detail=f"当前会话没有待确认的事项（状态：{session.get('state')}）",
+        )
+
+    def finish_idempotency(_result, payload: dict) -> None:
+        if owned:
+            idempotency.finish(key, payload)
+
+    def abort_idempotency() -> None:
+        if owned:
+            idempotency.abort(key)
+
+    try:
+        return _start_agent_stream(
+            session_id,
+            lambda loop: loop.confirm(
+                approved=body.approved, spec=body.spec, answer=body.answer,
+            ),
+            after=finish_idempotency,
+            on_error=abort_idempotency,
+        )
+    except HTTPException as exc:
+        # 409/503 发生在流开始之前：占坑还没完成，释放以便用户重试
+        if owned:
+            idempotency.abort(key)
+        raise exc
+    except Exception:
+        if owned:
+            idempotency.abort(key)
+        raise
 
 
 def _result_payload(session_id: str, result) -> dict:

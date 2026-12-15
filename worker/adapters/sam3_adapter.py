@@ -31,7 +31,7 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 
 from .base import Adapter, Detection, pick_dtype, to_torch_dtype
@@ -144,6 +144,8 @@ class Sam3Adapter(Adapter):
         dtype: str = "auto",
         resolution: int = 1008,
         feature_cache_size: int = 6,
+        job_feature_cache_size: int = 12,
+        text_cache_size: int = 32,
         disable_act_ckpt: bool = True,
     ):
         super().__init__(device=device, dtype=dtype)
@@ -152,6 +154,8 @@ class Sam3Adapter(Adapter):
         self.bpe_path = Path(bpe_path) if bpe_path else None
         self.resolution = resolution
         self.feature_cache_size = max(0, feature_cache_size)
+        self.job_feature_cache_size = max(0, job_feature_cache_size)
+        self.text_cache_size = max(0, text_cache_size)
         self.disable_act_ckpt = bool(disable_act_ckpt)
 
         self.model = None
@@ -159,7 +163,11 @@ class Sam3Adapter(Adapter):
         self._grounding_warned = False
         # 单推理线程：GPU 独占，避免多线程争抢显存与 CUDA 上下文
         self._lock = threading.RLock()
+        # 交互式精修 / probe 与批量 job 分池，互不淘汰。
         self._feature_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._job_feature_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        # 文本编码只依赖 prompt/device，可按 prompt 跨图、跨任务复用。
+        self._text_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     # ------------------------------------------------------------------ #
     # 生命周期
@@ -245,6 +253,8 @@ class Sam3Adapter(Adapter):
     def unload(self) -> None:
         with self._lock:
             self._feature_cache.clear()
+            self._job_feature_cache.clear()
+            self._text_cache.clear()
             self.model = None
             self.processor = None
             self._loaded = False
@@ -294,22 +304,39 @@ class Sam3Adapter(Adapter):
             float(timings.get(key, 0.0)) + (time.perf_counter() - started), 4,
         )
 
-    def _encode_cache_hit(self, cache_key: str | None) -> bool:
+    def _cache_for_pool(self, cache_pool: str) -> OrderedDict[str, dict[str, Any]]:
+        return self._job_feature_cache if cache_pool == "job" else self._feature_cache
+
+    def _cache_size_for_pool(self, cache_pool: str) -> int:
+        return (
+            self.job_feature_cache_size
+            if cache_pool == "job" else self.feature_cache_size
+        )
+
+    def _encode_cache_hit(self, cache_key: str | None,
+                          cache_pool: str = "interactive") -> bool:
         if not cache_key:
             return False
-        return f"{cache_key}@{self.resolution}" in self._feature_cache
+        cache = self._cache_for_pool(cache_pool)
+        return f"{cache_key}@{self.resolution}" in cache
 
-    def encode(self, image, cache_key: str | None = None) -> dict[str, Any]:
+    def encode(self, image, cache_key: str | None = None,
+               cache_pool: Literal["interactive", "job"] = "interactive",
+               ) -> dict[str, Any]:
         """跑 backbone，返回 inference_state。
 
         带 LRU 缓存：编辑器里换提示词 / 拖框重算时省掉 backbone 前向
         （几百毫秒 -> 几十毫秒），这是交互流畅度的关键。
+
+        ``cache_pool="job"`` 使用独立的批量任务缓存，避免几百张图的
+        单类任务把交互式精修/probe 的缓存挤掉。
         """
         self.load()
+        cache = self._cache_for_pool(cache_pool)
         cache_key = f"{cache_key}@{self.resolution}" if cache_key else None
-        if cache_key and cache_key in self._feature_cache:
-            self._feature_cache.move_to_end(cache_key)
-            return self._feature_cache[cache_key]
+        if cache_key and cache_key in cache:
+            cache.move_to_end(cache_key)
+            return cache[cache_key]
 
         with self._lock, self._autocast():
             state = self.processor.set_image(image)
@@ -319,16 +346,32 @@ class Sam3Adapter(Adapter):
             "original_height": state["original_height"],
             "original_width": state["original_width"],
         }
-        if cache_key and self.feature_cache_size > 0:
-            self._feature_cache[cache_key] = encoded
-            self._feature_cache.move_to_end(cache_key)
-            while len(self._feature_cache) > self.feature_cache_size:
-                self._feature_cache.popitem(last=False)
+        cache_size = self._cache_size_for_pool(cache_pool)
+        if cache_key and cache_size > 0:
+            cache[cache_key] = encoded
+            cache.move_to_end(cache_key)
+            while len(cache) > cache_size:
+                cache.popitem(last=False)
         return encoded
+
+    def clear_job_cache(self) -> None:
+        with self._lock:
+            self._job_feature_cache.clear()
 
     def release_cache(self) -> None:
         with self._lock:
             self._feature_cache.clear()
+            self._job_feature_cache.clear()
+            self._text_cache.clear()
+
+    def health(self) -> dict[str, Any]:
+        data = super().health()
+        data.update({
+            "feature_cache_entries": len(self._feature_cache),
+            "job_feature_cache_entries": len(self._job_feature_cache),
+            "text_cache_entries": len(self._text_cache),
+        })
+        return data
 
     # ------------------------------------------------------------------ #
     # grounding（含 presence 分数捕获）
@@ -338,7 +381,41 @@ class Sam3Adapter(Adapter):
         if "geometric_prompt" not in state:
             state["geometric_prompt"] = self.model._get_dummy_prompt()
 
-    def _ensure_visual_text(self, state: dict[str, Any]) -> None:
+    @staticmethod
+    def _clone_text_outputs(outputs: dict[str, Any], torch_module) -> dict[str, Any]:
+        """文本特征很小；clone 一次，避免 grounding 原地修改污染缓存。"""
+        return {
+            key: value.clone() if torch_module.is_tensor(value) else value
+            for key, value in outputs.items()
+        }
+
+    def _forward_text_cached(self, text: str) -> dict[str, Any]:
+        """按 prompt 缓存 `forward_text` 的输出。
+
+        forward_text 只依赖文本和 device，与图片无关；同一项目中大量图片、
+        多个任务反复用同一组 prompt 时，文本编码只需第一次。
+        """
+        import torch
+
+        key = text
+        if self.text_cache_size > 0 and key in self._text_cache:
+            self._text_cache.move_to_end(key)
+            return self._clone_text_outputs(self._text_cache[key], torch)
+
+        with torch.inference_mode():
+            outputs = self.model.backbone.forward_text(
+                [text], device=self.device,
+            )
+        outputs = dict(outputs)
+        if self.text_cache_size > 0:
+            self._text_cache[key] = self._clone_text_outputs(outputs, torch)
+            self._text_cache.move_to_end(key)
+            while len(self._text_cache) > self.text_cache_size:
+                self._text_cache.popitem(last=False)
+        return outputs
+
+    def _ensure_visual_text(self, state: dict[str, Any],
+                            timings: dict[str, Any] | None = None) -> None:
         """纯几何提示（只有点/框、没有文本）时的占位文本。
 
         库里的 `add_geometric_prompt` 在 `backbone_out` 没有 language_features 时，
@@ -349,13 +426,17 @@ class Sam3Adapter(Adapter):
         backbone = state.get("backbone_out") or {}
         if "language_features" in backbone:
             return
-        import torch
+        cached = (
+            self.text_cache_size > 0 and "visual" in self._text_cache
+        )
+        if timings is not None:
+            timings["text_calls"] = int(timings.get("text_calls", 0)) + 1
+            timings["text_hits"] = int(timings.get("text_hits", 0)) + int(cached)
+            timings["text_cached"] = bool(cached)
+        backbone.update(self._forward_text_cached("visual"))
 
-        with torch.inference_mode():
-            dummy = self.model.backbone.forward_text(["visual"], device=self.device)
-        backbone.update(dummy)
-
-    def _encode_text(self, state: dict[str, Any], text: str) -> None:
+    def _encode_text(self, state: dict[str, Any], text: str,
+                     timings: dict[str, Any] | None = None) -> None:
         """只跑文本编码，写回 backbone_out；不跑 grounding。
 
         替代 `Sam3Processor.set_text_prompt` 的文本部分：后者内部会立刻执行
@@ -363,13 +444,13 @@ class Sam3Adapter(Adapter):
         （为了拿 presence 分数），第一次的结果会被完全覆盖。这里只做
         `forward_text`，让每次标注只执行一次 grounding。
         """
-        import torch
-
-        with torch.inference_mode():
-            text_outputs = self.model.backbone.forward_text(
-                [text], device=self.device,
-            )
-        state["backbone_out"].update(text_outputs)
+        key = text
+        cached = self.text_cache_size > 0 and key in self._text_cache
+        if timings is not None:
+            timings["text_calls"] = int(timings.get("text_calls", 0)) + 1
+            timings["text_hits"] = int(timings.get("text_hits", 0)) + int(cached)
+            timings["text_cached"] = bool(cached)
+        state["backbone_out"].update(self._forward_text_cached(text))
 
     def _grounding(
         self, state: dict[str, Any], threshold: float,
@@ -509,6 +590,7 @@ class Sam3Adapter(Adapter):
         confidence: float = 0.5,
         label: str = "",
         cache_key: str | None = None,
+        cache_pool: Literal["interactive", "job"] = "interactive",
         reset: bool = True,
         timings: dict[str, Any] | None = None,
     ) -> list[Detection]:
@@ -523,9 +605,9 @@ class Sam3Adapter(Adapter):
         self.load()
         self._acc(timings, "load_s", t)
 
-        cached = self._encode_cache_hit(cache_key)
+        cached = self._encode_cache_hit(cache_key, cache_pool)
         t = self._mark(timings)
-        state = self.encode(image, cache_key=cache_key)
+        state = self.encode(image, cache_key=cache_key, cache_pool=cache_pool)
         self._acc(timings, "encode_s", t)
         if timings is not None:
             timings["encode_calls"] = int(timings.get("encode_calls", 0)) + 1
@@ -538,7 +620,7 @@ class Sam3Adapter(Adapter):
             if text:
                 self._ensure_prompt_slots(state)
                 t = self._mark(timings)
-                self._encode_text(state, text)
+                self._encode_text(state, text, timings)
                 self._acc(timings, "text_s", t)
 
                 t = self._mark(timings)
@@ -570,6 +652,7 @@ class Sam3Adapter(Adapter):
         confidence: float = 0.5,
         label: str = "",
         cache_key: str | None = None,
+        cache_pool: Literal["interactive", "job"] = "interactive",
         timings: dict[str, Any] | None = None,
     ) -> list[Detection]:
         """框提示（正/负样本）。
@@ -586,9 +669,9 @@ class Sam3Adapter(Adapter):
         self.load()
         self._acc(timings, "load_s", t)
 
-        cached = self._encode_cache_hit(cache_key)
+        cached = self._encode_cache_hit(cache_key, cache_pool)
         t = self._mark(timings)
-        state = self.encode(image, cache_key=cache_key)
+        state = self.encode(image, cache_key=cache_key, cache_pool=cache_pool)
         self._acc(timings, "encode_s", t)
         if timings is not None:
             timings["encode_calls"] = int(timings.get("encode_calls", 0)) + 1
@@ -600,9 +683,9 @@ class Sam3Adapter(Adapter):
             self._ensure_prompt_slots(state)
             t = self._mark(timings)
             if text:
-                self._encode_text(state, text)
+                self._encode_text(state, text, timings)
             else:
-                self._ensure_visual_text(state)
+                self._ensure_visual_text(state, timings)
             # 框挂载也算提示准备；逐框回退的 grounding 会在这里被计数。
             self._append_boxes_bulk(boxes, state, timings=timings)
             self._acc(timings, "text_s", t)
@@ -638,7 +721,7 @@ class Sam3Adapter(Adapter):
         if not boxes:
             return
         self._ensure_prompt_slots(state)
-        self._ensure_visual_text(state)
+        self._ensure_visual_text(state, timings)
         coords = [[b[0], b[1], b[2], b[3]] for b in boxes]
         labels = [bool(b[4]) for b in boxes]
         try:
@@ -664,6 +747,7 @@ class Sam3Adapter(Adapter):
         confidence: float = 0.3,
         label: str = "",
         cache_key: str | None = None,
+        cache_pool: Literal["interactive", "job"] = "interactive",
     ) -> list[Detection]:
         """交互式精修：用户在画布上点选/拖框后重新分割。
 
@@ -672,7 +756,7 @@ class Sam3Adapter(Adapter):
         """
         self.load()
         w = h = 0
-        state = self.encode(image, cache_key=cache_key)
+        state = self.encode(image, cache_key=cache_key, cache_pool=cache_pool)
         w, h = state["original_width"], state["original_height"]
 
         norm_boxes: list[tuple[float, float, float, float, bool]] = []

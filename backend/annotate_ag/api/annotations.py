@@ -56,19 +56,20 @@ class PatchIn(BaseModel):
 
 
 @router.get("/images/{image_id}/annotations")
-def get_annotations(image_id: int, request: Request):
+def get_annotations(image_id: int, request: Request, masks: bool = True):
     """取一张图的所有标注。
 
-    同时把 mask 的 RLE 一并返回：前端拿到后可以在 JS 里直接解码绘制，
-    比每张 mask 单独请求一张 PNG 少很多往返。未压缩 RLE 解码只要几十行 JS。
-    RLE JSON 体积大但重复模式多，这里按 Accept-Encoding 做 gzip。
+    默认同时把 mask 的 RLE 一并返回（兼容旧客户端）；前端工作台会传
+    ``masks=0`` 先拿轻量元数据立即画框/轮廓，再单独请求被引用的 mask。
+    未压缩 RLE 解码只要几十行 JS；RLE JSON 体积较大但重复模式多，按
+    Accept-Encoding 做 gzip。
     """
     img = repo.get_image(image_id)
     if img is None:
         raise HTTPException(status_code=404, detail="图片不存在")
 
     anns = repo.list_annotations(image_id)
-    masks = repo.read_masks(img["project_id"], image_id)
+    mask_list = repo.read_masks(img["project_id"], image_id) if masks else []
 
     # 附上类别名，前端画布就不必再查一次类别表
     classes = {c["id"]: c for c in repo.list_classes(img["project_id"])}
@@ -80,10 +81,40 @@ def get_annotations(image_id: int, request: Request):
     return gzip_json_response(request, {
         "image": img,
         "annotations": anns,
-        "masks": masks,
+        "masks": mask_list,
         "classes": list(classes.values()),
         # 保存时带回，用于检测「打开之后被任务/其他操作改过」
-        "fingerprint": repo.annotations_fingerprint(image_id),
+        "fingerprint": repo.annotations_fingerprint(image_id, anns),
+    })
+
+
+@router.get("/images/{image_id}/masks")
+def get_masks(image_id: int, request: Request):
+    """只返回被当前未删除标注引用的 mask。
+
+    响应里的 key 是 mask 文件中的**绝对下标**（字符串），与 annotation.mask_index
+    保持一致，前端转成稀疏数组后直接按原下标查；磁盘 mask 文件不变，保存时仍由
+    ``replace_annotations`` 统一压缩/重映射。未被引用的孤儿 mask 不传给前端。
+    """
+    img = repo.get_image(image_id)
+    if img is None:
+        raise HTTPException(status_code=404, detail="图片不存在")
+
+    anns = repo.list_annotations(image_id)
+    referenced = sorted({
+        int(a["mask_index"])
+        for a in anns
+        if int(a.get("mask_index", -1)) >= 0
+    })
+    all_masks = repo.read_masks(img["project_id"], image_id) if referenced else []
+    masks = {
+        str(idx): all_masks[idx]
+        for idx in referenced
+        if 0 <= idx < len(all_masks)
+    }
+    return gzip_json_response(request, {
+        "masks": masks,
+        "fingerprint": repo.annotations_fingerprint(image_id, anns),
     })
 
 

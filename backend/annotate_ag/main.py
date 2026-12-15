@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import db
 from .api import activity
+from .api.http import SelectiveGZipMiddleware
 from .config import apply_runtime_env, get_config
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,8 @@ async def lifespan(app: FastAPI):
         )
     # 默认按需加载：纯文本问答不碰 SAM3/VLM，避免白白占显存。
     # 需要提前加载时显式设置 agent.warmup_on_startup: true，或手动调
-    # POST /api/agent/warmup。SAM3/VLM 本身在第一次工具调用时懒加载。
+    # POST /api/agent/warmup。SAM3 在第一次工具调用时懒加载；VLM 由视觉服务
+    # 启动后后台预加载（本地 SSD 权重优先），空闲自动卸载。
     if bool(cfg.get("agent.warmup_on_startup", False)):
         try:
             from .services.warmup import warm_async
@@ -69,6 +71,10 @@ def create_app() -> FastAPI:
         # 前端性能面板要读这两个头；跨域部署时不加就读不到。
         expose_headers=["Server-Timing", "X-Response-Time-ms"],
     )
+    # 只压缩 JSON 响应（图片/文件/SSE 直通，避免把 WebP 二次 gzip 或卡住 SSE）。
+    app.add_middleware(
+        SelectiveGZipMiddleware, minimum_size=1024, compresslevel=5,
+    )
 
     @app.middleware("http")
     async def timing_middleware(request, call_next):
@@ -81,13 +87,18 @@ def create_app() -> FastAPI:
         同时 ``activity.touch()`` 让缩略图后台预热在用户浏览时让路。
         """
         # /internal/* 是 worker 的长轮询/回传，不是用户前台活动；
-        # 如果把 claim 也算进去，缩略图预热会因为 worker 每秒轮询而永远让路。
-        is_internal = request.url.path.startswith("/internal/")
-        if not is_internal:
+        # /thumbnail 与 /display 是图库/画布自身的派生图请求，若也算前台活动，
+        # 用户滚动图库时后台缩略图预热会被这批请求永久挡住。
+        path = request.url.path
+        is_internal = path.startswith("/internal/")
+        is_derived_image = request.method == "GET" and (
+            path.endswith("/thumbnail") or path.endswith("/display")
+        )
+        if not is_internal and not is_derived_image:
             activity.touch()
         started = time.perf_counter()
         response = await call_next(request)
-        if not is_internal:
+        if not is_internal and not is_derived_image:
             activity.touch()
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         response.headers["Server-Timing"] = f"app;dur={elapsed_ms:.1f}"
@@ -96,7 +107,6 @@ def create_app() -> FastAPI:
         app_cfg = get_config()
         slow_ms = float(app_cfg.get("app.slow_request_ms", 800) or 800)
         ignore = [str(p) for p in (app_cfg.get("app.slow_request_ignore") or [])]
-        path = request.url.path
         if elapsed_ms >= slow_ms and not any(
             path == prefix or path.startswith(prefix.rstrip("/") + "/")
             for prefix in ignore

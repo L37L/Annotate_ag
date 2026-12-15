@@ -97,6 +97,18 @@ def session_guard(session_id: str):
         lock.release()
 
 
+def acquire_session_guard(session_id: str) -> threading.Lock:
+    """非阻塞取得会话锁并返回锁对象；调用方负责 finally release()。
+
+    给 SSE 流式端点使用：必须在返回 StreamingResponse 之前拿到锁，
+    这样同一会话正在执行时能直接返回 HTTP 409，而不是先开一条流再报错。
+    """
+    lock = _session_lock(session_id)
+    if not lock.acquire(blocking=False):
+        raise AgentBusy("这一轮还在执行中，请稍候再试。")
+    return lock
+
+
 def request_cancel(session_id: str) -> None:
     _cancel_event(session_id).set()
 
@@ -150,8 +162,11 @@ class AgentLoop:
     """一个会话的编排器。"""
 
     def __init__(self, session_id: str, provider: LLMProvider | None = None,
-                 memory: BaseMemory | None = None):
+                 memory: BaseMemory | None = None,
+                 on_event=None):
         self.session_id = session_id
+        # 流式事件回调（SSE 端点注入）；同步端点不传，行为与以前一致
+        self.on_event = on_event
         session = repo.get_session(session_id)
         if session is None:
             raise ValueError(f"会话不存在：{session_id}")
@@ -161,6 +176,15 @@ class AgentLoop:
         # 长期记忆后端（Mem0）。注入式便于测试；默认走进程单例。
         self.memory = memory
         self._memory_hits: list[MemoryItem] = []
+
+    def _emit(self, kind: str, payload: dict[str, Any] | None = None) -> None:
+        """向流式订阅者发事件；任何回调异常都不能影响 Agent 主流程。"""
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(kind, payload or {})
+        except Exception:  # noqa: BLE001
+            logger.debug("Agent 事件回调异常（忽略）", exc_info=True)
 
     # ------------------------------------------------------------------ #
     # 对外接口
@@ -397,16 +421,25 @@ class AgentLoop:
                 out.stop_reason = "seconds"
                 out.reply = _budget_reply("墙钟时间")
                 break
+            self._emit("assistant_start", {"round": round_index})
             try:
-                resp = provider.chat(messages, tools=tools)
+                if self.on_event is not None and hasattr(provider, "chat_stream"):
+                    resp = provider.chat_stream(
+                        messages,
+                        tools=tools,
+                        on_delta=lambda text: self._emit("delta", {"text": text}),
+                        should_stop=cancel.is_set,
+                    )
+                else:
+                    resp = provider.chat(messages, tools=tools)
             except LLMError as exc:
                 out.error = str(exc)
                 out.reply = f"（模型调用失败：{exc}）"
                 logger.warning("会话 %s 模型调用失败：%s", self.session_id, exc)
                 break
 
-            # 取消请求可能在模型思考期间到达：拿到回复后不再执行工具
-            if cancel.is_set():
+            # 取消请求可能在模型思考/流式生成期间到达：拿到（或中止）回复后不再执行工具
+            if cancel.is_set() or getattr(resp, "cancelled", False):
                 out.reply = "已停止。"
                 break
 
@@ -423,6 +456,10 @@ class AgentLoop:
                 usage=resp.usage,
             )
             messages.append(resp.to_message())
+            self._emit("assistant_done", {
+                "content": resp.content,
+                "tool_calls": [tc.name for tc in resp.tool_calls],
+            })
 
             if not resp.has_tool_calls:
                 out.reply = resp.content
@@ -464,6 +501,7 @@ class AgentLoop:
                     out.reply = _budget_reply("墙钟时间")
                     budget_stopped = True
                     break
+                self._emit("tool_start", {"tool": tc.name})
                 result = registry.execute(tc.name, tc.arguments)
                 tool_calls_used += 1
                 executed.add(tc.id)
@@ -511,6 +549,10 @@ class AgentLoop:
                     out.pending = pending
                     out.reply = resp.content or ""
                     db.emit_event("agent_paused", pending, session_id=self.session_id)
+                    self._emit("tool_result", {
+                        "tool": tc.name, "ok": bool(result.get("ok", True)),
+                        "paused": True,
+                    })
                     paused = True
                     break
 
@@ -526,6 +568,9 @@ class AgentLoop:
                 })
                 db.emit_event("agent_tool", {"tool": tc.name, "ok": result.get("ok", True)},
                               session_id=self.session_id)
+                self._emit("tool_result", {
+                    "tool": tc.name, "ok": bool(result.get("ok", True)),
+                })
 
             if budget_stopped:
                 # 已由上面的预算分支补齐未执行的 tool_call 并写好停止原因

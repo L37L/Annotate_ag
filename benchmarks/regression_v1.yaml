@@ -1,9 +1,10 @@
 # 固定回归评测集 v1
 #
-# 固定 450 张、4 个数据集、8 个评测类别；seed=42 抽样一次后清单固定。
+# 固定 2000 张、5 个数据集、9 个评测类别；seed=42 抽样一次后清单固定。
 # 第一次跑纯 SAM3 基线（baseline），之后每次改动都走 Agent 多轮对话 + 计划确认（run）。
 #
 # 路径只允许在 configs/default.yaml 的 allowed_roots 下；本机数据盘在 /media/ddc/新加卷/hys。
+# 2026-12-11 从 450 张扩到 2000 张，并加入 LLVIP（VOC XML 行人框，visible/test）。
 
 version: 1
 seed: 42
@@ -61,7 +62,7 @@ datasets:
     images_dir: images/val
     gt_dir: annotations/val
     gt_type: semantic
-    sample: 150
+    sample: 400
     min_instance_area: 120
     classes:
       car:            {gt_value: 13, prompt: car, kind: thing}
@@ -75,7 +76,7 @@ datasets:
     images_dir: image/test2
     gt_dir: annotation/test2
     gt_type: semantic
-    sample: 100
+    sample: 300
     min_instance_area: 400
     classes:
       water: {gt_value: 1, prompt: water, kind: stuff}
@@ -86,7 +87,7 @@ datasets:
     images_dir: images/val
     gt_dir: annotation/val
     gt_type: semantic
-    sample: 100
+    sample: 300
     min_instance_area: 400
     classes:
       water: {gt_value: 1, prompt: water, kind: stuff}
@@ -97,7 +98,18 @@ datasets:
     images_dir: images
     labels_dir: label_image
     gt_type: yolo
-    sample: 100
+    sample: 152
     classes:
       boat: {gt_id: 1,  prompt: boat, kind: thing}
       buoy: {gt_id: 10, prompt: buoy, kind: thing}
+
+  llvip:
+    display: LLVIP visible test 行人
+    # 夜间可见光行人检测；GT 是 Pascal VOC XML 框（person）。
+    root: /media/ddc/新加卷/hys/ljf/drop/dataset/LLVIP
+    images_dir: visible/test
+    gt_dir: Annotations
+    gt_type: voc
+    sample: 848
+    classes:
+      person: {gt_name: person, prompt: person, kind: thing}

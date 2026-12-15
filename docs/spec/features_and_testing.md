@@ -1,6 +1,6 @@
 # Annotate_ag 功能与测试文档
 
-> 版本：0.2.12（2026-12-11）
+> 版本：0.2.17（2026-12-15）
 > 本文同时回答两个问题：**现在有什么功能**、**怎么验证它没坏**。
 
 ---
@@ -24,6 +24,10 @@
 | 对比复核 | Agent 发起对比任务、逐实例采用/保留/两者都留/删原 | Agent 对话 → 复核队列 | ✅ |
 | 导出 | YOLO detect/segment、COCO、VOC、LabelMe | 导出页 | ✅ |
 | 多类别 | 任务 spec 支持多个类别，每类独立提示词/同义词/负向词及 confidence/NMS；多类任务复用 image encoder | Agent 计划卡片 / API | ✅（每类需 probe；参数留空继承任务级） |
+| 跨任务复用 | 同一项目中同时排队的任务按图片交错执行，同图 job 共享独立 job 特征池；文本 embedding 按 prompt 缓存 | 自动 | ✅（前一个任务已跑完再建的任务不复用） |
+| 结果回传流水线 | worker 预认领 1 个 job + 预解码下一张图 + 后台序列化；结果进入有界队列由独立线程异步上传；API 单事务批量落库与任务推进 | 自动（`worker.claim_ahead` 等配置） | ✅（`/health` 可观测队列/上传状态） |
+| 标注读取优化 | 元数据先出框/轮廓，稀疏 mask 单独加载（过滤孤儿）；mask 在 Worker 解码并共享 LRU 缓存；相邻图空闲预取 | 自动 | ✅（Worker 不可用时同步兜底） |
+| Agent 流式输出 | SSE 逐 token 输出、工具进度事件、停止按钮可中断生成；confirm 流式幂等重放 | Agent 面板 | ✅（旧 JSON 端点保留） |
 | WebSocket | 任务进度、Agent 事件 | 前端自动 | ✅ |
 | 应用层鉴权 | 用户/角色体系 | — | ❌ 由反向代理 Basic Auth 兜底 |
 | 3D 标注 | 点云 3D 框/跟踪 | — | ❌ 调研阶段 |
@@ -41,9 +45,11 @@
 - 选目录时的图片数只做 readdir + 后缀计数，不读图片头，几千张的目录也能秒回；
 - 建项目时点进哪个文件夹就选中哪个文件夹；选白名单根目录会二次确认；
 - 单次索引上限 `indexing.max_images`（默认 20 万张），超出直接 413，防止误扫整个大盘；
-- 缩略图后台预热只做前 300 张，索引进行时、或最近 1 秒内有用户前台 HTTP 请求时
-  自动暂停（worker `/internal/*` 不算），每 50 张合并一次 DB 更新；
-  `GET /projects/{id}/images?warmup=0` 可完全跳过预热；
+- 缩略图后台预热每批只计新生成（默认 2000，`<=0` 不限），按项目游标续跑，
+  每 50 张合并一次 DB 更新；索引/切图/看标注等前台请求时暂停，但 `/internal/*`、
+  `GET /thumbnail`、`GET /display` 不算前台活动（滚动图库时预热可继续）；
+  派生的缩略图/显示图按路径锁串行并原子写入；`GET /projects/{id}/images?warmup=0`
+  可完全跳过预热；
 - 删除项目只清数据库/缩略图/mask，不删原图；缩略图并发删除；
 - 图片必须在 API 机器的 `paths.allowed_roots` 内。
 
@@ -53,10 +59,16 @@
   「复核队列 (N)」，选中图片时跳到 `/p/<pid>/review?image=<id>`，未选图片时打开复核队列；
 - 中央显示的图片在图库中始终有醒目的高亮框（蓝色描边 + 「当前」徽标）；
   切换图片时图库会自动滚动到该缩略图，翻页加载不会把正在浏览的用户拽回去；
-- 切图性能：悬停缩略图 400ms 才预取原图，离开即取消排队；全局最多 2 个并发，
-  慢网络/省流量模式直接跳过；当前图前后各预取一张（延迟 500ms）。`loadImage`
-  拿到图库行后立刻换底图并下载，不等 annotations；mask 只按外接框生成 canvas
-  （22 个目标的切图主线程耗时从约 450ms 降到约 6ms）；
+- 切图性能：悬停缩略图 400ms 才预取 `/display` 显示 WebP（约 100KB；原图 2~10MB），
+  离开即取消排队；全局最多 2 个并发，慢网络/省流量模式跳过；当前图前后各预取一张
+  （`requestIdleCallback`，回退 120ms）。画布/分栏/对比页统一用 `/display`；
+  `loadImage` 拿到图库行（复核队列项也带尺寸/缩略图 hint）立刻换底图并用缩略图垫底，
+  不等 annotations；`annotations?masks=0` 与 `/masks` 并行发出，元数据先回画框/轮廓，
+  mask 再补（只返回被引用 mask，稀疏绝对下标）；mask 只按外接框生成 canvas，在
+  Web Worker 解码并由共享 LRU（约 64MB）缓存，普通画布/分栏/对比/SAM 预览共用
+  （无 Worker 或失败回退主线程同步解码）；
+- 服务端读加速：SQLite 只读连接按线程复用；缩略图/显示图进内存 LRU+ETag/304；
+  JSON 直接序列化并按需 gzip（SSE 不压缩）；图库页大小 500；
 - 只读预览右上角显示当前图片的标注颜色说明（实际出现的类别、色块、数量），
   不列出本图没有的类别；
 - 当前图片同时有模型标注和导入标注时，工作台中央自动变成上下两栏：
@@ -94,7 +106,9 @@
 - 失败 job 可重试，任务可取消；
 - 每张图记录阶段耗时（decode / image encoder / text / grounding / mask 后处理 /
   NMS / polygon-RLE），随 `job.result_json` 落库；`GET /api/tasks/{id}/timing`
-  返回引擎 s/图、墙钟 s/图、p50/p90、阶段占比、encoder 缓存命中率；
+  返回引擎 s/图、墙钟 s/图、p50/p90、阶段占比、encode/text 缓存命中率与非推理开销；
+- 多个任务同时排队时按 `image_id` 交错执行，同图 job 复用独立的 job 特征池；
+  文本 embedding 按 prompt 缓存，同图后续 job 复用解码结果；
 - 阶段计时不改变检出；`grounding_calls/图` 2026-12-09 起为 1（修复前上游
   `set_text_prompt` 内部一次 + 适配器一次），benchmark 的 `s/图` 只报告不参与门禁。
 
@@ -141,8 +155,11 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 - Agent 回答按 Markdown 渲染：标题、无序/有序列表、GFM 表格、加粗、代码块、
   引用和段落间距；工具调用轮次产生的空 assistant 消息不再显示「（无文字）」气泡，
   改成一行紧凑的工具调用轨迹；
-- 处理期间每 2 秒回读会话，显示「正在执行 probe_prompt / 已完成 …」和已落库的
-  工具结果，不必等整轮结束才看到进度；
+- 流式输出：发送/确认走 SSE 端点（`/messages/stream`、`/confirm/stream`），模型
+  正文逐 token 到达（前端按帧批量显示预格式草稿，完成后仍用 Markdown 渲染落库
+  消息），工具开始/返回事件即时更新步骤并刷新落库消息；空闲 15 秒有注释心跳，
+  停止按钮通过 `/cancel` 在下一个 chunk 前中断生成（半截不落库）；SSE 期间不轮询，
+  流断开时回退 2 秒回读兜底；旧 JSON 端点和 confirm 幂等重放保留；
 - 所有确认卡片（提问 / 计划 / 删除）在固定选项之外都有「其他（自己填写）」。
   提交自由意见时**不执行原动作**，后端把它作为工具结果 + 用户消息回灌给模型，
   由模型调整方案后重新出卡片；
@@ -275,6 +292,9 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_exporters.py` | YOLO/COCO/VOC/LabelMe 产物与退化/越界/负样本；COCO/LabelMe 图片落盘、`file_name`/`imagePath`、同名图片去重、`image_mode=none` 只写 JSON |
 | `test_export_roundtrip.py` | 真实 DB 快照导出回读：活动/软删标注、polygon/bbox/mask、五种格式、split |
 | `test_annotation_save.py` | 整图保存原子性：插入中途失败时原标注完整保留；成功替换时旧行仍是软删除 |
+| `test_annotations_read.py` | 标注读取拆分：`masks=0` 只返元数据且 fingerprint 一致；`/masks` 只返活动标注引用的绝对下标（过滤孤儿/已删引用）；无 mask 文件返回空；gzip 响应；fingerprint 复用已加载 annotations 不再查库 |
+| `test_image_assets.py` | 画布显示 WebP 生成/缓存/ETag 304/mtime 失效；等比缩小；缩略图内存 LRU；本地模型目录完整副本优先与回退；只读连接复用可见新提交；选择性 gzip（只压 JSON，图片/SSE 直通）；缩略图预热 limit 只计新生成并续跑 |
+| `test_agent_stream.py` | 流式输出：provider 正文增量与分片 tool_calls/usage 解析、取消提前关流、异常→LLMError；AgentLoop 事件顺序/工具生命周期/取消不落半截；SSE 端点帧/心跳/409 忙/confirm 幂等重放/旧 JSON 兼容 |
 | `test_sandbox.py` | 路径沙箱、索引、目录图片计数、超上限拒绝 |
 | `test_quality.py` | 重复/嵌套、mask 优先 |
 | `test_vision.py` | 视觉客户端、工具降级、annotation_id |
@@ -286,7 +306,11 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_bench_metrics.py` | 回归指标：PRF/IoU、贪心实例匹配、语义连通域、YOLO GT、零检出、复核命中/召回、严重错误图、复核召回@预算、边际精度、修正率；timing 加权合并 |
 | `test_annotate_timing.py` | annotate_image 阶段耗时合并：非 tiling / tiling 累加、encoder 命中标记、NMS 计时 |
 | `test_adapter_text_grounding.py` | 文本路径只编码不提前 grounding：annotate / annotate_with_boxes / refine（含纯几何）只调用一次 `_grounding`；失败回退库的 `_forward_grounding`（只重跑 grounding、不重复文本编码），回退再失败必须上抛；逐框 append 回退按框累计 grounding 数；空框+空文本返回空 |
-| `test_task_timing.py` | 任务级耗时聚合：sum/mean/p50/p90、阶段和、缓存命中率、缺失 timings 容忍、墙钟时间 |
+| `test_task_timing.py` | 任务级耗时聚合：sum/mean/p50/p90、阶段和、encode/text 缓存命中率、非推理开销、缺失 timings 容忍、墙钟时间；流水线 `decode_prefetched_rate/decode_wait_s/serialize_wait_*/pipeline_overlap_*` 聚合 |
+| `test_job_scheduling.py` | claim 按图片交错：同图跨任务 job 相邻、两个任务交替推进；单任务保持图片顺序 |
+| `test_cache_pools.py` | job/interactive 特征池隔离与命中、换图清 job 池不影响交互缓存；文本 embedding 按 prompt 缓存/命中 clone/关闭缓存 |
+| `test_pull_worker.py` | 单类 job 也使用 job 池与 `image_path#job` 键；同图复用解码（`decode_cached`/`decode_s=0`）、换图清编码缓存；异步上报重试/4xx 不重试/排空、结果队列背压与停止丢弃、预解码命中/等待/异常、解码 LRU、后台序列化与下一 job 推理重叠、序列化失败重试/报错、run 流水线顺序上传与停止时 release lookahead |
+| `test_result_write_path.py` | 结果落库合并：批量标注单事务回滚与只清 auto 保留人工、mask 单次读写、类别缺失才新建/修色、`submit_result` 任务收尾与 progress 事件节流、无 mask 不读文件、`release_job` 退回/attempts 回退/幂等、取消任务不被完成覆盖 |
 | `test_bench_plan.py` | 回归流程：抽样确定性、Agent 计划校验与回答规则、任务复用按图片集匹配、基线状态比较、复核策略版本/设备差异、历史行、复核按 task 过滤 |
 | `test_plan_policy.py` | probe 驱动的阈值/分块/复核校准纯函数（无类别常量）；大目标分块否决、期望每图均值取最近阈值档 |
 | `test_probe_tools.py` | probe threshold_scan、compare_tiling、recommend_params、create_task 附带 verification.review；协议强制（无 probe/无 compare_tiling 拒绝、缺省用推荐值、偏离给警告）；多类别计划（逐类 probe、重复类名拒绝、混合分块建议关闭、复核校准聚合、逐类 confidence/NMS 写入与任务级继承）；probe_variants 选优与 negatives |
@@ -313,6 +337,7 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | 脚本 | 验证内容 | 依赖 |
 |---|---|---|
 | `scripts/doctor.sh` | 环境、配置、GPU 映射、依赖 | 无 |
+| `scripts/debug_walkthrough.py` | 全系统 debug 入口：自动启动/复用 API+worker，建项目→限量索引→建任务→worker 真实 SAM3 标注→读回标注/复核→YOLO 导出；支持 `--mode all/client/up/down`、`--until`、`--pdb`；`--isolated` 用 /tmp 独立 data_root + 18010/19101 端口，不影响现有服务和真实 DB | API + GPU worker |
 | `scripts/smoke_agent.py` | 编排循环（假 provider） | 无 |
 | `scripts/smoke_tools.py` | 工具层、探测、复核、删除确认 | worker |
 | `scripts/smoke_llm.py` | 当前 provider（DeepSeek 或本地 vLLM）连通/function calling/JSON；支持 `--base-url/--model/--api-key` 直连 | key 或本地服务 |
@@ -323,15 +348,33 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `scripts/e2e_test.py` | 建项目→索引→任务→标注→导出 | API + worker |
 | `scripts/eval_cityscapes_val.py` | Cityscapes 人工标注评测（历史） | API |
 | `scripts/eval_gqyyz_water.py` | gqyyz「水」评测（历史） | API |
-| `scripts/bench_regression.py` | 固定回归集 v1：build / 纯 SAM3 baseline / Agent 候选；报告与历史表记录引擎/墙钟 s/图 | API + worker + Agent |
-| `scripts/profile_annotation.py` | 单图推理耗时拆解：encode/text/grounding/postprocess/NMS/序列化；支持多提示词复用 encoder、tiling 开/关（含 tile 级缓存命中） | GPU（直接加载 SAM3） |
+| `scripts/bench_regression.py` | 固定回归集 v1：build / 纯 SAM3 baseline / Agent 候选；报告记录引擎/墙钟 s/图 | API + worker + Agent |
+| `scripts/profile_annotation.py` | 单图推理耗时拆解：encode/text/grounding/postprocess/NMS/序列化；支持多提示词复用 encoder、缓存池选择、tiling 开/关（含 tile 级缓存命中） | GPU（直接加载 SAM3） |
+| `scripts/bench_cross_task.py` | 同项目两个单类任务的 sequential / concurrent 墙钟与跨任务 encode 命中对比 | API + worker |
 | `scripts/fixed_sample_eval.py` | 逐步评测：8 类 × 16 张固定抽样，base / tiling（含 seam 前后）/ agent profile；输出 Δpred、marginal precision、重复对、复核召回 | API + worker |
+
+**`debug_walkthrough.py` 断点地图**（脚本每个 stage 也会打印）：
+
+| stage | 进程 | 建议进入的函数 |
+|---|---|---|
+| startup | client | `ServiceManager.ensure` / `wait_health` |
+| startup | API | `main.create_app` / `lifespan`、`config.find_project_root` / `get_config` |
+| startup | worker | `worker.server._startup`、`worker.pull.JobPuller.run` |
+| project | API | `api.projects.create_project` / `patch_project`、`repository.create_project` / `update_project` |
+| index | API | `api.projects.index_project` / `_index_project`、`storage.index_folder` / `_describe_image`、`repository.upsert_images` |
+| task | API | `api.tasks.create_task`、`services.tasks.create_annotation_task` / `resolve_image_ids`、`repository.create_task` |
+| annotate | worker | `worker.pull.JobPuller.run` → `_claim` → `_execute` → `_run_job`、`annotate_batch.annotate_image` / `serialize_detections`、`Sam3Adapter.annotate` / `_grounding` / `refine` |
+| annotate | API | `api.internal.claim` / `submit_result` / `_bump_task`、`repository.claim_job` / `complete_job` / `add_annotation` / `write_masks`、`review_signals.basic_signals_by_class` / `should_enqueue` |
+| verify | API | `api.images.list_images`、`api.annotations.get_annotations`、`repository.list_annotations` / `read_masks` / `list_review_items` |
+| export | API | `api.exports.run_export` / `_run_export` / `_build_snapshot`、`exporters.base.export_dataset`、`exporters.split.assign_splits`、`repository.set_image_split` |
+
+`--pdb` 只停 client 进程；API/worker 的函数需要在 IDE 里对 `:8010` / `:9101` 子进程 attach，或在 IDE 里单独启动对应服务后用 `--mode client --isolated-root ...` 连上去。
 
 ### 3.3 测试矩阵
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q` | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/多类别计划/分层抽样/耗时聚合 | **298 通过 / 0 失败**（2026-12-10） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q`（drop 环境同） | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/多类别计划/分层抽样/耗时聚合/多来源索引/VOC GT/标注读取拆分/SSE 流式/图像资产加速 | **378 通过 / 0 失败**（2026-12-15；两个环境均通过） |
 | 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-12-02） |
 | 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 38/38（2026-12-03，需离线模型缓存） |
 | 工具 | `python scripts/smoke_tools.py` | 25 工具、探测、复核、删除、对比工具定义 | 42/42（2026-11-24） |
@@ -341,7 +384,7 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | 前端 | `python scripts/smoke_frontend.py` | Vite 代理与接口 | 21/21（2026-12-03，需 dev server） |
 | 端到端 | `python scripts/e2e_test.py` | 全链路 | 历史 25/25 |
 | 评测 | `python scripts/eval_gqyyz_water.py --project-id ...` | 与官方 mask 对比（历史） | 历史 IoU 0.9669 |
-| 回归评测 | `python scripts/bench_regression.py baseline/run` | 450 张 / 8 类；纯 SAM3 基线 + Agent 候选 | 见 `docs/spec/benchmarks.md` |
+| 回归评测 | `python scripts/bench_regression.py baseline/run` | 2000 张 / 9 类（含 LLVIP VOC GT）；纯 SAM3 基线 + Agent 候选 | 基线 `20261211-215824`；Agent `20261214-142004`（improved）；见 `docs/spec/benchmarks.md` |
 
 ### 3.4 原已知失败已清零（2026-12-02）
 
@@ -420,9 +463,15 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | FE-20 | 计划卡片逐类参数 | 每个类别行可编辑 confidence 与 NMS（留空继承任务级，placeholder 显示继承值）；「用建议」按该 prompt 的 probe 建议填值；全局滑杆在多变类时标为「未单独设置的类别」的默认值；全局与逐类 NMS 都有范围校验 | ✅（typecheck/build；`test_create_task_per_class_confidence_and_nms`、`test_create_task_task_level_nms_inherited`；浏览器待手工验收） |
 | FE-21 | 图例改名 | 工作台图例类别名双击就地编辑（Enter/失焦提交、Esc 取消），调用 `PATCH /projects/{id}/classes/{id}` 全项目同步；旧名进入 synonyms，未完成任务 spec 同步改名 | ✅（typecheck/build；`test_class_rename.py` 5 项；浏览器交互待验收） |
 | FE-22 | 导出类别名 | 导出页按项目类别列出「导出类别名」，默认原名；改动进入 `ExportIn.class_names`，preview 与最终 `classes.txt`/COCO categories 使用输出名，不改项目数据 | ✅（typecheck/build；`test_export_class_names_override_preview_and_files`） |
+| FE-23 | 给已有项目添加图片 | 工作台「添加图片」浏览白名单目录并扫描；root 内目录按项目根生成 rel_path，root 外目录写 `settings.sources` 并用稳定别名做前缀；不复制原图，重复扫描不重复入库；扫描后图库/总数立即刷新 | ✅（typecheck/build；Firefox headless：临时项目 2→4 张，`ext_batch/190001.jpg`，二次扫描 added=0；`test_add_images.py` 3 项） |
+| FE-24 | 离开编辑页先保存 | 直接编辑模式下点「完成编辑」或「← 工作台」，有未保存修改时先 PUT 保存，成功才离开；失败留在原图并显示原因（原先会确认后直接丢弃）。Ctrl+S 改为全局保存，焦点在类别下拉/输入框时也生效（原先被按键过滤提前 return） | ✅（Firefox headless：画框→完成编辑后 GET 到 1 条 manual 标注并回到工作台；焦点在类别 SELECT 上按 Ctrl+S 同样 PUT 200） |
+| FE-25 | 标注读取与 mask 渲染优化 | 元数据与 masks 并行、元数据先出框/轮廓；Worker 解码 + 共享 LRU；显示图 WebP；相邻图空闲预取；保存重映射不破坏 | ✅（`test_annotations_read.py` 5 项 + `test_image_assets.py` 7 项 + typecheck/build + 真实项目接口对比；浏览器交互待人工验收） |
+| FE-26 | Agent SSE 流式输出 | 逐 token 输出按 rAF+字符预算平滑逐字显示（短回答最短展示、积压追平），草稿保留到落库消息原子替换；工具事件刷新、心跳与停止、confirm 幂等重放、旧 JSON 端点兼容 | ✅（`test_agent_stream.py` 10 项 + typecheck/build + 真实 DeepSeek SSE 流式问答 3 delta/1.65s done 验收；浏览器视觉节奏待人工验收） |
+| FE-27 | 前端图像/图库加载加速 | `/display` 约 100KB WebP 替代 2MB 原图；画布/对比/预取全切换；复核页 hint 立即切图；元数据+masks 并行；SQLite 只读连接复用、JSON gzip/直接编码；缩略图内存 LRU/续跑预热 | ✅（`test_image_assets.py` 7 项 + 真实项目接口实测：标注元数据 app 7.4ms、masks 9.7ms、缩略图 2.3ms、显示图 107KB app 2.9ms、500 图列表 gzip 16KB app 15.7ms；浏览器交互待人工验收） |
+| FE-28 | VLM/embedding 本地 SSD 冷启动优化 | 本地权重副本优先（缺失回退 FUSE）；视觉服务启动后台预加载 VLM；health 显示模型/加载耗时；空闲卸载后从本地盘重载；auto review 使用配置超时 | ✅（本机复制 8.3G/4.0G 权重；实测 VLM 首次本地冷加载 16.4s、空闲卸载后重载 3.7s、冷加载+verify 5.65s；`/health` loaded/load_seconds 正常；`test_vlm_review.py` 超时断言） |
 
 **结论**：v0.2 核心链路（导入 → 对比 → 逐实例决策 → 复核收尾 → 导出 → 删除批次）
-已被自动化覆盖并通过；当前全量 323 项单测（含回归评测）全部通过，导入对比冒烟 29/29，
+已被自动化覆盖并通过；当前全量 378 项单测（含回归评测）全部通过，导入对比冒烟 29/29，
 前端 typecheck/build 通过，全量测试未出现新增失败。尚未自动化的是浏览器内对比画布的缩放、点选与视觉叠加，
 发布前需按 `smoke_frontend.py` + 手工走一遍导入/对比/决策流程。
 
@@ -485,11 +534,12 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 **结论**：慢的主要原因是“浏览时读全量图片头 + 8 线程 + 多 API 进程抢锁”，不是死锁；
 优化后目录浏览基本即时，4500 张项目索引约 16~20s，索引期间接口仍可响应。
 
-### 3.7 固定回归评测（2026-11-25）
+### 3.7 固定回归评测（2026-11-25，2026-12-11 扩到 2000 张）
 
-固定 450 张、4 个数据集、8 个代表类的回归集；清单 `benchmarks/regression_v1.json`
-（seed=42），配置 `benchmarks/regression_v1.yaml`。指标定义、基线数值和每次运行的
-变更/状态都记录在 [benchmarks.md](benchmarks.md)。
+固定 2000 张、5 个数据集（新增 LLVIP）、9 个代表类的回归集；清单
+`benchmarks/regression_v1.json`（seed=42），配置 `benchmarks/regression_v1.yaml`。
+清单变了以后旧 `baseline.json` 会被判为 `set-changed`，需要重建基线才能继续比较。
+指标定义、基线数值和每次运行的变更/状态都记录在 [benchmarks.md](benchmarks.md)。
 
 ```bash
 # 构建固定清单 + 运行时软链接（只做一次）
@@ -497,15 +547,15 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 
 # 第一次：纯 SAM3 固定基线（只允许跑一次，写 benchmarks/baseline.json）
 /home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py baseline \
-    --change "初始纯 SAM3 固定基线" --record
+    --change "初始纯 SAM3 固定基线"
 
-# 之后每次改动：Agent 多轮对话 → 计划确认 → 8 个单类任务
+# 之后每次改动：Agent 多轮对话 → 计划确认 → 9 个单类任务
 /home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py run \
-    --change "worker NMS 包含度 0.85→0.9" --record
+    --change "worker NMS 包含度 0.85→0.9"
 
 # 中断后续跑：复用同名项目，只补没跑完的类别（任务复用按「类别 + 图片集」匹配）
 /home/ddc/miniconda3/envs/drop/bin/python scripts/bench_regression.py run \
-    --reuse-project --skip-existing --change "…" --record
+    --reuse-project --skip-existing --change "…"
 ```
 
 - 指标：实例召回/精确率@0.5、像素 micro IoU、零检出率、复核命中率、复核召回率、人工修正率；
@@ -518,14 +568,14 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
   要求 baseline 与本次 GPU/dtype 一致。
 - 初始纯 SAM3 基线（2026-11-25）：实例召回 **0.617**、精确率 0.381、像素 IoU 0.957、
   零检出率 0.016、复核命中率 0.316、复核召回率 **0.083**、修正率 0.915；
-  分类别表、复核短板结论和运行历史在 [benchmarks.md](benchmarks.md)。
-- 首次 Agent 候选（2026-11-26）：召回 0.617→**0.651**、精确率 0.381→0.296、
-  像素 IoU 0.958、零检出率 0.004、复核命中率 0.632、复核召回率 0.211、
-  修正率 0.915→0.932；状态 **mixed**。Agent 给 Cityscapes 4 类和 buoy 开了 tiling：
-  Cityscapes 召回 +0.040 但精确率 0.333→0.264，buoy 精确率 0.523→0.181、修正率 0.669→0.897。
-  逐类分析见 [benchmarks.md](benchmarks.md#首次-agent-候选分析2026-11-26)。
-- 纯 SAM3 基线约 50–70 分钟；Agent 候选约 1–2 小时（Agent 可能启用 tiling）；
-  跑时不要同时跑其他标注任务。
+  分类别表与完整结果见 [benchmarks.md](benchmarks.md) 和 `data/benchmarks/<run_id>/`。
+- 2000 张纯 SAM3 基线（2026-12-11）：召回 0.6608、精确率 0.4324、像素 IoU 0.9552、
+  复核召回 0.3736、修正率 0.9215；引擎 0.673 s/图、墙钟 4.437 s/图。
+- 当前 Agent（2026-12-14）：召回 0.6609、精确率 0.4294、像素 IoU 0.9553、
+  复核召回 0.4890、修正率 0.9224；引擎 0.585 s/图、墙钟 3.622 s/图；状态 **improved**。
+  两轮 GPU 不同（均为 A6000 bf16），质量可比，耗时仅作参考。
+- 单轮墙钟约 3.4–4.2 小时（2000 张，含 FUSE 解码与 mask 落盘）；
+  跑时不要同时跑其他标注任务。分类别质量与耗时表见 [benchmarks.md](benchmarks.md)。
 - 每次运行重建「回归集 v1」项目（结果在 `data/benchmarks/<run_id>/`），
   Agent 运行保存完整 transcript 到 `agent/` 子目录。
 - 结果与 `benchmarks/baseline.json` 比较，状态 `improved/mixed/ok/regression/partial/fail`：
@@ -542,13 +592,13 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | 改动 | 至少跑 |
 |---|---|
 | Agent 工具/提示词 | `smoke_agent.py` + `smoke_tools.py` |
-| Agent 回答/确认卡片/模型加载 | `npm run typecheck` + `npm run build` + `smoke_agent.py`；纯文本问答后确认 worker/vision 日志没有 SAM3/VLM 加载；需要预热时 `POST /api/agent/warmup` |
+| Agent 回答/确认卡片/模型加载/SSE 流式 | `pytest tests/test_agent_stream.py` + `npm run typecheck` + `npm run build` + `smoke_agent.py`；纯文本问答后确认 worker/vision 日志没有 SAM3/VLM 加载；需要预热时 `POST /api/agent/warmup` |
 | 长会话/摘要/迁移 | `pytest tests/test_session_summary.py tests/test_migration.py tests/test_reliability.py`；真实长会话对比摘要前后 prompt tokens |
 | 图库性能/网络定位 | `python scripts/perf_probe.py`（直连/代理/隧道）+ 浏览器 Network 看 `Server-Timing`/TTFB |
 | worker / SAM3 | `smoke_sam3.sh` + `e2e_test.py`（小样本） |
 | 视觉工具 | `smoke_vision.py` + `test_vision.py` |
 | 导出器 | `pytest tests/test_exporters.py tests/test_split.py` |
-| 前端画布/交互 | `npm run typecheck` + `npm run build` + `smoke_frontend.py` + 手动冒烟 |
+| 前端画布/交互/标注读取 | `pytest tests/test_annotations_read.py tests/test_image_assets.py` + `npm run typecheck` + `npm run build` + `smoke_frontend.py` + 手动冒烟 |
 | 启动脚本/端口 | `./scripts/start_all.sh status` + 确认 5173 监听进程 cwd 为当前工作区 |
 | 部署/网络 | `/health`、`/api/config`、WebSocket、一张自动标注 |
 | 数据模型 | `pytest tests/test_quality.py tests/test_rle.py` + e2e |
@@ -557,7 +607,7 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | 对比匹配/决策 | `pytest tests/test_comparison_match.py tests/test_comparison_actions.py` + `smoke_import_compare.py` |
 | 对比收尾/候选清理 | `pytest tests/test_comparison_actions.py -k finalize` + 手工「完成对比」三选一 |
 | 前端导入/对比 UI | `npm run typecheck` + `npm run build` + 手工走导入→对比→决策→完成对比 |
-| worker / 模型 / 提示词 / Agent 改动 | `python scripts/bench_regression.py run --change "…" --record`（先确认基线已存在） |
+| worker / 模型 / 提示词 / Agent 改动 | `python scripts/bench_regression.py run --change "…"`（先确认基线已存在；结果在 `data/benchmarks/<run_id>/`） |
 | 评测指标口径 | `pytest tests/test_bench_metrics.py` |
 
 ---
@@ -568,7 +618,7 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 - `smoke_agent.py`、`smoke_tools.py`、`smoke_import_compare.py` 全绿；
 - v0.2 导入/对比：COCO/YOLO 导入、五类差异、五种逐实例动作、导出验证通过；
 - 回归评测：基线已记录在 `benchmarks/baseline.json`；改动后 `run` 的状态不是
-  `regression`（若是，需在历史表说明原因并决定是否接受）；
+  `regression`（若是，需在变更说明里记录原因并决定是否接受）；
 - 单元测试无**新增**失败；已有失败需有明确记录；
 - 前端 `npm run build` 通过；
 - 部署环境 `/health`、登录、WebSocket、一张自动标注验证通过。
@@ -585,7 +635,7 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | 新增测试/脚本 | 本文「测试矩阵/回归清单」 |
 | 组件、数据流、数据模型变化 | `architecture.md` |
 | 需求优先级/验收标准变化 | `requirements.md` |
-| 每次回归运行 | `benchmarks.md` 历史表（`bench_regression.py ... --record` 自动追加） |
+| 每次回归运行 | 完整结果在 `data/benchmarks/<run_id>/`；需要长期对比时更新 `benchmarks.md` 的汇总表 |
 | 每次发布 | 更新三份文档顶部的版本/日期与测试结果 |
 
 `docs/ops/` 下的部署手册、部署基础知识、3D 调研属于**本地运维资料**，

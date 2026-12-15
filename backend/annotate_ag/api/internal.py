@@ -11,6 +11,8 @@ worker 是**主动拉取**的（claim），这样：
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -28,10 +30,20 @@ router = APIRouter()
 # 记录各 worker 的最后心跳，用于 /internal/workers 观测
 _WORKERS: dict[str, float] = {}
 
+# task_progress 事件写库的节流状态：进度本身每张图都写 task 表，
+# 但每张图插一条 event 会额外产生一次 SQLite 写事务。
+_PROGRESS_EVENT_LOCK = threading.Lock()
+_LAST_PROGRESS_EVENT: dict[str, float] = {}
+
 
 class ClaimIn(BaseModel):
     worker_id: str
     capabilities: list[str] = Field(default_factory=list)
+
+
+class ReleaseIn(BaseModel):
+    worker_id: str
+    job_id: int
 
 
 class ProgressIn(BaseModel):
@@ -81,6 +93,14 @@ def claim(body: ClaimIn) -> dict:
     return {"job": job}
 
 
+@router.post("/release")
+def release(body: ReleaseIn) -> dict:
+    """退回预认领（claim-ahead）但尚未开始执行的作业。"""
+    _WORKERS[body.worker_id] = db.now()
+    released = repo.release_job(body.job_id, body.worker_id)
+    return {"ok": True, "released": released}
+
+
 @router.post("/heartbeat")
 def heartbeat(body: HeartbeatIn) -> dict:
     """续租。worker 处理大图耗时长，不续租会被判为掉线而重派。"""
@@ -126,23 +146,30 @@ def submit_result(body: ResultIn) -> dict:
             status_code=409, detail=f"任务状态为 {task['state']}，拒绝迟到结果"
         )
 
+    t_result_start = time.perf_counter()
+    has_comparison = bool(task.get("comparison_id"))
     image = repo.get_image(body.image_id)
     if image is None:
-        repo.complete_job(body.job_id, {}, state="failed", error="图片记录不存在")
+        _complete_and_advance(
+            body.job_id, task["id"], {}, state="failed",
+            error="图片记录不存在", has_comparison=has_comparison,
+        )
         return {"ok": False, "error": "图片记录不存在"}
     if image["project_id"] != task["project_id"]:
         raise HTTPException(status_code=409, detail="图片与任务不属于同一项目")
 
     if body.error:
-        repo.complete_job(body.job_id, {}, state="failed", error=body.error)
-        _bump_task(task["id"])
+        _complete_and_advance(
+            body.job_id, task["id"], {}, state="failed",
+            error=body.error, has_comparison=has_comparison,
+        )
         return {"ok": False, "error": body.error}
 
     project_id = image["project_id"]
     spec = TaskSpec.model_validate(task["spec_json"])
 
     # 对比任务：候选写独立表，不碰主 annotation/mask
-    if task.get("comparison_id"):
+    if has_comparison:
         from ..services import comparison as comparison_service
 
         try:
@@ -154,69 +181,85 @@ def submit_result(body: ResultIn) -> dict:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except comparison_service.ComparisonError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        repo.complete_job(body.job_id, result, state="done")
-        _bump_task(task["id"])
+        _complete_and_advance(
+            body.job_id, task["id"], result, state="done",
+            has_comparison=True,
+        )
         return {"ok": True, **result}
 
     # worker 会按类别逐次推理，并在每条检测上带 class_name。
     # 这里按类别映射落库；单类别任务行为与以前一致。
     if not spec.classes:
-        repo.complete_job(body.job_id, {}, state="failed", error="TaskSpec 没有类别")
-        _bump_task(task["id"])
+        _complete_and_advance(
+            body.job_id, task["id"], {}, state="failed",
+            error="TaskSpec 没有类别", has_comparison=has_comparison,
+        )
         return {"ok": False, "error": "TaskSpec 没有类别"}
 
-    class_rows: dict[str, int] = {}
-    for c in spec.classes:
-        row = repo.find_or_create_class(
-            project_id, name=c.name, name_en=c.name_en
-        )
-        class_rows[c.name] = int(row["id"])
-    repo.normalize_class_colors(project_id)
+    class_rows, primary_id, primary_name, needs_normalize = (
+        repo.ensure_task_classes(project_id, spec.classes)
+    )
+    if needs_normalize:
+        repo.normalize_class_colors(project_id)
     primary = spec.primary_class()
-    primary_id = class_rows[primary.name] if primary else next(iter(class_rows.values()))
 
     # 覆盖式写入：重跑同一张图时先清掉该图所有任务类别的自动标注，
-    # 但**保留人工标注**（source 为 manual/edited），否则重跑会抹掉人的修正
-    for cid in set(class_rows.values()):
-        _clear_auto_annotations(body.image_id, cid)
-
-    with repo.locked_masks(project_id, body.image_id):
-        mask_index_base = len(repo.read_masks(project_id, body.image_id))
-        if body.masks:
-            existing = repo.read_masks(project_id, body.image_id)
-            repo.write_masks(project_id, body.image_id, [*existing, *body.masks])
-
-    written = 0
-    class_counts: dict[str, int] = {}
-    for det in body.detections:
-        bbox = det.get("bbox") or []
-        if len(bbox) < 4:
-            continue
-        cname = str(det.get("class_name") or (primary.name if primary else ""))
-        class_id = class_rows.get(cname, primary_id)
-        if cname not in class_rows:
-            logger.warning(
-                "任务 %s 的检测带了未知类别 %r，归到主类别", task["id"], cname
-            )
-            cname = primary.name if primary else cname
-        mi = int(det.get("mask_index", -1))
-        if mi >= 0:
-            mi += mask_index_base
-        repo.add_annotation(
-            image_id=body.image_id, class_id=class_id, bbox=bbox,
-            polygon=det.get("polygon") or [], mask_index=mi,
-            area=float(det.get("area", 0.0)), score=float(det.get("score", 0.0)),
-            clip_score=float(det.get("clip_score", 0.0)),
-            source="auto", model="sam3", prompt=str(det.get("label", "")),
+    # 但**保留人工标注**（source 为 manual/edited），否则重跑会抹掉人的修正。
+    # 整图写锁覆盖 mask 读改写 + 标注批量落库，避免与人工保存/其他 worker 交错。
+    with repo.locked_image(project_id, body.image_id):
+        mask_index_base = 0
+        existing_masks: list[dict] = []
+        # 只有结果带 mask 或检测引用了 mask 时才需要读现有 mask 文件。
+        need_existing_masks = bool(body.masks) or any(
+            int(det.get("mask_index", -1)) >= 0 for det in body.detections
         )
-        written += 1
-        class_counts[cname] = class_counts.get(cname, 0) + 1
+        if need_existing_masks:
+            existing_masks = repo.read_masks(project_id, body.image_id)
+            mask_index_base = len(existing_masks)
+        if body.masks:
+            repo.write_masks(
+                project_id, body.image_id, [*existing_masks, *body.masks],
+            )
 
-    # 图片状态：有检出且置信度都还行 -> auto；零检出 -> 保持 unlabeled 但记一笔
-    if written:
-        repo.set_image_status(body.image_id, "auto")
-    else:
-        repo.set_image_status(body.image_id, "empty")
+        items: list[dict[str, Any]] = []
+        class_counts: dict[str, int] = {}
+        for det in body.detections:
+            bbox = det.get("bbox") or []
+            if len(bbox) < 4:
+                continue
+            cname = str(det.get("class_name") or primary_name)
+            class_id = class_rows.get(cname, primary_id)
+            if cname not in class_rows:
+                logger.warning(
+                    "任务 %s 的检测带了未知类别 %r，归到主类别",
+                    task["id"], cname,
+                )
+                cname = primary_name or cname
+            mi = int(det.get("mask_index", -1))
+            if mi >= 0:
+                mi += mask_index_base
+            items.append({
+                "class_id": class_id,
+                "bbox": bbox,
+                "polygon": det.get("polygon") or [],
+                "mask_index": mi,
+                "area": float(det.get("area", 0.0)),
+                "score": float(det.get("score", 0.0)),
+                "clip_score": float(det.get("clip_score", 0.0)),
+                "source": "auto",
+                "model": "sam3",
+                "prompt": str(det.get("label", "")),
+            })
+            class_counts[cname] = class_counts.get(cname, 0) + 1
+
+        written = len(items)
+        # 图片状态：有检出 -> auto；零检出 -> empty（与原行为一致）
+        repo.persist_auto_annotations(
+            body.image_id,
+            list(class_rows.values()),
+            items,
+            status="auto" if written else "empty",
+        )
 
     # 基础校验信号：probe 校准 + 全局保守默认值
     cfg = get_config()
@@ -285,30 +328,35 @@ def submit_result(body: ResultIn) -> dict:
         "review_score": signals["review_score"],
         "timings": body.timings,
     }
-    repo.complete_job(body.job_id, result, state="done")
-    _bump_task(task["id"])
+    _complete_and_advance(
+        body.job_id, task["id"], result, state="done",
+        has_comparison=has_comparison,
+    )
+    logger.debug(
+        "result job=%s image=%s written=%d masks=%d %.3fs",
+        body.job_id, body.image_id, written, len(body.masks),
+        time.perf_counter() - t_result_start,
+    )
 
     return {"ok": True, **result}
 
 
-def _clear_auto_annotations(image_id: int, class_id: int) -> int:
-    """清掉该图该类别下的自动标注（保留人工的）。"""
-    return db.update(
-        "annotation",
-        {"deleted_at": db.now(), "updated_at": db.now()},
-        "image_id = ? AND class_id = ? AND source = 'auto' AND deleted_at IS NULL",
-        (image_id, class_id),
+def _complete_and_advance(
+    job_id: int,
+    task_id: str,
+    result: dict,
+    *,
+    state: str = "done",
+    error: str = "",
+    has_comparison: bool = False,
+) -> dict[str, Any]:
+    outcome = repo.complete_job_and_advance(
+        job_id, task_id, result, state=state, error=error,
     )
-
-
-def _bump_task(task_id: str) -> None:
-    p = repo.task_progress(task_id)
-    repo.update_task(task_id, done=p["done"], failed=p["failed"])
-    if p["total"] and p["done"] + p["failed"] >= p["total"]:
-        repo.update_task(
-            task_id, state="done" if p["failed"] == 0 else "partial",
-            finished_at=db.now(),
-        )
+    p = outcome["progress"]
+    if outcome["finished"]:
+        with _PROGRESS_EVENT_LOCK:
+            _LAST_PROGRESS_EVENT.pop(task_id, None)
         db.emit_event("task_finished", p, task_id=task_id)
         # 任务完成后的有预算 VLM 抽查（daemon 线程，不阻塞结果回写）
         try:
@@ -318,13 +366,24 @@ def _bump_task(task_id: str) -> None:
         except Exception:  # noqa: BLE001
             logger.exception("调度自动 VLM 复核失败 task=%s", task_id)
     else:
-        db.emit_event("task_progress", p, task_id=task_id)
-    try:
-        from ..services import comparison as comparison_service
+        interval = float(get_config().get("tasks.progress_event_interval", 0.5))
+        now = time.time()
+        emit = False
+        with _PROGRESS_EVENT_LOCK:
+            last = _LAST_PROGRESS_EVENT.get(task_id)
+            if last is None or now - last >= interval:
+                _LAST_PROGRESS_EVENT[task_id] = now
+                emit = True
+        if emit:
+            db.emit_event("task_progress", p, task_id=task_id)
+    if has_comparison:
+        try:
+            from ..services import comparison as comparison_service
 
-        comparison_service.sync_task_state(task_id)
-    except Exception:  # noqa: BLE001
-        logger.exception("同步对比任务状态失败 task=%s", task_id)
+            comparison_service.sync_task_state(task_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("同步对比任务状态失败 task=%s", task_id)
+    return outcome
 
 
 @router.get("/workers")

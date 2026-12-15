@@ -29,7 +29,10 @@ Agent 还支持：重复/嵌套标注分析与清理（人工标注优先保留�
 
 - 回答按 Markdown 渲染（标题、列表、表格、加粗、段落间距），长数字/档位不再是一大段；
 - 只有工具调用、没有文字的轮次显示成一行工具轨迹，不再出现「（无文字）」气泡；
-- 处理中每 2 秒回读会话，显示「正在执行 probe_prompt / 已完成 …」；
+- 回答通过 SSE 流式输出（发送/确认均逐 token 推送；前端按 rAF+字符预算平滑逐字
+  显示，短回答也有最短展示时间、输出很急时加速追平，草稿保留到落库 Markdown 消息
+  原子替换；工具进度事件即时刷新；停止按钮在下一个 chunk 前中断生成；流断开时
+  回退 2 秒回读兜底）；
 - 提问 / 计划 / 删除确认卡片在固定选项之外都有「其他（自己填写）」；提交意见时
   不会执行原动作，而是把意见交给 Agent 重新规划；
 - 对话变长也不会压扁确认卡片：对话列表自己滚动，卡片保持完整高度、按钮始终可见，
@@ -41,9 +44,10 @@ Agent 还支持：重复/嵌套标注分析与清理（人工标注优先保留�
   模型先核对现状再决定是否重跑；
 - 中央区域的探测拼图支持 `Ctrl/Cmd+滚轮` 缩放、普通滚轮上下移动、`Shift+滚轮`
   左右移动、拖动平移、`F` 适应窗口；
-- **模型按需加载**：API 启动、打开 Agent 面板、聚焦输入框都不会预热 SAM3/VLM；
-  只有第一次真正调用 probe/视觉工具时才加载，纯文本问答不占额外显存。需要提前
-  加载时用 `POST /api/agent/warmup`，或设 `agent.warmup_on_startup: true`；
+- **模型按需加载**：API 启动、打开 Agent 面板、聚焦输入框都不会预热 SAM3；VLM 由
+  独立 Vision 服务启动后台预加载（权重优先读本地 SSD 副本，避免 FUSE 读盘卡数分钟），
+  并在空闲后卸载、下次请求从本地盘重载；纯文本问答不占额外显存。需要 API 侧提前
+  加载 SAM3 时用 `POST /api/agent/warmup`，或设 `agent.warmup_on_startup: true`；
   处理中的「SAM3/VLM 冷加载」提示只在 probe/视觉工具阶段出现；
 - **长会话滚动摘要**：较早消息在后台压缩成摘要，最近若干条保留原文，Mem0 继续存
   长期事实；`agent.history.summary_enabled: false` 可关闭。`list_messages` 已改为
@@ -135,7 +139,7 @@ probe/export/VLM 在步骤之间检查，不杀线程。全部设为 0 可关闭
 pytest tests/test_session_summary.py tests/test_migration.py -q
 ```
 
-### 视觉能力（方案 D：embedding 常开 + VLM 按需）
+### 视觉能力（方案 D：embedding 常开 + VLM 按需，启动后台预加载）
 
 Agent 现在能通过本地视觉栈获取**文字化的视觉证据**：
 
@@ -196,14 +200,20 @@ embedding 默认 `Qwen3-VL-Embedding-2B`，VLM 默认 `Qwen3-VL-4B-Instruct`。
 `VISION_DEVICE` / `VISION_EMBED_DEVICE` / `VISION_VLM_DEVICE` 默认 `auto`：
 加载时按空闲显存选卡，bf16 优先 Ampere、Turing 自动回退 fp16；VLM OOM 会换卡重试。
 VLM 输入按 `VISION_VLM_MAX_PIXELS`（默认 2MP）等比缩小，加载/生成时显式设置
-当前卡，避免线程池跨卡 staging 把单次查验拖到几十秒。
+当前卡，避免线程池跨卡 staging 把单次查验拖到几十秒。权重默认优先使用本地 SSD
+副本（`VISION_VLM_LOCAL_MODEL` / `VISION_EMBED_LOCAL_MODEL`，默认
+`/home/ddc/models/Qwen3-VL-*`；存在完整权重才生效，否则回退 `VISION_*_MODEL`）；
+视觉服务启动后后台预加载 VLM（`VISION_VLM_WARMUP_ON_STARTUP`，默认 true），
+`/health` 返回实际 `model`、`loaded/loading/load_seconds`。
 视觉服务不可用时，工具返回 `available=false` + 建议，Agent 继续走 probe + 人工确认。
 
 也可以完全不用 Agent：手动框选、画多边形、改类别、导出。
 
 **编辑入口已统一到复核页**：工作台只保留图库、当前图片只读预览（mask + bbox +
 polygon）和 Agent 对话。中央显示的图片在左侧图库中有蓝色高亮框和「当前」徽标，
-切换图片会自动滚动到对应缩略图；悬停缩略图会预取原图，切图时先换底图再等标注。
+切换图片会自动滚动到对应缩略图；画布/对比页/预取统一使用服务端缓存的 `/display`
+WebP（约 100KB，原图 2~10MB），悬停缩略图预取它，切图时先换底图再用缩略图垫底、
+等标注；复核页队列项自带尺寸/缩略图立刻切图。
 顶栏按钮会根据当前是否选中图片显示「编辑当前图」或「复核队列 (N)」；选中图片时
 直接打开 `/p/<pid>/review?image=<id>`，未选图片时打开复核队列。画布右下角还有
 「编辑此图」浮动按钮。**没有待复核项的图片同样可以直接编辑**：直接编辑模式不创建
@@ -227,6 +237,7 @@ polygon）和 Agent 对话。中央显示的图片在左侧图库中有蓝色高
 - `Ctrl/Cmd + 滚轮` 缩放，普通滚轮上下移动，`Shift + 滚轮` 左右移动；
   空格 + 左键或中键拖动平移，`F` 适应窗口；
 - `←` / `→` 切复核队列（有未保存修改会先自动保存），`Ctrl+S` 保存；
+  直接编辑模式下点「完成编辑」或「← 工作台」也会先保存，失败则留在当前图并提示原因；
 - 右侧「本图标注」选中一条后可点「AI 精修选中」，用原框重新分割以贴合边缘。
 
 任务运行中在右侧显示进度条；完成后进度条消失，只出现一次可关闭的完成提醒。
@@ -235,6 +246,10 @@ polygon）和 Agent 对话。中央显示的图片在左侧图库中有蓝色高
 首页项目卡片支持打开、重命名、重新索引和删除（删除会清理该项目的标注/mask/缩略图，
 不会删除原始图片文件）。卡片进度按「已处理 / 总数」计算（无检出、导入过的图都算处理过），
 并额外显示实际有标注的图片数；不再把 imported/empty 漏掉。
+
+工作台顶栏「添加图片」可以把另一个目录加入已有项目：项目根内的目录按相对路径入库，
+根外目录作为额外来源（rel_path 带稳定别名前缀），不复制原图，重复扫描不会产生重复图片；
+扫描项目根本身可发现后来放进目录的新图。
 
 ---
 
@@ -328,9 +343,10 @@ Agent 面板会明确提示，**纯人工标注完全不受影响**。
 | `./scripts/smoke_frontend.py` | Vite 服务 + /api 代理 + 接口齐备 | 否 | **21/21** |
 | `python scripts/perf_probe.py` | 图库接口在直连 / Vite 代理 / 隧道下的 TTFB、总耗时、`Server-Timing` | 否 | 新增 |
 | `scripts/smoke_import_compare.py` | 导入→对比→决策→收尾→候选清理→导出 | 否（隔离临时库） | **29/29** |
-| `scripts/bench_regression.py` | 固定回归集 450 张 / 8 类：纯 SAM3 基线或 Agent 候选 | **是** | 见 [benchmarks.md](docs/spec/benchmarks.md) |
+| `scripts/bench_regression.py` | 固定回归集 2000 张 / 9 类：纯 SAM3 基线或 Agent 候选 | **是** | 见 [benchmarks.md](docs/spec/benchmarks.md) |
 | `scripts/fixed_sample_eval.py` | 8 类 × 16 张固定抽样，逐步比较改动前后的 pred / 精确率 / 边际精度 / 重复对 / 复核召回 / s/图 | **是** | 见 `data/benchmarks/fixed_samples/` |
-| `scripts/profile_annotation.py` | 单图推理耗时拆解（encode / text / grounding / 后处理 / NMS / 序列化），支持多提示词复用 encoder | **是** | 见 [benchmarks.md 耗时板](docs/spec/benchmarks.md) |
+| `scripts/profile_annotation.py` | 单图推理耗时拆解（encode / text / grounding / 后处理 / NMS / 序列化），支持多提示词/缓存池复用 encoder | **是** | 见 [benchmarks.md](docs/spec/benchmarks.md) |
+| `scripts/bench_cross_task.py` | 同一项目两个单类任务的 sequential / concurrent 墙钟与跨任务 encode 命中对比 | **是** | 见 [benchmarks.md](docs/spec/benchmarks.md) |
 | `./scripts/e2e_test.py` | 端到端：索引→标注→复核→导出 | **是** | **25/25** |
 
 端到端那一条是最有说服力的：它指向一个真实文件夹（LLVIP 3463 张），跑完整的
@@ -338,19 +354,21 @@ MVP 链路，并校验导出产物的坐标、类别号、划分结果是否合�
 
 ### 固定回归评测（regression v1）
 
-450 张、4 个数据集、8 个代表类的固定回归集（seed=42），用于比较每次
-worker / 模型 / 提示词 / Agent 改动的收益。指标定义、基线数值和运行历史见
-[docs/spec/benchmarks.md](docs/spec/benchmarks.md)。脚本用 worker 环境（drop）跑：
+2000 张、5 个数据集、9 个代表类的固定回归集（seed=42），用于比较每次
+worker / 模型 / 提示词 / Agent 改动的收益。指标定义与基线/Agent 汇总表见
+[docs/spec/benchmarks.md](docs/spec/benchmarks.md)，每轮完整产物在
+`data/benchmarks/<run_id>/`。清单变化后旧基线会被判为 `set-changed`，
+需要在新清单上重建 baseline。脚本用 worker 环境（drop）跑：
 
 ```bash
 # 构建固定清单 + 软链接（只做一次）
 python scripts/bench_regression.py build
 
 # 第一次：纯 SAM3 固定基线（只允许跑一次）
-python scripts/bench_regression.py baseline --change "初始基线" --record
+python scripts/bench_regression.py baseline --change "初始基线"
 
-# 之后每次改动：Agent 多轮对话 + 计划确认 + 8 个单类任务
-python scripts/bench_regression.py run --change "改了什么" --record
+# 之后每次改动：Agent 多轮对话 + 计划确认 + 9 个单类任务
+python scripts/bench_regression.py run --change "改了什么"
 ```
 
 输出：实例召回/精确率@0.5、像素 micro IoU、零检出率、复核命中率/召回率、
@@ -367,8 +385,35 @@ baseline 与本次 GPU/dtype 一致。状态判定仍用原来的 tolerances；�
 复核命中率 0.632、复核召回率 0.211、修正率 0.932，状态 **mixed**——Agent 给
 Cityscapes 和 buoy 开了 tiling，召回 +0.034 但预测数 +36%、精确率 −0.085，
 buoy 的修正率从 0.669 涨到 0.897。
-完整分类别表、tiling 的收益/代价分析、复核短板和每次运行历史见
+完整分类别表与每轮完整结果（`data/benchmarks/<run_id>/`）见
 [docs/spec/benchmarks.md](docs/spec/benchmarks.md)。
+
+worker 的跨任务复用、流水线与墙钟相关配置在 `configs/default.yaml` 的 `worker:` 段：
+`job_feature_cache_size`（批量任务独立特征池，默认 12；设 0 关闭）、
+`text_cache_size`（prompt 文本 embedding 缓存，默认 32；设 0 关闭）、
+`pull_idle_interval`（队列为空时的轮询间隔，默认 5s；有任务时立即取下一个）。
+多个任务同时排队时 worker 按 `image_id` 交错执行，同一张图的 car/person 任务
+共享 backbone 编码；不再有 `pull_poll_interval` 的固定等待。
+
+结果回传与流水线：`result_queue_size`（异步上传有界队列，默认 4）、
+`result_retry_attempts`（网络/5xx 重试次数，默认 2，4xx 不重试）、
+`result_retry_backoff`（退避基数，默认 1.0s）、`shutdown_drain_timeout`
+（停止时排空队列超时，默认 30s）；`claim_ahead`（预认领 1 个 job，默认 true）、
+`decode_prefetch` / `decode_cache_size`（后台预解码下一张图与 LRU，默认 true/2）、
+`heartbeat_interval`（心跳周期，0=自动）。`/health` 的 `pull` 显示队列深度、
+上传中 job、`upload_failed` 与 `claim_ahead`。
+
+前端标注读取：`/api/images/{id}/annotations?masks=0` 与 `/masks` 并行请求，元数据
+先画框/轮廓；`/masks` 只返回被当前标注引用的 mask（绝对下标稀疏 map，过滤孤儿）；
+mask 在 Web Worker 解码并走共享 LRU 缓存（不支持时回退主线程）。画布显示用
+`/api/images/{id}/display` WebP（首次生成缓存到 `data/display/`），缩略图/显示图带
+内存 LRU + ETag；SQLite 只读连接按线程复用，图片列表/复核 JSON gzip（500 图列表
+约 243KB→16KB）。Agent 对话通过 `/api/agent/sessions/{id}/messages/stream` 与
+`/confirm/stream` 提供 SSE 逐 token / 工具事件流式输出（旧 JSON 端点保留），
+前端按平滑节奏显示草稿并支持停止与断流兜底。
+
+跨任务与流水线墙钟对比用：
+`scripts/bench_cross_task.py --project-id <pid> --mode sequential|concurrent`。
 
 ### 逐步固定抽样评测（2026-12-08）
 
@@ -480,7 +525,7 @@ Annotate_ag/
 │   ├── components/     Canvas/（Konva + viewport）EditorToolbar ImageGrid AgentPanel ClassPanel ...
 │   ├── pages/          Projects Workspace Review Export
 │   └── utils/          rle（COCO RLE 解码）format
-└── data/               DB、缩略图、拼图、mask、导出物（全在大盘上）
+└── data/               DB、缩略图/显示图、拼图、mask、导出物（全在大盘上）
 ```
 
 ---
@@ -617,5 +662,4 @@ Annotate_ag/
 | 类别名称修改 | 已支持：工作台图例双击改名（全项目同步，旧名留作 synonyms，未完成任务 spec 同步）；导出页可另设输出类别名，不改项目数据 |
 | Agent 预算与工具超时 | 已支持：`agent.max_tokens/max_tool_calls/max_seconds` 限制单轮会话；`agent.tool_deadline_seconds` 约束单次工具，长任务在图片/条目之间检查；worker 不可达返回结构化错误。配置为 0 表示不限制 |
 | stuff/语义类标注 | 数据模型是实例式的；道路/建筑/天空只能当大实例画，没有语义分割专用模式 |
-| Agent 流式输出 | `/messages` 仍是同步返回；有耗时计时和「停止」按钮，但不逐 token 推送 |
 | 应用层鉴权 | API 只监听 127.0.0.1；远程请走 SSH 隧道，见上方安全边界 |
