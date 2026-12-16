@@ -5,7 +5,7 @@
   - `scripts/exp_sam3_llvip_finetune.py` 在 LLVIP visible/train 的 300 张官方
     标注上微调了 SAM3 的检测头（delta 权重，person 提示词），在同分布
     LLVIP visible/test 848 张上 AP50 0.8608 -> 0.9246。
-  - `docs/ops/project_model_weights_analysis.md` 提出新建项目自动选权重的
+  - `docs/ops/model_memory_weight_management.md` 提出新建项目自动选权重的
     分层方法：类别硬过滤 -> 文本/图像语义召回（Qwen3-VL-Embedding） ->
     小样本 probe 实测 -> 证据不足回退基座。
 
