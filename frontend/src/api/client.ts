@@ -9,6 +9,7 @@ import type {
   ComparisonImageDetail,
   ComparisonResolveAllResult,
   ComparisonResolveResult,
+  ExportListResponse,
   ExportPreview,
   ExportResult,
   ExportSpecPayload,
@@ -443,6 +444,7 @@ export const api = {
     projectId: string,
     body: {
       export: ExportSpecPayload
+      output_name?: string
       only_verified?: boolean
       image_ids?: number[]
       class_names?: Record<number, string>
@@ -463,8 +465,14 @@ export const api = {
       body: JSON.stringify(body),
       headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
     }),
-  listExports: () =>
-    request<{ exports: { name: string; path: string; size_bytes: number; modified: number }[] }>('/api/exports'),
+  listExports: (projectId?: string, limit?: number) => {
+    const q = new URLSearchParams()
+    if (projectId) q.set('project_id', projectId)
+    if (limit != null) q.set('limit', String(limit))
+    return request<ExportListResponse>(
+      `/api/exports${q.toString() ? `?${q.toString()}` : ''}`,
+    )
+  },
 
   // ---------------- 复核 ----------------
   listReview: (projectId: string, state = 'pending', limit = 200, comparisonId?: string) =>

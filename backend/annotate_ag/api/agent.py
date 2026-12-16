@@ -62,16 +62,55 @@ def create_session(project_id: str, body: SessionIn | None = None) -> dict:
     return {"session": session}
 
 
+_PROBE_PENDING_FIELDS = ("probe_sheet_url", "probe_stats", "probe_context")
+
+
+def _clean_pending_for_client(pending: Any) -> Any:
+    """清理旧的/不相关的探测拼图字段。
+
+    - 普通建任务计划卡片可以展示匹配到的探测拼图；
+    - ask_human 只保留同一轮刚探测的拼图（带 probe_context=same_turn 标记）；
+    - 导出、删除、对比任务以及历史遗留的 ask_human 不展示旧探测拼图。
+    """
+    if not isinstance(pending, dict):
+        return pending
+    action = pending.get("action") or (
+        "ask_human" if pending.get("awaiting_human") else ""
+    )
+    allow = (
+        (action == "create_task" and not pending.get("comparison"))
+        or (action == "ask_human" and pending.get("probe_context") == "same_turn")
+    )
+    out = dict(pending)
+    if allow:
+        out.pop("probe_context", None)
+    else:
+        for key in _PROBE_PENDING_FIELDS:
+            out.pop(key, None)
+    return out
+
+
+def _session_for_client(session: dict | None) -> dict | None:
+    if not session:
+        return session
+    out = dict(session)
+    if "pending_json" in out:
+        out["pending_json"] = _clean_pending_for_client(out.get("pending_json"))
+    return out
+
+
 @router.get("/projects/{project_id}/agent/sessions")
 def list_sessions(project_id: str, limit: int = 30) -> dict:
-    return {"sessions": repo.list_sessions(project_id, limit=limit)}
+    sessions = repo.list_sessions(project_id, limit=limit)
+    return {"sessions": [_session_for_client(s) for s in sessions]}
 
 
 @router.get("/agent/sessions/{session_id}")
 def get_session(session_id: str) -> dict:
-    session = repo.get_session(session_id)
-    if session is None:
+    raw = repo.get_session(session_id)
+    if raw is None:
         raise HTTPException(status_code=404, detail="会话不存在")
+    session = _session_for_client(raw)
     return {
         "session": session,
         "messages": repo.list_messages(session_id),
@@ -496,10 +535,10 @@ def _result_payload(session_id: str, result) -> dict:
     return {
         "reply": result.reply,
         "paused": result.paused,
-        "pending": result.pending,
+        "pending": _clean_pending_for_client(result.pending),
         "tool_trace": result.tool_trace,
         "usage": result.usage,
         "error": result.error,
         "stop_reason": getattr(result, "stop_reason", ""),
-        "session": repo.get_session(session_id),
+        "session": _session_for_client(repo.get_session(session_id)),
     }

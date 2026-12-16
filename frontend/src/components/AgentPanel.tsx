@@ -15,6 +15,8 @@ import type {
   Task,
   TaskSummary,
 } from '../api/types'
+import { formatTime } from '../utils/format'
+import ExportCard from './ExportCard'
 
 export interface AgentPanelProps {
   projectId: string
@@ -159,6 +161,8 @@ export default function AgentPanel({
   const [taskCollapsed, setTaskCollapsed] = useState(false)
   // 用户主动关闭过的任务结果卡；持久化，避免每次打开项目都重新弹出旧任务
   const [taskDismissed, setTaskDismissed] = useState(false)
+  // 导出结果/历史卡片来自落库 tool 消息，刷新会话后仍可恢复；关闭只影响当前会话视图
+  const [dismissedExportCardKey, setDismissedExportCardKey] = useState<string | null>(null)
   // SSE 流式草稿：模型增量文本按平滑节奏逐字显示，完成后与落库消息原子切换
   const [streamText, setStreamText] = useState('')
   const [streamStep, setStreamStep] = useState('')
@@ -183,6 +187,12 @@ export default function AgentPanel({
   useEffect(() => {
     onDataChangedRef.current = onDataChanged
   }, [onDataChanged])
+
+  const exportCard = useMemo(() => extractExportCard(messages), [messages])
+  const showExportCard =
+    Boolean(exportCard) &&
+    exportCard?.key !== dismissedExportCardKey &&
+    !(pending && !busy)
 
   const isAnswered = useCallback(
     (p: AgentPending | null | undefined): boolean =>
@@ -777,9 +787,7 @@ export default function AgentPanel({
     <div className="agent-panel">
       <div className="panel-title">
         Agent
-        <span className="muted small">
-          {healthLabel ? `${healthLabel} · ` : ''}用一句话描述要标注什么
-        </span>
+        {healthLabel && <span className="muted small">{healthLabel}</span>}
       </div>
 
       {reachableWarning && <div className="warn small pad">{reachableWarning}</div>}
@@ -837,10 +845,13 @@ export default function AgentPanel({
 
       {/* 操作卡片放在独立滚动区：对话再长也不能把待确认卡片压扁。
           处理中时不显示选项卡，避免旧卡片在请求返回前继续占着面板。 */}
-      {((pending && !busy) || (taskInfo && !taskDismissed)) && (
+      {((pending && !busy) ||
+        (taskInfo && !taskDismissed) ||
+        showExportCard) && (
         <div className="agent-cards">
           {pending && !busy && (
             <PendingCard
+              projectId={projectId}
               pending={pending}
               busy={busy}
               collapsed={pendingCollapsed}
@@ -848,6 +859,22 @@ export default function AgentPanel({
               onConfirm={confirm}
               onOpenSheet={onOpenSheet}
             />
+          )}
+
+          {showExportCard && exportCard && (
+            exportCard.kind === 'history' ? (
+              <ExportHistoryCard
+                data={exportCard.data}
+                onDismiss={() => setDismissedExportCardKey(exportCard.key)}
+                onOpenExport={() => nav(`/p/${projectId}/export`)}
+              />
+            ) : (
+              <ExportResultCard
+                data={exportCard.data}
+                onDismiss={() => setDismissedExportCardKey(exportCard.key)}
+                onOpenExport={() => nav(`/p/${projectId}/export`)}
+              />
+            )
           )}
 
           {taskInfo && !taskDismissed && (
@@ -1159,6 +1186,225 @@ const TASK_STATE_TEXT: Record<Task['state'], string> = {
   partial: '部分失败',
   failed: '失败',
   cancelled: '已取消',
+}
+
+interface ExportCardMessage {
+  kind: 'result' | 'history'
+  key: string
+  data: Record<string, unknown>
+}
+
+function parseToolData(content: string): Record<string, unknown> | null {
+  try {
+    const v = JSON.parse(content) as unknown
+    return v && typeof v === 'object' && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+/** 从落库 tool 消息中取最新的导出结果或历史查询结果（刷新后可恢复卡片）。 */
+function extractExportCard(messages: AgentMessage[]): ExportCardMessage | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i]
+    if (m.role !== 'tool') continue
+    const data = parseToolData(m.content)
+    if (!data) continue
+    if (m.name === 'export_dataset') {
+      if (data.interrupted) continue
+      const failed =
+        data.ok === false &&
+        typeof data.error === 'string' &&
+        data.cancelled !== true
+      if (data.exported === true || failed) {
+        return { kind: 'result', key: `result-${m.id}`, data }
+      }
+    }
+    if (m.name === 'list_exports') {
+      if (data.ok === false || !Array.isArray(data.exports)) continue
+      return { kind: 'history', key: `history-${m.id}`, data }
+    }
+  }
+  return null
+}
+
+function _numberMap(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const n = Number(v)
+    if (Number.isFinite(n)) out[k] = n
+  }
+  return out
+}
+
+function _historyTime(row: { exported_at?: string | null; modified?: number }): string {
+  if (row.exported_at) {
+    const d = new Date(row.exported_at)
+    if (!Number.isNaN(d.getTime())) {
+      return d.toLocaleString('zh-CN', { hour12: false })
+    }
+  }
+  return formatTime(row.modified ?? null)
+}
+
+function ExportResultCard({
+  data,
+  onDismiss,
+  onOpenExport,
+}: {
+  data: Record<string, unknown>
+  onDismiss: () => void
+  onOpenExport: () => void
+}) {
+  const failed = data.ok === false || data.exported === false
+  const error = typeof data.error === 'string' ? data.error : ''
+  const note = typeof data.note === 'string' ? data.note : ''
+  const outDir = typeof data.out_dir === 'string' ? data.out_dir : ''
+  const outputName = typeof data.output_name === 'string' ? data.output_name : ''
+  const format = typeof data.format === 'string' ? data.format : ''
+  const counts = _numberMap(data.counts)
+  const countsBySplit = _numberMap(data.counts_by_split)
+  const warnings = Array.isArray(data.warnings)
+    ? data.warnings.map(String)
+    : []
+  const samples = Array.isArray(data.sample_files)
+    ? data.sample_files.map(String)
+    : []
+
+  return (
+    <div className="task-result-card export-result-card">
+      <div className="pending-head">
+        <span>
+          {failed ? '导出失败' : '导出完成'}
+          {!failed && outputName ? `：${outputName}` : ''}
+        </span>
+        <span className="card-head-actions">
+          <button type="button" className="card-toggle" onClick={onDismiss}>
+            关闭
+          </button>
+        </span>
+      </div>
+      {failed ? (
+        <>
+          <div className="err small">{error || note || '导出未完成'}</div>
+          {note && error && <p className="muted small">{note}</p>}
+        </>
+      ) : (
+        <div className="result-box export-card-result">
+          <div>
+            输出目录：<code>{outDir || '—'}</code>
+          </div>
+          <div className="muted small">
+            格式：{format || '—'} · 实际写入：{counts.images ?? 0} 张图片 /{' '}
+            {counts.annotations ?? 0} 条标注
+          </div>
+          {Object.keys(countsBySplit).length > 0 && (
+            <div className="muted small">
+              按 split：
+              {Object.entries(countsBySplit)
+                .map(([k, v]) => `${k}=${v}`)
+                .join('，')}
+            </div>
+          )}
+          {warnings.map((w, i) => (
+            <div key={i} className="warn small">
+              ⚠️ {w}
+            </div>
+          ))}
+          {samples.length > 0 && (
+            <details>
+              <summary>产物文件（前 {samples.length} 个）</summary>
+              <pre>{samples.join('\n')}</pre>
+            </details>
+          )}
+        </div>
+      )}
+      <div className="result-actions">
+        <button type="button" className="btn-ghost" onClick={onOpenExport}>
+          打开导出页
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function ExportHistoryCard({
+  data,
+  onDismiss,
+  onOpenExport,
+}: {
+  data: Record<string, unknown>
+  onDismiss: () => void
+  onOpenExport: () => void
+}) {
+  type Row = {
+    name?: string
+    out_dir?: string
+    path?: string
+    output_name?: string
+    format?: string | null
+    counts?: Record<string, unknown>
+    warnings?: unknown[]
+    exported_at?: string | null
+    modified?: number
+  }
+  const rows = (Array.isArray(data.exports) ? data.exports : []).filter(
+    (x): x is Row => Boolean(x) && typeof x === 'object',
+  )
+  const note =
+    typeof data.note === 'string' ? data.note : '当前项目还没有导出记录。'
+
+  return (
+    <div className="task-result-card export-history-card">
+      <div className="pending-head">
+        <span>
+          导出历史{rows.length > 0 ? `（最近 ${rows.length} 条）` : ''}
+        </span>
+        <span className="card-head-actions">
+          <button type="button" className="card-toggle" onClick={onDismiss}>
+            关闭
+          </button>
+        </span>
+      </div>
+      {rows.length === 0 ? (
+        <p className="muted small">{note}</p>
+      ) : (
+        <div className="export-history-list">
+          {rows.map((row, i) => {
+            const counts = _numberMap(row.counts)
+            const warnings = Array.isArray(row.warnings) ? row.warnings : []
+            return (
+              <div key={`${row.name || row.out_dir || i}-${i}`} className="export-history-item">
+                <div className="export-history-title">
+                  <strong className="ellipsis">
+                    {row.output_name || row.name || '导出'}
+                  </strong>
+                  <span className="muted small">
+                    {row.format || '—'} · {_historyTime(row)}
+                  </span>
+                </div>
+                <div className="muted small ellipsis" title={row.out_dir || row.path || ''}>
+                  {row.out_dir || row.path || '—'}
+                </div>
+                <div className="muted small">
+                  图片 {counts.images ?? 0} · 标注 {counts.annotations ?? 0}
+                  {warnings.length > 0 ? ` · ⚠️ ${warnings.length} 条警告` : ''}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+      <div className="result-actions">
+        <button type="button" className="btn-ghost" onClick={onOpenExport}>
+          打开导出页
+        </button>
+      </div>
+    </div>
+  )
 }
 
 /**
@@ -1533,6 +1779,7 @@ function AskHumanCard({
 }
 
 function PendingCard({
+  projectId,
   pending,
   busy,
   collapsed,
@@ -1540,6 +1787,7 @@ function PendingCard({
   onConfirm,
   onOpenSheet,
 }: {
+  projectId: string
   pending: AgentPending
   busy: boolean
   collapsed: boolean
@@ -1547,6 +1795,20 @@ function PendingCard({
   onConfirm: (body: { approved?: boolean; spec?: Record<string, unknown>; answer?: string }) => void
   onOpenSheet?: (url: string) => void
 }) {
+  if (pending.action === 'export_dataset') {
+    return (
+      <ExportCard
+        key={pending.tool_call_id || 'export'}
+        projectId={projectId}
+        pending={pending}
+        busy={busy}
+        collapsed={collapsed}
+        onToggle={onToggle}
+        onConfirm={onConfirm}
+      />
+    )
+  }
+
   if (pending.action === 'ask_human' || pending.awaiting_human) {
     return (
       <AskHumanCard

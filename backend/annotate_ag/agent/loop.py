@@ -244,7 +244,7 @@ class AgentLoop:
                 "note": (
                     "用户没有确认这个动作，而是提出了补充意见。"
                     "请按意见调整方案（必要时重新 probe）；"
-                    "如果要建任务或删除，必须重新生成确认卡片，不要声称已经执行。"
+                    "如果要建任务、删除或导出，必须重新生成确认卡片，不要声称已经执行。"
                 ),
             }
             # 卡片上改过的提示词/阈值/张数也一并交给模型，避免用户改完再放弃。
@@ -256,6 +256,8 @@ class AgentLoop:
             )
         elif action == "delete_annotations":
             result = self._resolve_delete_annotations(approved, pending)
+        elif action == "export_dataset":
+            result = self._resolve_export_dataset(approved, spec or {}, pending)
         elif action == "ask_human":
             result = {"ok": True, "answer": answer or "用户未作答"}
         else:
@@ -291,6 +293,13 @@ class AgentLoop:
         if pending.get("action") == "delete_annotations":
             ids = pending.get("annotation_ids") or []
             return f"用户确认删除 {len(ids)} 条标注：{ids[:20]}"
+        if pending.get("action") == "export_dataset":
+            effective = spec or pending.get("spec") or {}
+            try:
+                text = json.dumps(effective, ensure_ascii=False)
+            except (TypeError, ValueError):
+                text = str(effective)
+            return f"用户确认导出数据集：{text[:800]}"
         if pending.get("comparison"):
             comp = pending["comparison"]
             return (
@@ -515,11 +524,17 @@ class AgentLoop:
 
                 # 工具要求人工介入 → 落库 + 挂起
                 if result.get("needs_confirmation") or result.get("awaiting_human"):
-                    # 探测和建任务常常不在同一轮：Agent 探完先问用户「框对不对」，
-                    # 用户下一条消息才触发 create_task。此时本轮局部变量是空的，
-                    # 要从已落库的工具消息里找回最近一次探测，否则确认卡片没有拼图。
-                    sheet_url, sheet_stats = probe_sheet, probe_stats
-                    if sheet_url is None or sheet_stats is None:
+                    action = str(
+                        result.get("action")
+                        or ("ask_human" if result.get("awaiting_human") else "")
+                    )
+                    sheet_url: str | None = None
+                    sheet_stats: dict[str, Any] | None = None
+                    if action == "create_task" and not result.get("comparison"):
+                        # 探测和建任务常常不在同一轮：Agent 探完先问用户「框对不对」，
+                        # 用户下一条消息才触发 create_task。此时本轮局部变量是空的，
+                        # 要从已落库的工具消息里找回匹配 prompt/tiling 的探测，否则
+                        # 确认卡片没有拼图。对比任务不展示探测拼图，也不回查旧探测。
                         spec = result.get("spec") or {}
                         want_prompt = str(
                             (spec.get("method") or {}).get("prompt") or ""
@@ -527,21 +542,37 @@ class AgentLoop:
                         want_tiling = bool(
                             ((spec.get("method") or {}).get("tiling") or {}).get("enabled")
                         )
-                        found_url, found_stats = self._latest_probe(
-                            want_prompt, tiling=want_tiling,
-                        )
-                        if sheet_url is None:
-                            sheet_url = found_url
-                        if sheet_stats is None:
-                            sheet_stats = found_stats
+                        sheet_url, sheet_stats = probe_sheet, probe_stats
+                        # 同一轮里探测过别的提示词时，也不能把不匹配的拼图带进来
+                        if sheet_stats is not None:
+                            local_prompt = str(sheet_stats.get("prompt") or "")
+                            local_tiling = (
+                                bool(sheet_stats.get("tiling"))
+                                if "tiling" in sheet_stats else want_tiling
+                            )
+                            if ((want_prompt and local_prompt != want_prompt)
+                                    or local_tiling != want_tiling):
+                                sheet_url, sheet_stats = None, None
+                        if sheet_url is None or sheet_stats is None:
+                            sheet_url, sheet_stats = self._latest_probe(
+                                want_prompt, tiling=want_tiling,
+                            )
+                    elif action == "ask_human":
+                        # 仅展示本轮刚刚探测的拼图；绝不在用户下一轮提问时回查
+                        # 历史探测，避免导出格式/类别等无关问题带上旧拼图。
+                        sheet_url, sheet_stats = probe_sheet, probe_stats
                     pending = {
                         **result,
                         "tool_call_id": tc.id,
                         "tool_name": tc.name,
-                        # 让确认卡片能显示探测拼图与统计（模型看不到，人能看到）
-                        "probe_sheet_url": sheet_url,
-                        "probe_stats": sheet_stats,
                     }
+                    if sheet_url is not None or sheet_stats is not None:
+                        # 让确认卡片能显示探测拼图与统计（模型看不到，人能看到）
+                        pending["probe_sheet_url"] = sheet_url
+                        pending["probe_stats"] = sheet_stats
+                        pending["probe_context"] = (
+                            "same_turn" if action == "ask_human" else "plan"
+                        )
                     repo.update_session(
                         self.session_id, state="awaiting_confirm", pending=pending
                     )
@@ -671,6 +702,96 @@ class AgentLoop:
             "total": total,
             "note": "任务已创建，worker 会自动认领执行。用 get_task_status 查看进度。",
         }
+
+    def _resolve_export_dataset(self, approved: bool, spec: dict,
+                                pending: dict[str, Any]) -> dict[str, Any]:
+        """用户确认导出卡片后，复用导出 API 的共享核心执行导出。"""
+        if not approved:
+            return {"ok": True, "cancelled": True, "exported": False,
+                    "note": "用户取消了这次导出。不要声称已经导出。"}
+
+        from ..api.exports import ExportIn, execute_export
+        from ..schemas import ExportSpec
+
+        source: dict[str, Any] = {}
+        pending_spec = pending.get("spec")
+        if isinstance(pending_spec, dict):
+            source.update(pending_spec)
+        if isinstance(spec, dict):
+            # 只接受卡片范围内的字段；project_id 始终取当前会话，避免越权
+            for key in ("export", "output_name", "class_names"):
+                if key in spec:
+                    source[key] = spec[key]
+
+        export_raw = source.get("export")
+        if not isinstance(export_raw, dict):
+            return {"ok": False, "exported": False,
+                    "error": "导出确认卡片缺少导出的 export 配置"}
+        try:
+            export_spec = ExportSpec.model_validate(export_raw)
+            if export_spec.split_mode not in ("none", "ratios"):
+                raise ValueError("Agent 导出卡片只支持 split_mode=none/ratios")
+            raw_names = source.get("class_names") or {}
+            if not isinstance(raw_names, dict):
+                raise ValueError("class_names 必须是 {class_id: 导出名}")
+            known_ids = {int(c["id"]) for c in repo.list_classes(self.project_id)}
+            class_names: dict[int, str] = {}
+            for raw_id, raw_name in raw_names.items():
+                cid = int(raw_id)
+                if cid not in known_ids:
+                    raise ValueError(f"类别 id {cid} 不在当前项目里")
+                name = str(raw_name or "").strip()
+                if name:
+                    class_names[cid] = name
+            body = ExportIn(
+                export=export_spec,
+                output_name=str(source.get("output_name") or ""),
+                class_names=class_names,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "exported": False,
+                    "error": f"导出参数不合法：{exc}"}
+
+        cancel = _cancel_event(self.session_id)
+        if cancel.is_set():
+            return {"ok": True, "cancelled": True, "exported": False,
+                    "note": "用户已停止本次操作，没有执行导出。"}
+
+        def stop_check() -> None:
+            if cancel.is_set():
+                raise RuntimeError("用户已停止本次导出")
+
+        try:
+            payload = execute_export(self.project_id, body, should_stop=stop_check)
+        except Exception as exc:  # noqa: BLE001
+            detail = getattr(exc, "detail", None) or str(exc)
+            if cancel.is_set():
+                return {
+                    "ok": True, "cancelled": True, "exported": False,
+                    "note": "用户已停止本次导出；已写入的部分文件可能保留在导出目录中，"
+                            "请用 list_exports 或查看导出页确认。",
+                }
+            logger.exception("确认后导出失败")
+            return {"ok": False, "exported": False,
+                    "error": f"导出失败：{detail}",
+                    "note": "导出未完成；请检查输出目录与参数后再试。"}
+
+        result = dict(payload)
+        result.update({
+            "ok": True,
+            "exported": True,
+            "project_id": self.project_id,
+            "out_dir": payload.get("out_dir") or "",
+            "output_name": payload.get("output_name") or body.output_name,
+            "note": "导出完成。产物在 data/exports 下。",
+        })
+        db.emit_event(
+            "export_completed",
+            {"out_dir": result.get("out_dir"), "format": result.get("format"),
+             "counts": result.get("counts") or {}},
+            session_id=self.session_id,
+        )
+        return result
 
     def _resolve_delete_annotations(self, approved: bool,
                                     pending: dict[str, Any]) -> dict[str, Any]:
@@ -948,7 +1069,7 @@ def _interrupted_tool_result(name: str) -> dict[str, Any]:
     hints = {
         "create_task": "建任务必须先经用户确认；先查询任务列表，再决定是否重新生成确认卡片。",
         "delete_annotations": "删除必须先经用户确认；先查询这些标注是否还在。",
-        "export_dataset": "导出可能已经写入同一个目录；先查看导出记录，确认后再重跑。",
+        "export_dataset": "导出必须先经用户确认；先调用 list_exports 查看是否已有产物，再决定是否重新生成确认卡片。",
         "probe_prompt": "探测结果没有记录，需要时重新探测。",
         "compare_tiling": "对照探测结果没有记录，需要时重新执行。",
     }

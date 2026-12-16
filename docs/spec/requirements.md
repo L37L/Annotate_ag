@@ -1,6 +1,6 @@
 # Annotate_ag 需求文档
 
-> 版本：0.2.17（2026-12-15）
+> 版本：0.2.18（2026-12-16）
 > 一句话：用自然语言驱动 SAM3，完成图像检测/分割标注、复核与导出的视觉标注工作台。
 
 ---
@@ -181,6 +181,13 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 |---|---|---|
 | R61 | 前端图像与图库真实加速 | 新增 `GET /api/images/{id}/display`：按需生成并缓存 `data/display/<id>.webp`（默认 2560 长边、q82/method2；2048×1024 实测约 107KB vs 原图 2.3MB，源文件 mtime 更新时重建），画布/分栏/对比页/悬停与相邻图预取统一使用 `/display`；`/thumbnail` 与 `/display` 响应进 API 内存 LRU（32MB/64MB）+ ETag/304 + 一周浏览器缓存；`editorStore.loadImage` 并发请求 `annotations?masks=0` 与 `/masks`，元数据先渲染；复核页把队列项的 `width/height/thumb_path` 作为 hint 传给 `loadImage` 立即切底图与缩略图占位；图库页大小 300→500。后端：SQLite 只读连接按线程+库路径复用（FUSE 约 8.5ms/次连接→约 0.1ms/查询）；`gzip_json_response` 跳过 `jsonable_encoder` 直接序列化（保存不可序列化回退）；`list_images` 与 `list_review` 走 gzip JSON，其他大 JSON 由 `SelectiveGZipMiddleware` 压缩（只压 JSON，图片/文件/SSE 直通）；`list_images` 用状态计数求和省一次 count 查询；`annotations_fingerprint` 可复用已加载 annotations 免二次查询；缩略图预热批量默认 2000、按项目游标续跑，`/thumbnail` 与 `/display` 不再算前台 activity 阻塞预热；派生文件按路径锁串行并原子写入 |
 | R62 | VLM/embedding 加载不再被 FUSE 拖慢 | `config.resolve_local_model_dir` 优先使用 `vision.embedding.local_model` / `vision.vlm.local_model`（需含 `config.json` 与非空权重，否则回退 `vision.*.model`）；视觉服务启动完成 embedding 预加载后由后台线程预加载 VLM（`vision.vlm.warmup_on_startup` 默认 true），不阻塞 HTTP 服务就绪；`_ensure_vlm` 记录 `_VLM_LOADING/_VLM_LOAD_SECONDS`，`/health` 返回解析后的模型路径与加载状态；空闲卸载后再次请求从本地 SSD 重载；`VisionClient.verify` 接受 timeout，`review_task_vlm` 使用 `verify.vlm_review.timeout_seconds`（默认 300s） |
+
+### 3.19 Agent 对话式导出数据集（2026-12-16）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R63 | Agent 导出确认卡片与共用导出链路 | `export_dataset` 参数对齐导出页（`format`、`split_mode=none/ratios`、`ratios`、`seed`、`stratified`、`image_mode`、`only_verified`、`include_empty`、`output_name`、`class_names`），默认值同导出页；`class_names` 键支持项目标签名、英文名/同义词或 class_id，统一解析为 `class_id -> 导出标签名`，预览响应额外带项目原始 `class_labels` 供卡片对照展示；工具只调用共享 `build_export_preview` 返回待确认卡片（`needs_confirmation=true`、`action=export_dataset`、`spec`、`export_preview`、输出目录/警告），确认前不创建目录、不写文件；预览复用 `ExportSpec`/`ExportIn`/`_build_snapshot`，不存在的图片/参数错误返回可读 `ToolError`，输出目录解析使用只读路径并提示同名目录覆盖。`AgentLoop.confirm` 的 `export_dataset` 分支调用 `_resolve_export_dataset`：接受卡片编辑后的 `export`/`output_name`/`class_names`（忽略范围外字段），确认后调用共享 `execute_export`（与 `/export` 相同的快照、划分、写盘与 `set_image_split`），取消或「其他」反馈不导出，`should_stop` 响应会话取消，失败返回结构化错误；confirm pending 原子认领与幂等键语义不变，结果作为 tool 消息落库。`ExportOptions.meta` 将 `project_id`/`project_name`/`output_name`/`exported_at` 增量写入 `dataset_stats.json`；新增只读工具 `list_exports` 复用 `list_export_records` 按当前项目查询历史，`GET /api/exports` 支持可选 `project_id`/`limit` 并兼容旧目录（缺元数据的项目过滤不命中，全局列表仍可见）。前端 `ExportCard` 可编辑上述字段并用现有 `/export/preview` 防抖实时刷新（丢弃过期响应），展示数量/划分/分布/警告/目录树/输出目录，预览无图或出错时禁用确认；确认发 `{approved:true, spec}`；结果卡片与历史卡片由落库 `export_dataset`/`list_exports` tool 消息恢复，可关闭并跳转导出页；导出页改为共用导出选项常量并传 `output_name` 预览 |
+| R64 | 确认卡片探测拼图上下文隔离 | 探测拼图只用于与提示词/分块匹配的计划卡片（跨轮按 `spec.method.prompt/tiling` 恢复）或同一轮刚探测后的 `ask_human`；`export_dataset`、`delete_annotations`、对比任务及跨轮 `ask_human` 不再自动附带会话历史中的旧探测拼图；系统提示词明确导出格式、划分、标签名、输出位置/图片处理应直接用 `export_dataset` 卡片，不先用 `ask_human` 询问。API 读取会话时兼容清理旧 pending 中不属于上述范围的 `probe_sheet_url/probe_stats` 字段（新 `ask_human` 以 `probe_context=same_turn` 标记同轮探测，返回客户端时移除内部标记） |
 
 ---
 

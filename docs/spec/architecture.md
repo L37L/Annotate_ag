@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.2.17（2026-12-15）
+> 版本：0.2.18（2026-12-16）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -71,7 +71,7 @@
 | `WorkspacePage` | 图库 + 当前图片只读预览 + Agent 对话；顶栏按是否选中图片显示「编辑当前图」/「复核队列」，画布右下角有「编辑此图」；模型与导入标注同时存在时中央自动上下对照 |
 | `ImageGrid` | 行虚拟化图库；当前显示图片带高亮框 + 「当前」徽标，切换图片自动滚动到可见区域；悬停 400ms 预取 `/display` 显示 WebP（约 100KB，全局限 2 并发、离开取消） |
 | `ReviewPage` | 三栏编辑器：待复核队列 + 画布 + 复核/标注属性；手动/SAM 标注、接受/忽略/修正；支持 `?image=<id>` 直接编辑 |
-| `ExportPage` | 选择格式、划分、导出 |
+| `ExportPage` | 选择格式、划分、导出；与 Agent 导出卡片共用 `ExportSpec`、预览与导出接口 |
 | `EditorToolbar` | 画布上方常驻工具栏：工具、类别、撤销/重做、保存；复核页专用 |
 | `AnnotationCanvas` | Konva 画布：框、多边形、Stage 级拖拽/缩放、SAM 提示；Ctrl+滚轮缩放、滚轮平移；`readOnly` 供工作台复用；`showLegend` 显示当前图类别颜色/数量；mask 只按自身外接框生成离屏 canvas，解码在 Web Worker 完成并走共享 LRU 缓存（无 Worker 时回退主线程） |
 | `SplitCanvas` | 通用上下两栏只读画布：同一底图、共享缩放/平移，逐栏传 masks + 形状；两栏统一用调用方给的类别颜色；mask 与普通画布共用 Worker 解码/缓存，先出框/轮廓后补 mask |
@@ -79,7 +79,7 @@
 | `WorkspaceSplitCanvas` | 工作台适配层：按 `import_id` 拆分模型 / 导入标注；两边都有时用 `SplitCanvas` 上下对照，只有导入标签时回退整图预览 |
 | `AddImagesDialog` | 往已有项目追加图片目录：浏览白名单目录、递归开关、扫描后刷新图库；root 外目录作为额外来源 |
 | `editorStore` | 当前图片的标注状态、选中项、撤销/重做；元数据与稀疏 mask 并行请求，元数据先回立即画框/轮廓、mask 回来再补（`masksLoading`，失败不阻塞编辑）；复核队列项带底图 hint 可立即切图 |
-| `AgentPanel` | 对话（Markdown 渲染 + SSE 流式草稿）、工具轨迹、确认卡片（含「其他」自由输入）、任务进度；草稿按 rAF + 字符预算平滑逐字显示（短回答保证最短展示时间、积压时加速追平），全部显示完再与落库 Markdown 消息原子切换；事件驱动刷新，流断开时回退轮询；对话列表吸收剩余高度并滚动，卡片区 `.agent-cards` 不参与压缩、超高时整体滚动，删除明细在卡片内独立滚动 |
+| `AgentPanel` | 对话（Markdown 渲染 + SSE 流式草稿）、工具轨迹、确认卡片（含「其他」自由输入）、任务进度；草稿按 rAF + 字符预算平滑逐字显示（短回答保证最短展示时间、积压时加速追平），全部显示完再与落库 Markdown 消息原子切换；事件驱动刷新，流断开时回退轮询；对话列表吸收剩余高度并滚动，卡片区 `.agent-cards` 不参与压缩、超高时整体滚动，删除明细在卡片内独立滚动；Agent 导出卡片可编辑参数并实时预览，导出结果/历史卡片由落库 tool 消息恢复 |
 | `SheetViewer` | 中央区域查看探测拼图；Ctrl+滚轮缩放、滚轮/Shift+滚轮平移、拖动、`F` 适应窗口 |
 
 ### 3.2 API（FastAPI）
@@ -93,10 +93,10 @@
 | `api/internal.py` | worker 专用：claim/heartbeat/release/progress/result；结果落库合并（单事务批量写 + 类别映射去重 + 任务推进） |
 | `api/review.py` | 复核队列与处理结果 |
 | `api/quality.py` | 重复/嵌套分析与清理预览 |
-| `api/exports.py` | 导出预览与执行 |
+| `api/exports.py` | 导出预览、执行与历史读取共享核心：`build_export_preview` / `execute_export` / `resolve_export_target` / `list_export_records`，导出路由与 Agent 共用；预览不创建目录 |
 | `api/imports.py` | COCO/YOLO 标签预览、导入、批次列表/删除 |
 | `api/comparisons.py` | 对比任务创建、进度、逐实例决策、收尾 |
-| `api/agent.py` | Agent 会话、消息、确认、记忆管理、健康检查；`/messages/stream` 与 `/confirm/stream` 通过 SSE 推送增量/工具事件/最终结果，旧 JSON 端点兼容 |
+| `api/agent.py` | Agent 会话、消息、确认、记忆管理、健康检查；`/messages/stream` 与 `/confirm/stream` 通过 SSE 推送增量/工具事件/最终结果，旧 JSON 端点兼容；`_clean_pending_for_client` 在读取会话时清理旧的/不相关卡片的探测拼图字段 |
 | `api/ws.py` | 任务进度、Agent 事件 WebSocket |
 | `api/http.py` | JSON 直接 `json.dumps`（不可序列化时回退 `jsonable_encoder`）并按需 gzip；`SelectiveGZipMiddleware` 只压缩 JSON（图片/文件/SSE 直通）；不压缩图片 |
 
@@ -160,8 +160,8 @@
 | 模块 | 职责 |
 |---|---|
 | `agent/llm.py` | OpenAI 兼容 provider（DeepSeek / 本地 vLLM / SGLang）、function calling、JSON 模式、`chat_stream` 增量正文与分片 tool_calls 解析/取消、`auth_required` / `supports_json_mode` / `tool_choice` / `extra_body`、可达性探测 |
-| `agent/tools.py` | 25 个确定性工具（探测、视觉、VLM 抽查、任务、导出等） |
-| `agent/loop.py` | 工具轮次、挂起/确认（含自由意见回灌）、取消（流式下个 chunk 前生效）、`on_event` 流式事件（assistant_start/delta/assistant_done/tool_start/tool_result）、记忆召回/写入、摘要注入 |
+| `agent/tools.py` | 27 个确定性工具（探测、视觉、VLM 抽查、任务、导出卡片、导出历史查询等）；`export_dataset` 只生成预览确认卡片，不写盘 |
+| `agent/loop.py` | 工具轮次、挂起/确认（含自由意见回灌）、取消（流式下个 chunk 前生效）、`on_event` 流式事件（assistant_start/delta/assistant_done/tool_start/tool_result）、记忆召回/写入、摘要注入；`_resolve_export_dataset` 在确认后调用共享导出执行器；探测拼图只挂到按 prompt/tiling 匹配的计划卡片或同一轮探测后的 `ask_human`，不向导出/删除/对比等卡片或跨轮历史回查 |
 | `agent/prompts/system.md` | 系统提示词：流程、视觉能力、成本约束、Markdown 回答风格 |
 | `services/session_summary.py` | 滚动会话摘要：按 user 边界取旧消息、后台调用 LLM、失败保留旧摘要 |
 | `services/warmup.py` | 可选的显式预热（`POST /api/agent/warmup` 或 `agent.warmup_on_startup: true`）；默认不随 API 启动加载 SAM3/VLM |
@@ -315,13 +315,19 @@ API 启动 / 打开 Agent 面板 / 聚焦输入框
        compare_tiling 用同一批图开/关各跑一次，由 plan_policy 给确定性建议；
        SAM3 在第一次真正需要时由 worker 懒加载；VLM 由视觉服务启动后
        后台预加载（本地 SSD 权重优先，空闲自动卸载）；
-  → 若 create_task / create_comparison / delete_annotations / ask_human：
+  → 若 create_task / create_comparison / delete_annotations / export_dataset / ask_human：
        写 pending，会话挂起 awaiting_confirm
         create_task 会把最近一次 probe 的复核校准值写入 verification.review
+        （计划卡片的探测拼图按 spec 的 prompt/tiling 从当前轮或已落库探测恢复；
+          ask_human 只展示本轮刚探测的拼图；导出/删除/对比卡片不附带探测拼图）
+        export_dataset 只调用 build_export_preview 返回可编辑卡片（ExportSpec、
+        output_name、class_names、预览统计与覆盖警告），确认前不落盘
   → 用户确认 POST /confirm
        确认卡片固定选项 + 「其他」自由输入；
        自由输入不执行原动作，作为 tool 结果 + user 消息回灌给模型重新规划
-  → 真正建任务 / 删除 / 继续
+       export_dataset 确认后 _resolve_export_dataset 调 execute_export 写盘，
+       结果落入 tool 消息供前端结果卡片恢复；list_exports 只读项目历史
+  → 真正建任务 / 删除 / 导出 / 继续
   → 回复用户（前端按 Markdown 渲染）；后台写入 Mem0
   → 本轮结束后检查未摘要消息：达到条数/字符阈值就起后台线程压缩旧历史，
     最近 summary_keep_recent 条保留原文；失败保留旧摘要，下轮再试
@@ -532,6 +538,7 @@ run（每步改动前后）
 | 会话预算与工具 deadline 分层 | 会话层累计 token/工具数/墙钟，超限停止并补齐未执行 tool_call；工具层每次调用设置 `ToolContext.deadline`，probe/export/VLM 在图片/条目之间检查；单次 HTTP 另有 connect/read 超时 | 不杀线程（Python 线程无法安全终止）；单次 VLM/HTTP 由 client timeout 兜底；补历史保证下一次模型请求合法 |
 | 记忆写入与删除都带边界 | 失败回合（`out.error` 非空/失败前缀）不写 Mem0；删除前 `get_all(user_id)` 校验 id 归属；`reset` 逐条删指定 user，不用 Mem0 全局 reset | `get_all` 有 1000 条上限；更老记忆会拒绝删除，可先提高上限或分页 |
 | 类别改名以 synonyms 兼容在跑任务 | `update_class` 改 `class_label.name`，把旧名追加进 `synonyms_json`，并同步 pending/running 任务的 `spec_json`；worker 旧 `class_name` 经 `find_or_create_class` 的同义词匹配回到同一行 | 已完成任务保留原 spec/历史；导出名覆盖只在 `ExportIn.class_names`，不回写项目 |
+| Agent 导出复用导出页链路 | `export_dataset` 只构建 `ExportIn`/`ExportSpec` 并调用共享预览，返回待确认卡片；确认后 `AgentLoop._resolve_export_dataset` 调共享 `execute_export`，参数与导出页一致；`list_exports` 复用历史读取 | 卡片只开放 `none`/`ratios` 等导出页范围；预览不创建目录；旧导出缺少项目元数据时项目过滤不命中，全局列表仍可见 |
 
 ---
 
@@ -573,7 +580,7 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`；
 | `/api/tasks` | 任务创建、进度、取消、重试、汇总、耗时聚合（`/timing`）、`rescore_clip`、`vlm_review` |
 | `/api/review` | 复核队列 |
 | `/api/projects/{id}/annotations/analyze|dedupe` | 质量分析 |
-| `/api/projects/{id}/export`、`/api/exports` | 导出 |
+| `/api/projects/{id}/export`、`/api/exports` | 导出预览/执行（幂等）；导出历史（`/api/exports` 支持可选 `project_id`/`limit` 与项目元数据过滤） |
 | `/api/projects/{id}/imports` | 标签预览/导入/批次列表/删除 |
 | `/api/projects/{id}/comparisons`、`/api/comparisons/*` | 对比创建、详情、逐实例决策、收尾 |
 | `/api/agent` | Agent 会话、确认（含自由意见）、`/messages/stream`、`/confirm/stream` SSE、记忆、健康、手动模型预热 |

@@ -10,25 +10,7 @@ import type {
   Project,
 } from '../api/types'
 import { formatBytes, formatTime } from '../utils/format'
-
-const FORMAT_LABEL: Record<string, string> = {
-  'yolo-detect': 'YOLO 检测（class cx cy w h）',
-  'yolo-segment': 'YOLO 分割（class x1 y1 … 多边形）',
-  coco: 'COCO（bbox + segmentation）',
-  voc: 'Pascal VOC（XML）',
-  labelme: 'LabelMe（JSON）',
-}
-
-const DEFAULT: ExportSpecPayload = {
-  format: 'yolo-detect',
-  split_mode: 'none',
-  ratios: [0.8, 0.1, 0.1],
-  seed: 42,
-  stratified: true,
-  image_mode: 'symlink',
-  only_verified: false,
-  include_empty: true,
-}
+import { DEFAULT_EXPORT_SPEC, EXPORT_FORMAT_LABEL } from '../utils/exportSpec'
 
 export default function ExportPage() {
   const { projectId = '' } = useParams()
@@ -36,7 +18,7 @@ export default function ExportPage() {
   const [classes, setClasses] = useState<ClassLabel[]>([])
   // 导出名覆盖：只影响本次产物，不改项目里的类别名
   const [classNames, setClassNames] = useState<Record<number, string>>({})
-  const [spec, setSpec] = useState<ExportSpecPayload>(DEFAULT)
+  const [spec, setSpec] = useState<ExportSpecPayload>({ ...DEFAULT_EXPORT_SPEC })
   const [preview, setPreview] = useState<ExportPreview | null>(null)
   const [result, setResult] = useState<ExportResult | null>(null)
   const [outName, setOutName] = useState('')
@@ -84,6 +66,7 @@ export default function ExportPage() {
     try {
       const p = await api.previewExport(projectId, {
         export: spec,
+        output_name: outName,
         class_names: classNames,
       })
       setPreview(p)
@@ -92,7 +75,7 @@ export default function ExportPage() {
       setError(errorText(e))
       setPreview(null)
     }
-  }, [projectId, spec, classNames])
+  }, [projectId, spec, classNames, outName])
 
   useEffect(() => {
     const t = window.setTimeout(() => void refreshPreview(), 200)
@@ -203,7 +186,7 @@ export default function ExportPage() {
           <div className="field">
             <label>导出格式</label>
             <div className="option-list">
-              {Object.keys(FORMAT_LABEL).map((f) => (
+              {Object.keys(EXPORT_FORMAT_LABEL).map((f) => (
                 <label key={f} className={`option${spec.format === f ? ' active' : ''}`}>
                   <input
                     type="radio"
@@ -211,7 +194,7 @@ export default function ExportPage() {
                     checked={spec.format === f}
                     onChange={() => set('format', f)}
                   />
-                  <span>{FORMAT_LABEL[f]}</span>
+                  <span>{EXPORT_FORMAT_LABEL[f]}</span>
                 </label>
               ))}
             </div>

@@ -57,6 +57,8 @@ class ExportOptions:
     # 可选的取消/超时检查：每张图写盘前后调用一次；抛异常即中止导出。
     # 只在进程内使用（Agent 工具），不参与任何序列化。
     should_stop: Callable[[], None] | None = None
+    # 写入 dataset_stats.json 的附加元数据（项目归属、导出时间等），供历史查询用。
+    meta: dict[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
         if self.fmt not in FORMATS:
@@ -330,6 +332,11 @@ def _write_stats(ctx: ExportContext) -> None:
         "include_empty": ctx.options.include_empty,
         "warnings": ctx.result.warnings,
     }
+    # 增量元数据：旧调用方不传 meta 时保持原有 stats 结构
+    for key in ("project_id", "project_name", "output_name", "exported_at"):
+        value = ctx.options.meta.get(key)
+        if value:
+            payload[key] = value
     (ctx.out_dir / "dataset_stats.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )

@@ -124,6 +124,7 @@ _TOOL_ORDER = (
     "create_task",
     "create_comparison",
     "export_dataset",
+    "list_exports",
     "ask_human",
 )
 
@@ -647,28 +648,72 @@ def tool_schemas() -> list[dict[str, Any]]:
         ),
         tool_schema(
             "export_dataset",
-            "把当前项目的标注导出成数据集。",
+            "生成当前项目的数据集导出确认卡片：只计算预览（数量、划分、类别分布、"
+            "警告、输出目录），不写盘；用户确认卡片后才会真正导出。与导出页参数对齐："
+            "format、split_mode、ratios、seed、stratified、image_mode、only_verified、"
+            "include_empty、output_name、class_names 全部可选；用户已经说出的设置直接"
+            "填入对应参数，未提到的留空使用默认值（yolo-detect、单文件夹、symlink、"
+            "包含空图），用户还能在卡片上修改并实时预览。",
             {
                 "format": {
                     "type": "string",
                     "enum": ["yolo-detect", "yolo-segment", "coco", "voc", "labelme"],
-                    "description": "导出格式",
+                    "description": "导出格式/方法，默认 yolo-detect",
                 },
                 "split_mode": {
                     "type": "string",
                     "enum": ["none", "ratios"],
-                    "description": "none=单文件夹；ratios=按比例分 train/val/test",
+                    "description": "划分方式：none=单文件夹（默认）；ratios=按比例分 train/val/test",
                 },
                 "ratios": {
                     "type": "array", "items": {"type": "number"},
                     "description": "train/val/test 比例，如 [0.8, 0.1, 0.1]",
                 },
+                "seed": {
+                    "type": "integer",
+                    "description": "划分随机种子，默认 42",
+                },
+                "stratified": {
+                    "type": "boolean",
+                    "description": "是否按类别分层划分，默认 true",
+                },
+                "image_mode": {
+                    "type": "string",
+                    "enum": ["symlink", "copy", "none"],
+                    "description": "图片写入方式：symlink（默认）/copy/none（只出标签）",
+                },
                 "only_verified": {
                     "type": "boolean",
-                    "description": "是否只导出人工确认过的标注",
+                    "description": "是否只导出人工确认过的标注，默认 false",
+                },
+                "include_empty": {
+                    "type": "boolean",
+                    "description": "是否包含无标注图片作为背景负样本，默认 true",
+                },
+                "output_name": {
+                    "type": "string",
+                    "description": "导出位置（data/exports 下的目录名）；留空用「项目名_格式」",
+                },
+                "class_names": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "可选：导出标签名称覆盖 {项目标签名或class_id: 导出标签名}，"
+                                   "如 {\"船\": \"ship\"}；只影响本次导出的标签名，不修改项目",
                 },
             },
-            required=["format"],
+            required=[],
+        ),
+        tool_schema(
+            "list_exports",
+            "只读查询当前项目最近的导出记录（输出目录、格式、数量、警告、时间）。"
+            "用于回答「上次导出到哪/导出了多少/有哪些历史导出」；不会触发导出。",
+            {
+                "limit": {
+                    "type": "integer",
+                    "description": "返回最近多少条，默认 10，最多 50",
+                },
+            },
+            required=[],
         ),
         tool_schema(
             "ask_human",
@@ -721,6 +766,7 @@ class ToolRegistry:
             "create_task": self._create_task,
             "create_comparison": self._create_comparison,
             "export_dataset": self._export_dataset,
+            "list_exports": self._list_exports,
             "ask_human": self._ask_human,
         }
 
@@ -2343,54 +2389,156 @@ class ToolRegistry:
                     "「采用新 / 保留原 / 两者都留」；没有独立的对比页面。",
         }
 
-    def _export_dataset(self, format: str, split_mode: str = "none",
+    def _export_dataset(self, format: str = "yolo-detect",
+                        split_mode: str = "none",
                         ratios: list[float] | None = None,
-                        only_verified: bool = False) -> dict[str, Any]:
-        # 导出是有副作用的动作，但产物在 data/exports 下、可重复执行，
-        # 所以这里直接做，不需要额外的人工确认环节。
+                        seed: int = 42,
+                        stratified: bool = True,
+                        image_mode: str = "symlink",
+                        only_verified: bool = False,
+                        include_empty: bool = True,
+                        output_name: str = "",
+                        class_names: dict[str, str] | None = None) -> dict[str, Any]:
+        """只生成确认卡片与预览，不写盘；真正导出在用户确认后由 loop 执行。"""
         self.ctx.check_deadline()
-        from ..api.exports import _build_snapshot  # 复用同一套快照逻辑
-        from ..services.exporters import (
-            ExportOptions,
-            export_dataset as run_export,
-        )
-        from ..services.exporters.split import SplitOptions, assign_splits
+        from ..api.exports import ExportIn, build_export_preview
+        from ..schemas import ExportSpec
 
-        include_empty = not only_verified
-        images, classes = _build_snapshot(
-            self.ctx.project_id, None, only_verified, include_empty
-        )
-        if not images:
-            raise ToolError("没有可导出的图片（可能还没有标注）")
+        project_classes = repo.list_classes(self.ctx.project_id)
+        valid_ids = {int(c["id"]): c for c in project_classes}
+        by_name: dict[str, int] = {}
+        by_en: dict[str, int] = {}
+        for c in project_classes:
+            cid = int(c["id"])
+            label = str(c["name"] or "").strip()
+            if label:
+                by_name.setdefault(label, cid)
+            en = str(c.get("name_en") or "").strip()
+            if en:
+                by_en.setdefault(en.lower(), cid)
+            for syn in c.get("synonyms_json") or []:
+                text = str(syn or "").strip()
+                if text:
+                    by_name.setdefault(text, cid)
+                    by_en.setdefault(text.lower(), cid)
+        overrides: dict[int, str] = {}
+        if class_names:
+            if not isinstance(class_names, dict):
+                raise ToolError(
+                    "class_names 必须是 {项目标签名或class_id: 导出标签名} 的对象"
+                )
+            for raw_key, raw_name in class_names.items():
+                key = str(raw_key).strip()
+                cid: int | None = None
+                try:
+                    maybe_id = int(key)
+                    if maybe_id in valid_ids:
+                        cid = maybe_id
+                except (TypeError, ValueError):
+                    pass
+                if cid is None:
+                    cid = by_name.get(key) or by_en.get(key.lower())
+                if cid is None:
+                    available = "、".join(
+                        f"{c['name']}(id={c['id']})" for c in project_classes
+                    )
+                    raise ToolError(
+                        f"class_names 里的标签 {key!r} 不在当前项目里；"
+                        f"可用标签：{available or '（无）'}"
+                    )
+                name = str(raw_name or "").strip()
+                if name:
+                    overrides[cid] = name
 
-        split_opts = SplitOptions(
-            mode=split_mode,
-            ratios=tuple(ratios or [0.8, 0.1, 0.1]),
-            stratified=True,
-        )
-        items = [(img.image_id, [a.class_id for a in img.annotations]) for img in images]
-        split_result = assign_splits(
-            items, split_opts,
-            rel_paths={img.image_id: img.rel_path for img in images},
-        )
-        for img in images:
-            img.split = split_result.assignment.get(img.image_id, "")
+        try:
+            ratio_values = tuple(float(r) for r in (ratios or (0.8, 0.1, 0.1)))
+            if len(ratio_values) != 3 or any(r < 0 for r in ratio_values):
+                raise ValueError("ratios 必须是 3 个非负数 [train, val, test]")
+            if split_mode == "ratios" and sum(ratio_values) <= 0:
+                raise ValueError("ratios 之和必须大于 0")
+            split_spec = ExportSpec(
+                format=format,
+                split_mode=split_mode,
+                ratios=ratio_values,
+                seed=int(seed),
+                stratified=bool(stratified),
+                image_mode=image_mode,
+                only_verified=bool(only_verified),
+                include_empty=bool(include_empty),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(f"导出参数不合法：{exc}") from exc
 
-        out_name = storage.safe_export_name(
-            f"{self.ctx.project_id}_{format}"
+        body = ExportIn(
+            export=split_spec,
+            output_name=str(output_name or ""),
+            class_names=overrides,
         )
-        out_dir = storage.export_dir(out_name)
-        result = run_export(
-            out_dir=out_dir, classes=classes, images=images,
-            options=ExportOptions(
-                fmt=format, split=split_opts, image_mode="symlink",
-                only_verified=only_verified, include_empty=include_empty,
-                should_stop=self.ctx.check_deadline,
-            ),
-        )
-        payload = result.to_dict()
-        payload["note"] = "导出完成。产物在 data/exports 下。"
-        return payload
+        try:
+            preview = build_export_preview(self.ctx.project_id, body)
+        except Exception as exc:  # noqa: BLE001
+            detail = getattr(exc, "detail", None) or str(exc)
+            raise ToolError(f"无法生成导出预览：{detail}") from exc
+
+        if int(preview.get("counts", {}).get("images", 0)) <= 0:
+            raise ToolError(
+                "没有可导出的图片。若关闭了「包含无标注图片」或开启了"
+                "「只导出人工确认标注」，请调整选项后再试。"
+            )
+
+        # 带上全部类别的当前导出名，前端卡片直接据此编辑；只覆盖本次导出。
+        all_names = {str(c["id"]): str(c["name"]) for c in preview.get("classes", [])}
+        resolved_name = str(preview.get("output_name") or "")
+        out_dir = str(preview.get("out_dir") or "")
+        warnings = list(preview.get("warnings") or [])
+        return {
+            "needs_confirmation": True,
+            "action": "export_dataset",
+            "spec": {
+                "export": preview["options"],
+                "output_name": resolved_name,
+                "class_names": all_names,
+            },
+            "export_preview": preview,
+            "output_name": resolved_name,
+            "output_dir": out_dir,
+            "class_labels": [{
+                "id": int(c["id"]),
+                "name": str(c["name"]),
+                "name_en": str(c.get("name_en") or ""),
+            } for c in project_classes],
+            "warnings": warnings,
+            "note": "已生成导出确认卡片，等待用户确认后才执行导出；"
+                    "确认前不会写入任何文件。用户可以在卡片上修改选项并实时预览。",
+        }
+
+    def _list_exports(self, limit: int = 10) -> dict[str, Any]:
+        self.ctx.check_deadline()
+        from ..api.exports import list_export_records
+
+        try:
+            n = max(1, min(int(limit), 50))
+        except (TypeError, ValueError) as exc:
+            raise ToolError("limit 必须是 1~50 的整数") from exc
+        records = list_export_records(self.ctx.project_id, n)
+        exports = [{
+            "name": r.get("name") or "",
+            "out_dir": r.get("path") or "",
+            "output_name": r.get("output_name") or r.get("name") or "",
+            "format": r.get("format") or "",
+            "counts": r.get("counts") or {},
+            "warnings": r.get("warnings") or [],
+            "exported_at": r.get("exported_at"),
+            "modified": r.get("modified"),
+        } for r in records]
+        return {
+            "project_id": self.ctx.project_id,
+            "count": len(exports),
+            "exports": exports,
+            "note": "这是只读查询，不会触发导出。"
+                    if exports else
+                    "当前项目还没有带项目归属信息的导出记录。",
+        }
 
     def _ask_human(self, question: str, options: list[str] | None = None) -> dict[str, Any]:
         """挂起会话等用户答复。

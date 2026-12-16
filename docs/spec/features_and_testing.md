@@ -1,6 +1,6 @@
 # Annotate_ag 功能与测试文档
 
-> 版本：0.2.17（2026-12-15）
+> 版本：0.2.18（2026-12-16）
 > 本文同时回答两个问题：**现在有什么功能**、**怎么验证它没坏**。
 
 ---
@@ -22,7 +22,8 @@
 | 质量 | 重复/嵌套分析、导出前自动检查提醒 | 导出页 / Agent | ✅ |
 | 导入标签 | COCO、YOLO detect/segment，类别映射、负样本统计、批次替换 | 工作台「导入标签」 | ✅ |
 | 对比复核 | Agent 发起对比任务、逐实例采用/保留/两者都留/删原 | Agent 对话 → 复核队列 | ✅ |
-| 导出 | YOLO detect/segment、COCO、VOC、LabelMe | 导出页 | ✅ |
+| 导出 | YOLO detect/segment、COCO、VOC、LabelMe | 导出页 / Agent 导出卡片 | ✅ |
+| Agent 导出 | 对话生成可编辑导出确认卡片（实时预览），确认后直接导出，结果卡片与历史查询 | Agent 面板 | ✅ |
 | 多类别 | 任务 spec 支持多个类别，每类独立提示词/同义词/负向词及 confidence/NMS；多类任务复用 image encoder | Agent 计划卡片 / API | ✅（每类需 probe；参数留空继承任务级） |
 | 跨任务复用 | 同一项目中同时排队的任务按图片交错执行，同图 job 共享独立 job 特征池；文本 embedding 按 prompt 缓存 | 自动 | ✅（前一个任务已跑完再建的任务不复用） |
 | 结果回传流水线 | worker 预认领 1 个 job + 预解码下一张图 + 后台序列化；结果进入有界队列由独立线程异步上传；API 单事务批量落库与任务推进 | 自动（`worker.claim_ahead` 等配置） | ✅（`/health` 可观测队列/上传状态） |
@@ -114,17 +115,21 @@
 
 ### 2.4 Agent
 
-26 个工具，分五类：
+27 个工具，分五类：
 
 | 类别 | 工具 |
 |---|---|
 | 目录/探测 | folder_stats、list_images_sample、read_annotation_file、probe_prompt、compare_tiling、probe_variants、recommend_params |
 | 视觉 | name_crop、inspect_image、score_crop、verify_annotation、vlm_review_task |
-| 查询/复查 | list_annotations、list_zero_detection_images、list_tasks、get_task_status、analyze_annotations、dedupe_annotations、list_review_queue |
+| 查询/复查 | list_annotations、list_zero_detection_images、list_tasks、get_task_status、analyze_annotations、dedupe_annotations、list_review_queue、list_exports |
 | 对比 | list_imports、create_comparison |
 | 动作 | flag_for_review、delete_annotations、create_task、export_dataset、ask_human |
 
 流程：探测（阈值分档 + tiling 开/关对照）→ 计划卡片 → 人工确认 → 建任务 → 进度 → 复查。
+
+导出：`export_dataset` 只生成导出确认卡片（与导出页相同的参数、共享预览与导出实现），确认前不写盘；
+卡片上可编辑格式、划分比例、种子、图片处理、筛选、类别名覆盖和输出目录名，并实时刷新预览；
+用户确认后 `AgentLoop` 才真正执行导出并把结果落入 tool 消息；`list_exports` 只读查询当前项目历史导出。
 `probe_prompt` 的 `thresholds` 与 `compare_tiling`/`recommend_params` 只使用本任务
 probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值写进
 `verification.review`。`vlm_review_task` 可对已完成任务做有预算的 VLM 抽查。
@@ -163,6 +168,8 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 - 所有确认卡片（提问 / 计划 / 删除）在固定选项之外都有「其他（自己填写）」。
   提交自由意见时**不执行原动作**，后端把它作为工具结果 + 用户消息回灌给模型，
   由模型调整方案后重新出卡片；
+- 探测拼图只出现在相关卡片：计划卡片按 prompt/tiling 恢复匹配探测，`ask_human`
+  只附带同一轮刚探测的拼图；导出、删除、对比及跨轮提问不会自动带上历史旧探测拼图；
 - 按需加载：API 启动、打开 Agent 面板、聚焦输入框都**不再**预热 SAM3/VLM/Mem0；
   只有第一次真正调用 probe/视觉工具时才由 worker/vision 懒加载，纯文本问答不占
   额外显存。需要提前加载时可用 `POST /api/agent/warmup`，或设
@@ -279,6 +286,13 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 目录里的真实文件。不同子目录的同名图片（`a/x.png`、`b/x.png`）会去重
 （冲突时追加 `image_id`），不会互相覆盖。
 
+Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：卡片上编辑参数后
+调用 `/export/preview` 实时刷新数量和警告；确认前不创建目录，确认后才写盘并返回
+结果卡片（输出目录、实际数量、警告、产物文件、跳转导出页）。导出结果/历史卡片从
+会话 tool 消息解析，刷新后可恢复。`dataset_stats.json` 增加 `project_id`、
+`project_name`、`output_name`、`exported_at` 元数据，`/api/exports?project_id=`
+支持按项目过滤历史（旧目录缺元数据时全局列表仍可见）。
+
 ---
 
 ## 3. 测试体系
@@ -327,6 +341,8 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_review_signals.py` | 零检出门控、相对极小目标、灰区分数、入队阈值、数量异常、同图近重复（同类才计数） |
 | `test_review_clip.py` | clip 补分、复核重算、已处理项不重开、Vision 不可用降级 |
 | `test_agent_comparison.py` | Agent `list_imports` / `create_comparison` 计划、确认后真正建对比任务、类别颜色修复 |
+| `test_agent_export.py` | Agent 导出确认卡片/预览无写盘/参数校验；确认按编辑后的 spec 执行并与导出 API 统计一致；取消/反馈不导出；确认结果落库、重复确认被拒；HTTP 全流程（对话 → 卡片 → 编辑预览 → 确认 → 结果 → 历史）；`list_exports` 项目过滤与旧目录兼容；`dataset_stats.json` 项目元数据 |
+| `test_agent_probe_context.py` | 待确认卡片的探测拼图上下文：ask_human / 导出 / 删除 / 对比卡片不继承历史旧拼图；计划卡片仍按 prompt/tiling 恢复匹配拼图；同一轮探测后的 ask_human 保留本轮拼图；API 读取旧 pending 时清理不相关拼图字段并移除内部标记 |
 | `test_reliability.py` | 确认幂等键重放、stale running 回收（超时后可重新占坑、未过期仍 409）、pending 原子认领、job 最大尝试次数与手动重试归零、中断的 tool_call 自动补结果且不误伤等待确认的卡片 |
 | `test_session_summary.py` | `list_messages` 返回最近 N 条、摘要按 user 边界切窗、合并旧摘要、失败/空回复保留旧摘要、阈值与限频、同会话并发去重、摘要注入顺序、截止点后 tool_call 成对保留 |
 | `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、v3 会话补摘要字段、拒绝更高版本库 |
@@ -366,7 +382,7 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | annotate | worker | `worker.pull.JobPuller.run` → `_claim` → `_execute` → `_run_job`、`annotate_batch.annotate_image` / `serialize_detections`、`Sam3Adapter.annotate` / `_grounding` / `refine` |
 | annotate | API | `api.internal.claim` / `submit_result` / `_bump_task`、`repository.claim_job` / `complete_job` / `add_annotation` / `write_masks`、`review_signals.basic_signals_by_class` / `should_enqueue` |
 | verify | API | `api.images.list_images`、`api.annotations.get_annotations`、`repository.list_annotations` / `read_masks` / `list_review_items` |
-| export | API | `api.exports.run_export` / `_run_export` / `_build_snapshot`、`exporters.base.export_dataset`、`exporters.split.assign_splits`、`repository.set_image_split` |
+| export | API | `api.exports.run_export` / `_run_export` / `_build_snapshot` / `build_export_preview` / `execute_export` / `list_export_records`、`agent.tools.ToolRegistry._export_dataset` / `_list_exports`、`agent.loop.AgentLoop._resolve_export_dataset`、`exporters.base.export_dataset`、`exporters.split.assign_splits`、`repository.set_image_split` |
 
 `--pdb` 只停 client 进程；API/worker 的函数需要在 IDE 里对 `:8010` / `:9101` 子进程 attach，或在 IDE 里单独启动对应服务后用 `--mode client --isolated-root ...` 连上去。
 
@@ -374,10 +390,10 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q`（drop 环境同） | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/多类别计划/分层抽样/耗时聚合/多来源索引/VOC GT/标注读取拆分/SSE 流式/图像资产加速 | **378 通过 / 0 失败**（2026-12-15；两个环境均通过） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q`（drop 环境同） | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/多类别计划/分层抽样/耗时聚合/多来源索引/VOC GT/标注读取拆分/SSE 流式/图像资产加速/Agent 导出卡片/卡片探测拼图隔离 | **393 通过 / 0 失败**（2026-12-16；`.venv-mem0` 环境） |
 | 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-12-02） |
 | 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 38/38（2026-12-03，需离线模型缓存） |
-| 工具 | `python scripts/smoke_tools.py` | 25 工具、探测、复核、删除、对比工具定义 | 42/42（2026-11-24） |
+| 工具 | `python scripts/smoke_tools.py` | 27 工具（当前）、探测、复核、删除、对比工具定义 | 42/42（2026-11-24 历史记录） |
 | 模型 | `python scripts/smoke_llm.py` | 当前 provider 的对话/工具/JSON 能力（本地可 `--base-url` 直连） | 4/4（2026-12-07，本地 Qwen3.5-4B） |
 | 视觉 | `python scripts/smoke_vision.py` | 打分/命名/查验/描述 | 需 Vision |
 | 记忆 | `python scripts/smoke_memory.py --infer` | Mem0 全链路（含本地 provider 抽取） | **9/9**（2026-12-07） |
@@ -469,9 +485,10 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 | FE-26 | Agent SSE 流式输出 | 逐 token 输出按 rAF+字符预算平滑逐字显示（短回答最短展示、积压追平），草稿保留到落库消息原子替换；工具事件刷新、心跳与停止、confirm 幂等重放、旧 JSON 端点兼容 | ✅（`test_agent_stream.py` 10 项 + typecheck/build + 真实 DeepSeek SSE 流式问答 3 delta/1.65s done 验收；浏览器视觉节奏待人工验收） |
 | FE-27 | 前端图像/图库加载加速 | `/display` 约 100KB WebP 替代 2MB 原图；画布/对比/预取全切换；复核页 hint 立即切图；元数据+masks 并行；SQLite 只读连接复用、JSON gzip/直接编码；缩略图内存 LRU/续跑预热 | ✅（`test_image_assets.py` 7 项 + 真实项目接口实测：标注元数据 app 7.4ms、masks 9.7ms、缩略图 2.3ms、显示图 107KB app 2.9ms、500 图列表 gzip 16KB app 15.7ms；浏览器交互待人工验收） |
 | FE-28 | VLM/embedding 本地 SSD 冷启动优化 | 本地权重副本优先（缺失回退 FUSE）；视觉服务启动后台预加载 VLM；health 显示模型/加载耗时；空闲卸载后从本地盘重载；auto review 使用配置超时 | ✅（本机复制 8.3G/4.0G 权重；实测 VLM 首次本地冷加载 16.4s、空闲卸载后重载 3.7s、冷加载+verify 5.65s；`/health` loaded/load_seconds 正常；`test_vlm_review.py` 超时断言） |
+| FE-29 | Agent 导出确认卡片 | 对话调用 `export_dataset` 显示可编辑导出卡片，修改格式/划分/筛选/类别名/输出目录后防抖刷新预览；确认前不写盘，确认后直接导出并显示结果卡片；历史查询卡片与刷新恢复 | ✅（`test_agent_export.py` 8 项 + typecheck/build；浏览器交互待人工验收） |
 
 **结论**：v0.2 核心链路（导入 → 对比 → 逐实例决策 → 复核收尾 → 导出 → 删除批次）
-已被自动化覆盖并通过；当前全量 378 项单测（含回归评测）全部通过，导入对比冒烟 29/29，
+已被自动化覆盖并通过；当前全量 393 项单测（含回归评测）全部通过，导入对比冒烟 29/29，
 前端 typecheck/build 通过，全量测试未出现新增失败。尚未自动化的是浏览器内对比画布的缩放、点选与视觉叠加，
 发布前需按 `smoke_frontend.py` + 手工走一遍导入/对比/决策流程。
 
@@ -593,6 +610,7 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
 |---|---|
 | Agent 工具/提示词 | `smoke_agent.py` + `smoke_tools.py` |
 | Agent 回答/确认卡片/模型加载/SSE 流式 | `pytest tests/test_agent_stream.py` + `npm run typecheck` + `npm run build` + `smoke_agent.py`；纯文本问答后确认 worker/vision 日志没有 SAM3/VLM 加载；需要预热时 `POST /api/agent/warmup` |
+| Agent 导出/导出卡片 | `pytest tests/test_agent_export.py tests/test_exporters.py tests/test_export_roundtrip.py` + `npm run typecheck` + `npm run build` + 手工走导出卡片编辑/预览/确认/历史 |
 | 长会话/摘要/迁移 | `pytest tests/test_session_summary.py tests/test_migration.py tests/test_reliability.py`；真实长会话对比摘要前后 prompt tokens |
 | 图库性能/网络定位 | `python scripts/perf_probe.py`（直连/代理/隧道）+ 浏览器 Network 看 `Server-Timing`/TTFB |
 | worker / SAM3 | `smoke_sam3.sh` + `e2e_test.py`（小样本） |

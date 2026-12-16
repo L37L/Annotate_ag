@@ -299,11 +299,18 @@ export interface ProbeStats {
 }
 
 export interface AgentPending {
-  action?: 'create_task' | 'ask_human' | 'delete_annotations'
+  action?: 'create_task' | 'ask_human' | 'delete_annotations' | 'export_dataset'
   awaiting_human?: boolean
   question?: string
   options?: string[]
   spec?: Record<string, unknown>
+  /** 导出确认卡片：与 /export/preview 相同结构的初始预览 */
+  export_preview?: ExportPreview
+  /** 导出确认卡片：解析后的输出目录名与路径 */
+  output_name?: string
+  output_dir?: string
+  /** 导出确认卡片：项目原始标签（用于与导出标签名对照展示） */
+  class_labels?: { id: number; name: string; name_en?: string }[]
   /** 对比任务计划：存在时确认后创建 comparison，而不是普通标注任务 */
   comparison?: {
     import_id: string
@@ -429,6 +436,8 @@ export interface ExportPreview {
   warnings: string[]
   tree: string[]
   options: ExportSpecPayload
+  output_name?: string
+  out_dir?: string
 }
 
 export interface ExportResult extends ExportPreview {
@@ -436,6 +445,27 @@ export interface ExportResult extends ExportPreview {
   format: string
   sample_files: string[]
   counts_by_split?: Record<string, number>
+  output_name?: string
+  exported_at?: string
+}
+
+export interface ExportHistoryItem {
+  name: string
+  path: string
+  size_bytes: number
+  modified: number
+  format?: string | null
+  project_id?: string | null
+  project_name?: string
+  output_name?: string
+  exported_at?: string | null
+  counts?: Record<string, number>
+  warnings?: string[]
+  class_distribution?: Record<string, Record<string, number>>
+}
+
+export interface ExportListResponse {
+  exports: ExportHistoryItem[]
 }
 
 export interface RuntimeConfig {

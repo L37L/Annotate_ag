@@ -498,6 +498,17 @@ def write_json_atomic(path: Path, payload) -> None:
     os.replace(tmp, path)
 
 
+def exports_root(cfg: Config | None = None) -> Path:
+    """导出根目录路径（只计算，不创建目录）。"""
+    cfg = cfg or get_config()
+    return Path(cfg.data_root) / "exports"
+
+
+def export_path(name: str, cfg: Config | None = None) -> Path:
+    """单个导出目录的路径（只计算，不创建；预览不能有写盘副作用）。"""
+    return exports_root(cfg) / name
+
+
 def export_dir(name: str, cfg: Config | None = None) -> Path:
     cfg = cfg or get_config()
     return cfg.subdir("exports", name)
