@@ -446,6 +446,20 @@ run（每步改动前后）
   → data/benchmarks/fixed_samples/<label>.json
 ```
 
+### 4.6 模型记忆离线验证底座（阶段 0，2026-12-16）
+
+`scripts/exp_model_memory_stage0.py` + `scripts/model_memory_validation/` 是纯离线
+资产生成与评测入口，不注册到 API/worker、不改主链路，结果写在
+`data/experiments/model_memory_validation/`：
+
+- 模型动物园 M0~M6（真实基座/delta、临时 M3、坏模型、损坏 artifact、合成 registry）；
+- P1~P8 文件 manifest 虚拟项目及 router-dev/test 划分；
+- oracle 矩阵：复用 `exp_sam3_llvip_finetune` 的 bbox-only 推理/NMS/AP50，
+  predictions 与 GT 落盘，`replay` 可无 GPU 重算；
+- 训练/评测只通过实验脚本入口调用，生产兼容性检查留到阶段 1。
+
+---
+
 ---
 
 ## 5. 关键设计决策

@@ -583,6 +583,23 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
   召回/复核召回降 ≥0.02、像素 IoU 降 ≥0.01、精确率降 ≥0.05、修正率升 ≥0.02 记 regression；
   两类同时触发记 mixed。
 
+### 3.8 模型记忆阶段 0 验证底座（2026-12-16）
+
+离线资产入口 `scripts/exp_model_memory_stage0.py`，产物在
+`data/experiments/model_memory_validation/`（原始结果被 `.gitignore` 忽略，可重建）。
+阶段 0 只建测试底座，不改生产代码、不跑生产任务：
+
+- `prepare-suite`：P1~P8 共 44 个文件 manifest 项目，固定 seed=42，按项目/变换
+  类型分 router-dev 与 router-test；重复构建 `splits/suite_digest.json` 不变。
+- `prepare-zoo` / `train` / `finalize-zoo`：M0~M6 模型动物园；M3 当前是标
+  `provisional=true` 的域变换占位，之后用真实跨域 person 数据替换。
+- `oracle`：`M0~M4 × 项目` bbox-only 指标（AP50、最佳阈值/F1、默认 0.35 F1、
+  零检出率）与逐图 predictions/GT；`replay` 无 GPU 重算核对。
+- `verify`：检查套件完整与 dev/test 隔离、训练/评测无同名重叠、P7 注入重复、
+  M5 六类故障、oracle 矩阵齐全、M4 在 P1 上确有掉点、历史指标可复现，报告写
+  `verify_report.json`。
+- 现有回归/单元测试不受影响；阶段 0 不新增生产测试用例。
+
 ---
 
 ## 4. 回归清单
