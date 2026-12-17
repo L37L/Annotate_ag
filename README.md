@@ -265,7 +265,7 @@ $EDITOR .env
 # 1) 自检（先看缺什么）
 ./scripts/doctor.sh
 
-# 2) 一键启动 worker + API + 前端（三个进程并行启动）
+# 2) 一键启动 API + worker + 视觉服务 + 训练 runner + 前端
 ./scripts/start_all.sh
 
 # 停止 / 查看状态

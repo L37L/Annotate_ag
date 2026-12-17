@@ -187,4 +187,7 @@ def test_tool_schemas_include_vlm_review():
     names = [s["function"]["name"] for s in tool_schemas()]
     assert "vlm_review_task" in names
     assert "probe_variants" in names
-    assert len(names) == 26
+    for name in ("get_model_state", "get_training_status", "start_training",
+                 "select_model", "rollback_model", "set_model_automation"):
+        assert name in names
+    assert len(names) == 32

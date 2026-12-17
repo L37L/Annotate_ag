@@ -789,3 +789,38 @@ def training_state(project_id: str, cfg=None) -> dict[str, Any]:
         "active_run": active,
         "latest_run": latest,
     }
+
+
+def training_hint(project_id: str, cfg=None) -> dict[str, Any]:
+    """项目是否达到可微调条件（供前端提示；与 Agent start_training 口径一致）。"""
+    state = training_state(project_id, cfg)
+    fp = str(state.get("data_fingerprint") or "")
+    already = bool(fp and _already_trained(project_id, fp))
+    active = state.get("active_run")
+    ready = bool(state.get("can_manual")) and not active and not already
+    active_compact = None
+    if active:
+        active_compact = {"id": active.get("id"), "state": active.get("state")}
+    confirmed = int(state.get("confirmed_images") or 0)
+    if ready:
+        message = (f"已确认 {confirmed} 张，已达到模型微调条件，"
+                   "可询问 Agent 开始模型微调")
+    elif active:
+        message = f"模型微调任务 #{active.get('id')} 正在排队/训练中"
+    elif already:
+        message = "当前已确认数据已完成微调；补充或修正标注后可再次训练"
+    else:
+        message = str(state.get("manual_reason") or state.get("reason") or "")
+    return {
+        "project_id": project_id,
+        "ready": ready,
+        "confirmed_images": confirmed,
+        "min_manual_images": int(state.get("min_manual_images") or 0),
+        "min_images": int(state.get("min_images") or 0),
+        "covered_classes": state.get("covered_classes") or [],
+        "can_manual": bool(state.get("can_manual")),
+        "already_trained": already,
+        "active_run": active_compact,
+        "message": message,
+        "reason": str(state.get("manual_reason") or state.get("reason") or ""),
+    }

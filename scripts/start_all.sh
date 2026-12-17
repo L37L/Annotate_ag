@@ -2,7 +2,7 @@
 # 一键启动 / 停止 / 查看 Annotate_ag 的进程。
 #
 # 用法：
-#   ./scripts/start_all.sh           # 并行启动 API + GPU worker + 视觉服务 + 前端
+#   ./scripts/start_all.sh           # 并行启动 API + GPU worker + 视觉服务 + 训练 runner + 前端
 #   ./scripts/start_all.sh status    # 查看健康状态
 #   ./scripts/start_all.sh stop      # 停止由本脚本启动的进程
 #   ./scripts/start_all.sh restart
@@ -48,6 +48,9 @@ API_PID="$RUN/api.pid"
 WORKER_PID="$RUN/worker.pid"
 VISION_PID="$RUN/vision.pid"
 WEB_PID="$RUN/web.pid"
+TRAINING_PID="$RUN/training_runner.pid"
+WORKER_PY="${WORKER_PY:-/home/ddc/miniconda3/envs/drop/bin/python}"
+export WORKER_PY
 
 is_running() {
   local pidfile="$1"
@@ -178,6 +181,30 @@ start_vision() {
   echo $! > "$VISION_PID"
 }
 
+training_pid() {
+  if is_running "$TRAINING_PID"; then
+    cat "$TRAINING_PID"
+    return 0
+  fi
+  local pid
+  pid="$(pgrep -f "scripts/model_training_runner.py" 2>/dev/null | head -n1 || true)"
+  [ -n "$pid" ] && { echo "$pid"; return 0; }
+  return 1
+}
+
+start_training_runner() {
+  local existing
+  if existing="$(training_pid)"; then
+    echo "$existing" > "$TRAINING_PID"
+    echo "  · Training runner 已在运行（pid $existing）"
+    return 0
+  fi
+  echo "  · 启动 Training runner（模型微调队列）"
+  nohup "$WORKER_PY" "$ROOT/scripts/model_training_runner.py" --poll 5 \
+    > "$LOG/training_runner.log" 2>&1 &
+  echo $! > "$TRAINING_PID"
+}
+
 start_web() {
   if is_running "$WEB_PID"; then
     local existing
@@ -272,6 +299,12 @@ status() {
   else
     echo "  ✗ Vision   未响应 (:$VISION_PORT)"; ok=1
   fi
+  local tpid
+  if tpid="$(training_pid)"; then
+    echo "  ✓ Training runner（pid $tpid）"
+  else
+    echo "  ✗ Training runner 未运行"; ok=1
+  fi
   if curl -sf --max-time 2 "http://127.0.0.1:$WEB_PORT/" >/dev/null 2>&1; then
     local web_pid
     web_pid="$(port_listener_pid "$WEB_PORT")"
@@ -291,10 +324,11 @@ status() {
 }
 
 start_all() {
-  echo "启动 Annotate_ag（API :$API_PORT / Worker :$WORKER_PORT / Vision :$VISION_PORT / 前端 :$WEB_PORT）"
+  echo "启动 Annotate_ag（API :$API_PORT / Worker :$WORKER_PORT / Vision :$VISION_PORT / 前端 :$WEB_PORT / Training runner）"
   start_api
   start_worker
   start_vision
+  start_training_runner
   start_web
 
   echo "等待服务就绪（并行启动；视觉服务要加载 embedding，通常 20~40 秒）…"
@@ -305,6 +339,10 @@ start_all() {
     wait_http "Vision" "http://127.0.0.1:$VISION_PORT/health" 360 || failed=1
   fi
   wait_http "前端" "http://127.0.0.1:$WEB_PORT/" 240 || failed=1
+  if ! training_pid >/dev/null; then
+    echo "  ✗ Training runner 未启动"
+    failed=1
+  fi
 
   echo
   if [ "$failed" -ne 0 ]; then
@@ -312,6 +350,7 @@ start_all() {
     [ -f "$LOG/api.log" ] && { echo "--- api.log ---"; tail -8 "$LOG/api.log"; }
     [ -f "$LOG/worker.log" ] && { echo "--- worker.log ---"; tail -8 "$LOG/worker.log"; }
     [ -f "$LOG/vision.log" ] && { echo "--- vision.log ---"; tail -12 "$LOG/vision.log"; }
+    [ -f "$LOG/training_runner.log" ] && { echo "--- training_runner.log ---"; tail -8 "$LOG/training_runner.log"; }
     [ -f "$LOG/web.log" ] && { echo "--- web.log ---"; tail -8 "$LOG/web.log"; }
     return 1
   fi
@@ -323,8 +362,9 @@ start_all() {
   if [ "${VISION_ENABLED:-true}" = "true" ]; then
     echo "  Vision   http://127.0.0.1:$VISION_PORT/health"
   fi
+  echo "  Training runner 运行中"
   echo
-  echo "日志：$LOG/{api,worker,vision,web}.log"
+  echo "日志：$LOG/{api,worker,vision,training_runner,web}.log"
   echo "停止：$0 stop    状态：$0 status"
 }
 
@@ -333,6 +373,7 @@ case "${1:-start}" in
   stop)
     echo "停止 Annotate_ag"
     stop_one "前端" "$WEB_PID"
+    stop_one "Training runner" "$TRAINING_PID"
     stop_one "Vision" "$VISION_PID"
     stop_one "Worker" "$WORKER_PID"
     stop_one "API" "$API_PID"

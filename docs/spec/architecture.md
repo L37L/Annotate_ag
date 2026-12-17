@@ -469,7 +469,8 @@ safetensors delta 与绑定/回滚；项目默认绑定 `base-sam3`，任务 spe
 
 阶段 3 启用有限自动绑定：校准/验收集分开、至少 40 张已复核标签，probe 闸门
 通过才自动切换 adopted 非 provisional 模型并原子写入校准阈值；有全局/项目
-开关（关闭只停自动变更，保留当前模型），项目页展示模型状态并可手动覆盖。
+开关（关闭只停自动变更，保留当前模型）；模型状态接口对外提供当前绑定，
+模型手动操作入口在阶段 4 收口到 Agent。
 
 阶段 4 增加自动训练与共享模型池：`services/training_data.py` 以图片级确认构建
 项目级**多类** COCO（status verified/imported 或含人工标注的整图入训，含复核
@@ -483,7 +484,15 @@ find_text_batch 缓存文本特征、val 按类评估取 macro AP50）；`model_
 增加授权共享、目标项目重新 probe + 数据重叠检测、撤回回退基座与归档 GC；
 `services/dataset_import.py` 统一“导入数据”编排（新图索引 + 标注导入一次完成，
 已有图只导标签，无标注目录只加图）。模型状态接口返回中文来源/provenance 与
-可选模型列表，手动切换走项目级 `model-select`。
+可选模型列表；模型微调、选择、回滚与自动化开关全部交给 Agent 工具
+（`get_model_state` / `get_training_status` / `start_training` /
+`select_model` / `rollback_model` / `set_model_automation`），有副作用的操作
+先返回确认卡片，用户确认后才执行。前端不再提供手动模型操作按钮/下拉，工作台只
+通过轻量 `GET /api/projects/{id}/model-display` 显示当前标注模型与来源（含来源
+标签 Agent 选择/Agent 回滚/自动闸门/项目默认基座等）。另提供
+`GET /api/projects/{id}/training-hint`：按训练数据/验证集/gate 条件与数据指纹
+判断是否达到可微调条件（无活动任务、未训练过同指纹），前端工作台模型栏和复核页
+轮询该接口，就绪时显示询问 Agent 发起微调的提示。
 
 ---
 

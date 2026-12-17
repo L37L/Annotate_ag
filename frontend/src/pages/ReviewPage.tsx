@@ -15,6 +15,7 @@ import ClassPanel from '../components/ClassPanel'
 import EditorToolbar from '../components/EditorToolbar'
 import { useEditor } from '../store/editorStore'
 import { prefetchImagesOnIdle } from '../utils/imageCache'
+import { useTrainingHint } from '../utils/useTrainingHint'
 
 const DIFF_LABEL: Record<string, string> = {
   unchanged: '基本一致',
@@ -130,6 +131,7 @@ export default function ReviewPage() {
   const [error, setError] = useState('')
   const [showQueue, setShowQueue] = useState(readShowQueue)
   const [tab, setTab] = useState<InspectorTab>('review')
+  const trainingHint = useTrainingHint(projectId)
 
   const [compare, setCompare] = useState<Comparison | null>(null)
   const [detail, setDetail] = useState<ComparisonImageDetail | null>(null)
@@ -608,6 +610,11 @@ export default function ReviewPage() {
           </Link>
           <span className="review-title">复核 / 编辑</span>
           <span className="chip">待复核 {items.length}</span>
+          {trainingHint?.ready && (
+            <span className="chip ok" title={trainingHint.message}>
+              {trainingHint.message}
+            </span>
+          )}
           {current && (
             <span className="review-filename" title={current.rel_path}>
               {basename(current.rel_path)}

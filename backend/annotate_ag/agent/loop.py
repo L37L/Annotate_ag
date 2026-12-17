@@ -243,8 +243,9 @@ class AgentLoop:
                 "user_feedback": feedback,
                 "note": (
                     "用户没有确认这个动作，而是提出了补充意见。"
-                    "请按意见调整方案（必要时重新 probe）；"
-                    "如果要建任务或删除，必须重新生成确认卡片，不要声称已经执行。"
+                    "请按意见调整方案（必要时重新 probe 或重新查看模型状态）；"
+                    "如果要建任务、删除标注或修改模型/训练，必须重新生成确认卡片，"
+                    "不要声称已经执行。"
                 ),
             }
             # 卡片上改过的提示词/阈值/张数也一并交给模型，避免用户改完再放弃。
@@ -256,6 +257,14 @@ class AgentLoop:
             )
         elif action == "delete_annotations":
             result = self._resolve_delete_annotations(approved, pending)
+        elif action == "start_training":
+            result = self._resolve_start_training(approved, pending)
+        elif action == "select_model":
+            result = self._resolve_select_model(approved, pending)
+        elif action == "rollback_model":
+            result = self._resolve_rollback_model(approved, pending)
+        elif action == "set_model_automation":
+            result = self._resolve_set_model_automation(approved, pending)
         elif action == "ask_human":
             result = {"ok": True, "answer": answer or "用户未作答"}
         else:
@@ -288,9 +297,21 @@ class AgentLoop:
 
     @staticmethod
     def _confirm_memory_text(pending: dict, spec: dict | None) -> str:
-        if pending.get("action") == "delete_annotations":
+        action = pending.get("action")
+        if action == "delete_annotations":
             ids = pending.get("annotation_ids") or []
             return f"用户确认删除 {len(ids)} 条标注：{ids[:20]}"
+        if action == "start_training":
+            tr = pending.get("training") or {}
+            return (f"用户确认提交项目模型训练：覆盖类别 {tr.get('covered_classes')}，"
+                    f"已确认图片 {tr.get('confirmed_images')} 张")
+        if action == "select_model":
+            return f"用户确认切换模型到 {pending.get('model_id')}"
+        if action == "rollback_model":
+            return "用户确认将项目模型回滚到基座"
+        if action == "set_model_automation":
+            changes = (pending.get("automation") or {}).get("changes") or []
+            return f"用户确认调整模型自动化：{changes}"
         if pending.get("comparison"):
             comp = pending["comparison"]
             return (
@@ -701,6 +722,144 @@ class AgentLoop:
             ),
         }
 
+    def _resolve_start_training(self, approved: bool,
+                                pending: dict[str, Any]) -> dict[str, Any]:
+        if not approved:
+            return {"ok": True, "cancelled": True,
+                    "note": "用户取消了这次模型训练。不要声称已提交训练。"}
+        from ..services import model_training as training_mod
+
+        try:
+            res = training_mod.request_run(self.project_id, trigger="manual")
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("确认后提交训练失败")
+            return {"ok": False, "error": f"提交训练失败：{exc}"}
+        if res.get("created"):
+            run = res.get("run") or {}
+            return {
+                "ok": True,
+                "created": True,
+                "run_id": run.get("id"),
+                "state": run.get("state"),
+                "note": ("项目多类模型训练任务已提交，runner 会异步执行。"
+                         "用 get_training_status 查看进度与各类闸门结果；"
+                         "训练不会自动重跑已有标注。"),
+            }
+        run = res.get("run") or {}
+        return {
+            "ok": False,
+            "created": False,
+            "run_id": run.get("id"),
+            "state": run.get("state"),
+            "error": res.get("reason") or "未能创建训练任务",
+            "note": "训练任务没有新建；请把原因告诉用户。",
+        }
+
+    def _resolve_select_model(self, approved: bool,
+                              pending: dict[str, Any]) -> dict[str, Any]:
+        if not approved:
+            return {"ok": True, "cancelled": True,
+                    "note": "用户取消了模型切换。不要声称已切换。"}
+        from ..api import models as models_api
+        from ..services import model_registry as mr
+
+        model_id = str(pending.get("model_id") or "")
+        reason = str(pending.get("reason") or "Agent 选择模型")
+        try:
+            result = models_api._select_model(
+                self.project_id, model_id, reason, source="agent",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("确认后切换模型失败")
+            return {"ok": False, "error": f"切换模型失败：{exc}"}
+        try:
+            artifacts = mr.list_artifacts()
+            prov = models_api._artifact_provenance(self.project_id, model_id, artifacts)
+            label = prov.get("label") or model_id
+        except Exception:  # noqa: BLE001
+            label = model_id
+        return {
+            "ok": True,
+            "model_id": model_id,
+            "model_label": label,
+            "classes": result.get("classes") or [],
+            "note": (f"已为项目切换模型：{label}（{model_id}）。"
+                     f"绑定类别：{'、'.join(result.get('classes') or []) or '—'}。"
+                     "后续新建/补跑任务会使用当前绑定模型。"),
+        }
+
+    def _resolve_rollback_model(self, approved: bool,
+                                pending: dict[str, Any]) -> dict[str, Any]:
+        if not approved:
+            return {"ok": True, "cancelled": True,
+                    "note": "用户取消了回滚。不要声称已回滚。"}
+        from ..api import models as models_api
+        from ..services import model_registry as mr
+
+        reason = str(pending.get("reason") or "Agent 回滚基座")
+        try:
+            result = models_api._select_model(
+                self.project_id, mr.BASE_MODEL_ID, reason, source="agent_rollback",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("确认后回滚模型失败")
+            return {"ok": False, "error": f"回滚基座失败：{exc}"}
+        return {
+            "ok": True,
+            "model_id": mr.BASE_MODEL_ID,
+            "classes": result.get("classes") or [],
+            "note": "项目已回滚到 SAM3 基座模型（所有类别）。",
+        }
+
+    def _resolve_set_model_automation(self, approved: bool,
+                                      pending: dict[str, Any]) -> dict[str, Any]:
+        if not approved:
+            return {"ok": True, "cancelled": True,
+                    "note": "用户取消了自动化设置修改。不要声称已生效。"}
+        from ..services import model_router as router_mod
+        from ..services import model_training as training_mod
+
+        changes = (pending.get("automation") or {}).get("changes") or []
+        applied: list[dict[str, Any]] = []
+        try:
+            for change in changes:
+                scope = str(change.get("scope") or "")
+                key = str(change.get("key") or "")
+                to = bool(change.get("to"))
+                if scope == "project" and key == "auto_route":
+                    router_mod.set_project_auto_route(self.project_id, to)
+                elif scope == "project" and key == "auto_train":
+                    training_mod.set_project_auto_train(self.project_id, to)
+                elif scope == "global" and key == "auto_route":
+                    router_mod.set_setting("auto_route", to)
+                elif scope == "global" and key == "auto_train":
+                    training_mod.set_global_auto_train(to)
+                else:
+                    raise ValueError(f"未知自动化设置：{scope}/{key}")
+                applied.append(change)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("确认后修改模型自动化失败")
+            return {"ok": False, "error": f"修改自动化设置失败：{exc}",
+                    "applied": applied}
+        if any(c.get("scope") == "global" and c.get("key") == "auto_train"
+               and c.get("to") for c in applied):
+            try:
+                training_mod.scan_for_training()
+            except Exception:  # noqa: BLE001
+                pass
+        settings = {
+            "project_auto_route": router_mod.project_auto_route_enabled(self.project_id),
+            "project_auto_train": training_mod.project_auto_train_enabled(self.project_id),
+            "global_auto_route": router_mod.global_auto_route_enabled(),
+            "global_auto_train": training_mod.global_auto_train_enabled(),
+        }
+        return {
+            "ok": True,
+            "applied": applied,
+            "settings": settings,
+            "note": "模型自动化设置已更新。",
+        }
+
     # ------------------------------------------------------------------ #
     # 消息组装
     # ------------------------------------------------------------------ #
@@ -912,6 +1071,27 @@ class AgentLoop:
                         if classes else "（无）"
                     ),
                 ]
+                try:
+                    from ..api import models as models_api
+                    from ..services import model_registry as mr
+
+                    bindings = mr.list_bindings(self.project_id)
+                    if bindings:
+                        primary = classes[0]["name"] if classes else "*"
+                        cur = next((b for b in bindings if b["class_name"] == primary), None)
+                        if cur is None:
+                            cur = next((b for b in bindings if b["class_name"] == "*"), None)
+                        if cur is None:
+                            cur = bindings[0]
+                        prov = models_api._artifact_provenance(
+                            self.project_id, str(cur.get("model_id") or ""),
+                        )
+                        ctx_lines.append(
+                            "- 当前标注模型：" + str(prov.get("label") or cur.get("model_id"))
+                            + "（来源：" + models_api._source_label(cur.get("source")) + "）"
+                        )
+                except Exception:  # noqa: BLE001 - 模型上下文失败不影响对话
+                    pass
                 parts.append("\n".join(ctx_lines))
         except Exception as exc:  # noqa: BLE001 - 上下文取不到不该让对话失败
             logger.debug("组装项目上下文失败：%s", exc)

@@ -38,6 +38,20 @@ export interface Project {
   review_counts?: Record<string, number>
 }
 
+export interface TrainingHint {
+  project_id: string
+  ready: boolean
+  confirmed_images: number
+  min_manual_images: number
+  min_images: number
+  covered_classes: string[]
+  can_manual: boolean
+  already_trained: boolean
+  active_run: { id: number; state: string } | null
+  message: string
+  reason: string
+}
+
 export interface ImageRow {
   id: number
   project_id: string
@@ -299,7 +313,14 @@ export interface ProbeStats {
 }
 
 export interface AgentPending {
-  action?: 'create_task' | 'ask_human' | 'delete_annotations'
+  action?:
+    | 'create_task'
+    | 'ask_human'
+    | 'delete_annotations'
+    | 'start_training'
+    | 'select_model'
+    | 'rollback_model'
+    | 'set_model_automation'
   awaiting_human?: boolean
   question?: string
   options?: string[]
@@ -357,6 +378,63 @@ export interface AgentPending {
   }>
   /** 显式覆盖建议值时的提示（例如阈值偏离过大） */
   warnings?: string[]
+  /** 模型选择卡片：目标模型与当前模型 */
+  model_id?: string
+  model?: {
+    model_id: string
+    label?: string
+    kind?: string
+    status?: string
+    scope?: string
+    description?: string
+    classes?: string[]
+    bindable_classes?: string[]
+    gate?: Record<string, unknown>
+  }
+  target?: { model_id: string; label?: string; description?: string }
+  current?: {
+    model_id?: string
+    label?: string
+    source_label?: string
+    threshold?: number
+  }
+  current_models?: {
+    model_id: string
+    label: string
+    source_label?: string
+    classes?: string[]
+    thresholds?: number[]
+  }[]
+  /** 模型切换/回滚涉及的类别 */
+  classes?: string[]
+  /** 训练确认卡片 */
+  training?: {
+    confirmed_images?: number
+    min_images?: number
+    min_manual_images?: number
+    covered_classes?: string[]
+    classes?: { class_name: string; covered?: boolean; confirmed_images?: number }[]
+    counts?: Record<string, number>
+    positive_counts?: Record<string, number>
+    class_counts?: Record<string, unknown>
+    data_fingerprint?: string
+    warnings?: string[]
+    auto_route?: { global_enabled?: boolean; project_enabled?: boolean }
+    auto_train?: { global_enabled?: boolean; project_enabled?: boolean }
+    reason?: string
+  }
+  /** 自动化开关确认卡片 */
+  automation?: {
+    changes?: {
+      scope: string
+      key: string
+      name?: string
+      label: string
+      from: boolean
+      to: boolean
+    }[]
+    settings?: Record<string, boolean>
+  }
   tool_name?: string
   tool_call_id?: string
 }

@@ -792,6 +792,7 @@ export default function AgentPanel({
               <li>「把 /path/imgs 里的船只标出来」</li>
               <li>「用这张示例图的标注，把其余图片标出同类物体」</li>
               <li>「先看看这个文件夹里有什么」</li>
+              <li>「用已确认的数据训练模型」/「切回基座模型」</li>
             </ul>
           </div>
         )}
@@ -1586,6 +1587,23 @@ function PendingCard({
     )
   }
 
+  if (
+    pending.action === 'start_training' ||
+    pending.action === 'select_model' ||
+    pending.action === 'rollback_model' ||
+    pending.action === 'set_model_automation'
+  ) {
+    return (
+      <ModelActionCard
+        pending={pending}
+        busy={busy}
+        collapsed={collapsed}
+        onToggle={onToggle}
+        onConfirm={onConfirm}
+      />
+    )
+  }
+
   return (
     <div className="pending-card">
       <div className="pending-head">
@@ -1690,6 +1708,185 @@ function DeleteCard({
           <p className="small">
             软删除（可恢复）。请先确认这些标注确实不是目标——视觉判断可能出错。
           </p>
+        </>
+      )}
+    </div>
+  )
+}
+
+/**
+ * 模型操作确认卡片：训练 / 选择模型 / 回滚基座 / 自动化开关。
+ * 前端不提供手动模型按钮，所有变更都由 Agent 发起并在这里等用户确认。
+ */
+function ModelActionCard({
+  pending,
+  busy,
+  collapsed,
+  onToggle,
+  onConfirm,
+}: {
+  pending: AgentPending
+  busy: boolean
+  collapsed: boolean
+  onToggle: () => void
+  onConfirm: (body: { approved?: boolean; answer?: string }) => void
+}) {
+  const [showOther, setShowOther] = useState(false)
+  useEffect(() => setShowOther(false), [pending.tool_call_id])
+  const action = pending.action
+  const title = action === 'start_training'
+    ? 'Agent 想提交模型微调训练'
+    : action === 'select_model'
+      ? 'Agent 想切换标注模型'
+      : action === 'rollback_model'
+        ? 'Agent 想回滚到基座模型'
+        : 'Agent 想调整模型自动化设置'
+  const confirmLabel = action === 'start_training'
+    ? '确认提交训练'
+    : action === 'select_model'
+      ? '确认切换模型'
+      : action === 'rollback_model'
+        ? '确认回滚基座'
+        : '确认修改设置'
+  const training = pending.training ?? {}
+  const counts = training.counts ?? {}
+  const classes = (pending.classes ?? []).filter((c) => c !== '*')
+  const automationChanges = pending.automation?.changes ?? []
+  const hasGlobalChange = automationChanges.some((c) => c.scope === 'global')
+  const currentText = pending.current
+    ? `${pending.current.label || pending.current.model_id || '未绑定'}${
+        pending.current.source_label ? `（${pending.current.source_label}）` : ''
+      }`
+    : '—'
+  return (
+    <div className="pending-card">
+      <div className="pending-head">
+        <span>{title}</span>
+        <CollapseButton collapsed={collapsed} onToggle={onToggle} />
+      </div>
+      {!collapsed && (
+        <>
+          {action === 'start_training' && (
+            <div className="plan-meta">
+              <div>
+                已确认图片：<strong>{training.confirmed_images ?? 0}</strong> 张
+                （手动训练门槛 {training.min_manual_images ?? '—'}，
+                自动门槛 {training.min_images ?? '—'}）
+              </div>
+              <div>
+                覆盖类别：<strong>{(training.covered_classes ?? []).join('、') || '—'}</strong>
+              </div>
+              <div>
+                训练/验证/gate：
+                <strong>{counts.train ?? 0}/{counts.val ?? 0}/{counts.gate ?? 0}</strong> 张
+              </div>
+              <div>
+                数据指纹：<code>{training.data_fingerprint || '—'}</code>
+              </div>
+              <div className="muted small">
+                将训练一个覆盖以上全部类别的项目模型；完成后按类别闸门评估，
+                通过类别在自动绑定开启时自动绑定，未通过/样本不足的类别保持原绑定。
+                训练不会自动重跑已有标注。
+              </div>
+              {(training.warnings ?? []).map((w) => (
+                <div key={w} className="warn small">⚠ {w}</div>
+              ))}
+            </div>
+          )}
+          {action === 'select_model' && (
+            <div className="plan-meta">
+              <div>
+                目标模型：<strong>{pending.model?.label || pending.model_id}</strong>
+                {pending.model?.model_id && (
+                  <span className="muted">（{pending.model.model_id}）</span>
+                )}
+              </div>
+              {pending.model?.description && (
+                <div>{pending.model.description}</div>
+              )}
+              <div>
+                将绑定类别：<strong>{classes.join('、') || '全部类别'}</strong>
+                {pending.model?.kind !== 'base' && (
+                  <span className="muted">（模型未覆盖的类别保持原绑定）</span>
+                )}
+              </div>
+              <div>当前模型：{currentText}</div>
+              {pending.model?.kind !== 'base' && (
+                <div className="muted small">
+                  按类别 gate 评估；共享模型需已在目标项目通过闸门。
+                </div>
+              )}
+            </div>
+          )}
+          {action === 'rollback_model' && (
+            <div className="plan-meta">
+              <div>当前模型：{currentText}</div>
+              <div>
+                回滚目标：<strong>{pending.target?.label || 'SAM3 基座模型'}</strong>
+              </div>
+              <div>
+                影响类别：<strong>{classes.join('、') || '全部类别'}</strong>
+              </div>
+              <div className="muted small">
+                回滚后所有类别的后续任务都使用基座模型，历史训练产物保留，可重新选择或训练。
+              </div>
+            </div>
+          )}
+          {action === 'set_model_automation' && (
+            <div className="plan-meta">
+              {automationChanges.map((c) => (
+                <div key={`${c.scope}:${c.key}`}>
+                  {c.label}：<strong>{c.from ? '开启' : '关闭'}</strong> →{' '}
+                  <strong>{c.to ? '开启' : '关闭'}</strong>
+                </div>
+              ))}
+              {hasGlobalChange && (
+                <div className="warn small">
+                  ⚠ 全局开关会影响所有项目的自动绑定/训练行为。
+                </div>
+              )}
+            </div>
+          )}
+          {pending.reason && (
+            <p className="pending-q">原因：{pending.reason}</p>
+          )}
+          <p className="small muted" style={{ margin: 0 }}>
+            操作只会在你确认后执行；也可以直接打字告诉 Agent 你的想法。
+          </p>
+          <div className="option-row">
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={busy}
+              onClick={() => onConfirm({ approved: true })}
+            >
+              {confirmLabel}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={busy}
+              onClick={() => onConfirm({ approved: false })}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn-ghost option-other"
+              disabled={busy}
+              onClick={() => setShowOther((v) => !v)}
+            >
+              {showOther ? '收起其他意见' : '其他（自己填写）'}
+            </button>
+          </div>
+          {showOther && (
+            <FeedbackInput
+              disabled={busy}
+              placeholder="不执行这个操作，直接告诉 Agent 你的想法…"
+              submitLabel="提交意见"
+              onSubmit={(a) => onConfirm({ approved: false, answer: a })}
+            />
+          )}
         </>
       )}
     </div>

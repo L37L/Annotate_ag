@@ -717,6 +717,10 @@ def test_api_training_model_state_and_shared_endpoints(env):
     assert cur["source_label"] == "手动选择"
     assert cur["model"]["kind"] == "project_train"
     assert "本项目训练" in cur["model"]["description"]
+    r = client.get(f"/api/projects/{p['id']}/model-display")
+    assert r.status_code == 200
+    assert r.json()["models"][0]["model_id"] == "proj-model"
+    assert r.json()["models"][0]["source_label"] == "手动选择"
     r = client.post(f"/api/projects/{p['id']}/model-rollback",
                     json={"class_name": "*", "reason": "手动回退基座"})
     assert r.status_code == 200
@@ -797,3 +801,220 @@ def test_multiclass_model_bindings_resolve_one_model_for_task(env):
     # boat 未绑定回退项目默认基座；混合模型时任务级整体回退基座
     assert mr.bindings_for_task(p["id"], ["person", "boat"]) == {
         "person": "multi-1", "boat": "base-sam3"}
+
+
+# --------------------------------------------------------------------------- #
+# Agent 模型操作工具：状态 / 选择 / 回滚 / 训练 / 自动化（确认后执行）
+# --------------------------------------------------------------------------- #
+
+def _agent_registry(env, monkeypatch, project_id):
+    from annotate_ag.agent import tools as tools_module
+    from annotate_ag.agent.tools import ToolContext, ToolRegistry
+
+    monkeypatch.setattr(tools_module, "get_config", lambda: env["cfg"])
+    return ToolRegistry(ToolContext(project_id=project_id))
+
+
+def _agent_loop(env, project_id):
+    from annotate_ag.agent.loop import AgentLoop
+
+    session = env["repo"].create_session(project_id, "模型操作")
+    return AgentLoop(session["id"])
+
+
+def test_agent_model_state_select_and_rollback_confirmation(env, monkeypatch):
+    mr, repo = env["mr"], env["repo"]
+    p, _ = _project(env, name="agent_model")
+    _fake_delta(
+        env["cfg"], mr, "agent-model", classes=("person",), status="adopted",
+        source={"project_id": p["id"], "data_fingerprint": "fp-agent",
+                "classes": ["person"],
+                "counts": {"train": 6, "val": 3, "gate": 3}},
+    )
+    reg = _agent_registry(env, monkeypatch, p["id"])
+
+    state = reg.execute("get_model_state", {})
+    assert state["ok"] is True, state
+    assert state["current"]["model_id"] == mr.BASE_MODEL_ID
+    assert state["current"]["source_label"] == "项目默认（基座）"
+    assert state["current_models"][0]["source_label"] == "项目默认（基座）"
+    opt = next(o for o in state["model_options"] if o["model_id"] == "agent-model")
+    assert "本项目训练" in opt["description"]
+    assert opt["bindable_classes"] == ["person"]
+
+    pending = reg.execute("select_model", {
+        "model_id": "agent-model", "reason": "评估后选择",
+    })
+    assert pending["ok"] is True, pending
+    assert pending["needs_confirmation"] is True
+    assert pending["action"] == "select_model"
+    assert pending["model_id"] == "agent-model"
+    assert pending["classes"] == ["person"]
+    # 仅生成确认卡片，不提前改绑定
+    assert mr.get_binding(p["id"], "person") is None
+
+    loop = _agent_loop(env, p["id"])
+    result = loop._resolve_select_model(True, pending)
+    assert result["ok"] is True, result
+    binding = mr.get_binding(p["id"], "person")
+    assert binding["model_id"] == "agent-model"
+    assert binding["source"] == "agent"
+    state2 = reg.execute("get_model_state", {})
+    assert state2["current"]["model_id"] == "agent-model"
+    assert state2["current"]["source_label"] == "Agent 选择"
+    assert any(g["model_id"] == "agent-model"
+               and g["source_label"] == "Agent 选择"
+               for g in state2["current_models"])
+
+    # 同模型重复选择直接返回未变化，不弹卡片
+    same = reg.execute("select_model", {"model_id": "agent-model"})
+    assert same["ok"] is True and same["changed"] is False
+    assert not same.get("needs_confirmation")
+
+    # 用户取消回滚不改变绑定
+    rollback = reg.execute("rollback_model", {"reason": "恢复基座"})
+    assert rollback["needs_confirmation"] is True
+    assert rollback["action"] == "rollback_model"
+    assert rollback["current"]["model_id"] == "agent-model"
+    canceled = loop._resolve_rollback_model(False, rollback)
+    assert canceled["cancelled"] is True
+    assert mr.get_binding(p["id"], "person")["model_id"] == "agent-model"
+
+    done = loop._resolve_rollback_model(True, rollback)
+    assert done["ok"] is True, done
+    binding = mr.get_binding(p["id"], "person")
+    assert binding["model_id"] == mr.BASE_MODEL_ID
+    assert binding["source"] == "agent_rollback"
+    state3 = reg.execute("get_model_state", {})
+    assert state3["current"]["source_label"] == "Agent 回滚"
+    assert reg.execute("rollback_model", {})["changed"] is False
+
+
+def test_agent_start_training_and_status_tools(env, monkeypatch):
+    from annotate_ag import db
+
+    mt = env["mt"]
+    p, imgdir = _project(env, name="agent_train")
+    _make_manual_dataset(env, p["id"], imgdir, n_train=6, n_val=3, n_test=4)
+    reg = _agent_registry(env, monkeypatch, p["id"])
+
+    state = reg.execute("get_model_state", {})
+    assert state["ok"] is True, state
+    assert state["training"]["can_manual"] is True
+    assert state["training"]["covered_classes"] == ["person"]
+    assert state["training"]["confirmed_images"] == 13
+
+    pending = reg.execute("start_training", {"reason": "数据已确认"})
+    assert pending["ok"] is True, pending
+    assert pending["needs_confirmation"] is True
+    assert pending["action"] == "start_training"
+    assert pending["training"]["confirmed_images"] == 13
+    assert pending["training"]["covered_classes"] == ["person"]
+    assert pending["training"]["counts"]["train"] == 6
+    # 确认前不入队
+    assert int(db.query_scalar("SELECT COUNT(*) FROM training_run")) == 0
+
+    loop = _agent_loop(env, p["id"])
+    res = loop._resolve_start_training(True, pending)
+    assert res["ok"] is True and res["created"] is True, res
+    assert res["state"] == "queued"
+
+    status = reg.execute("get_training_status", {})
+    assert status["ok"] is True, status
+    assert status["run"]["id"] == res["run_id"]
+    assert status["run"]["state"] == "queued"
+    assert status["run"]["classes"] == ["person"]
+    detail = reg.execute("get_training_status", {"run_id": res["run_id"]})
+    assert detail["run"]["id"] == res["run_id"]
+
+    # 已有活动训练时再次提交应明确失败
+    again = reg.execute("start_training", {})
+    assert again["ok"] is False
+    assert "已有训练任务" in again["error"]
+    # 取消确认不会创建训练
+    canceled = loop._resolve_start_training(False, pending)
+    assert canceled["cancelled"] is True
+
+
+def test_agent_set_model_automation_confirmation(env, monkeypatch):
+    router = env["router"]
+    p, _ = _project(env, name="agent_auto")
+    reg = _agent_registry(env, monkeypatch, p["id"])
+
+    pending = reg.execute("set_model_automation", {
+        "project_auto_route": False,
+        "project_auto_train": False,
+        "global_auto_route": True,
+    })
+    assert pending["ok"] is True, pending
+    assert pending["needs_confirmation"] is True
+    assert pending["action"] == "set_model_automation"
+    changes = {(c["scope"], c["key"]) for c in pending["automation"]["changes"]}
+    assert changes == {("project", "auto_route"), ("project", "auto_train"),
+                       ("global", "auto_route")}
+    # 确认前不生效
+    assert env["mt"].project_auto_train_enabled(p["id"]) is True
+    assert router.global_auto_route_enabled() is False
+
+    loop = _agent_loop(env, p["id"])
+    res = loop._resolve_set_model_automation(True, pending)
+    assert res["ok"] is True, res
+    assert router.project_auto_route_enabled(p["id"]) is False
+    assert env["mt"].project_auto_train_enabled(p["id"]) is False
+    assert router.global_auto_route_enabled() is True
+
+    same = reg.execute("set_model_automation", {"project_auto_route": False})
+    assert same["ok"] is True and same["changed"] is False
+    assert reg.execute("set_model_automation", {})["ok"] is False
+
+
+def test_api_training_hint_threshold_active_and_already_trained(env):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from annotate_ag.api import models as models_api
+
+    mt, db = env["mt"], env["db"]
+    p, imgdir = _project(env, name="hint")
+    app = FastAPI()
+    app.include_router(models_api.router, prefix="/api")
+    client = TestClient(app)
+
+    r = client.get(f"/api/projects/{p['id']}/training-hint")
+    assert r.status_code == 200
+    hint = r.json()
+    assert hint["ready"] is False
+    assert hint["confirmed_images"] == 0
+    assert hint["message"]
+
+    _make_manual_dataset(env, p["id"], imgdir, n_train=6, n_val=3, n_test=4)
+    r = client.get(f"/api/projects/{p['id']}/training-hint")
+    hint = r.json()
+    assert hint["ready"] is True, hint
+    assert hint["can_manual"] is True
+    assert hint["confirmed_images"] == 13
+    assert hint["covered_classes"] == ["person"]
+    assert "已确认 13 张" in hint["message"]
+    assert "Agent" in hint["message"]
+    assert hint["already_trained"] is False
+
+    # 已入队/训练中时不再提示可微调
+    r = client.post(f"/api/projects/{p['id']}/training-runs", json={"trigger": "manual"})
+    assert r.status_code == 200 and r.json()["created"] is True
+    run_id = r.json()["run"]["id"]
+    hint = client.get(f"/api/projects/{p['id']}/training-hint").json()
+    assert hint["ready"] is False
+    assert hint["active_run"]["id"] == run_id
+    assert "排队" in hint["message"] or "训练中" in hint["message"]
+
+    # 相同数据指纹完成后不再提示可微调
+    env["db"].execute(
+        "UPDATE training_run SET state='done', finished_at=? WHERE id=?",
+        (db.now(), run_id),
+    )
+    hint = client.get(f"/api/projects/{p['id']}/training-hint").json()
+    assert hint["ready"] is False
+    assert hint["already_trained"] is True
+    assert "已完成微调" in hint["message"]
+
+    r = client.get("/api/projects/not-exist/training-hint")
+    assert r.status_code == 404

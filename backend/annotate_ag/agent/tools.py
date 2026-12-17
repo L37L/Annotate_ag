@@ -124,6 +124,12 @@ _TOOL_ORDER = (
     "create_task",
     "create_comparison",
     "export_dataset",
+    "get_model_state",
+    "get_training_status",
+    "start_training",
+    "select_model",
+    "rollback_model",
+    "set_model_automation",
     "ask_human",
 )
 
@@ -671,6 +677,78 @@ def tool_schemas() -> list[dict[str, Any]]:
             required=["format"],
         ),
         tool_schema(
+            "get_model_state",
+            "查看项目当前标注使用的模型（含来源说明）以及可选模型、自动化开关、"
+            "模型训练状态（已确认图片、覆盖类别、train/val/gate 计数、最近训练任务）。"
+            "讨论切换模型、回滚、微调训练前先调用本工具，不要凭记忆猜模型 id。",
+            {},
+        ),
+        tool_schema(
+            "get_training_status",
+            "查看项目模型训练任务的状态与结果：不传 run_id 时取当前排队/运行中或最近一次"
+            "任务；返回每类闸门结论（通过/拒绝/样本不足、ΔAP50、ΔF1、阈值）和自动绑定结果。",
+            {
+                "run_id": {
+                    "type": "integer",
+                    "description": "训练任务 id；留空则查看当前或最近一次训练",
+                },
+            },
+        ),
+        tool_schema(
+            "start_training",
+            "提交项目级多类模型微调训练（必须经用户确认后才会入队）。"
+            "使用项目内整图已确认的全部类别标注训练一个模型；受已确认图片数、"
+            "train/val/gate 最少样本、数据指纹去重与单并发限制。训练完成后按类别闸门评估，"
+            "通过类别在自动绑定开启时自动上线。不要用它重跑标注任务。",
+            {
+                "reason": {
+                    "type": "string",
+                    "description": "向用户说明为什么现在训练（可选）",
+                },
+            },
+        ),
+        tool_schema(
+            "select_model",
+            "为项目选择/切换标注使用的模型（必须经用户确认）。model_id 必须来自 "
+            "get_model_state 的 model_options；基座为 base-sam3。共享模型需已在目标项目"
+            "通过闸门，未覆盖的类别保持原绑定。",
+            {
+                "model_id": {
+                    "type": "string",
+                    "description": "get_model_state 返回的 model_options 中的 model_id",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "切换原因（可选）",
+                },
+            },
+            required=["model_id"],
+        ),
+        tool_schema(
+            "rollback_model",
+            "将项目所有类别回滚到 SAM3 基座模型（必须经用户确认）。用于撤销手动选择或"
+            "自动闸门绑定的模型。",
+            {
+                "reason": {
+                    "type": "string",
+                    "description": "回滚原因（可选）",
+                },
+            },
+        ),
+        tool_schema(
+            "set_model_automation",
+            "调整模型自动化开关（必须经用户确认）：项目自动绑定 auto_route、"
+            "项目自动训练 auto_train，或全局自动绑定/训练（影响所有项目）。"
+            "只传需要修改的布尔项；至少传一项。",
+            {
+                "project_auto_route": {"type": "boolean", "description": "项目是否允许自动绑定模型"},
+                "project_auto_train": {"type": "boolean", "description": "项目是否允许达标自动训练"},
+                "global_auto_route": {"type": "boolean", "description": "全局自动绑定开关（所有项目）"},
+                "global_auto_train": {"type": "boolean", "description": "全局自动训练开关（所有项目）"},
+                "reason": {"type": "string", "description": "调整原因（可选）"},
+            },
+        ),
+        tool_schema(
             "ask_human",
             "向用户提问并等待答复。遇到路径不明确、类别名有歧义、"
             "或需要人在拼图上确认时使用。**调用后会话会挂起**，直到用户答复。",
@@ -684,6 +762,65 @@ def tool_schemas() -> list[dict[str, Any]]:
             required=["question"],
         ),
     ]
+
+
+# --------------------------------------------------------------------------- #
+# 模型/训练结果精简
+# --------------------------------------------------------------------------- #
+
+def _compact_gate(gate: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in ("passed_classes", "macro_ap50", "macro_delta_ap50"):
+        if key in gate:
+            out[key] = gate.get(key)
+    classes: dict[str, Any] = {}
+    for name, row in (gate.get("classes") or {}).items():
+        if not isinstance(row, dict):
+            continue
+        item: dict[str, Any] = {}
+        for key in ("decision", "passed", "threshold", "base_threshold",
+                    "delta_ap50", "delta_f1", "val_boxes", "gate_boxes", "reason"):
+            if key in row:
+                item[key] = row.get(key)
+        for side in ("base", "candidate"):
+            metrics = row.get(side)
+            if isinstance(metrics, dict):
+                item[side] = {k: metrics.get(k) for k in
+                              ("ap50", "f1", "precision", "recall", "threshold")
+                              if k in metrics}
+        classes[str(name)] = item
+    if classes:
+        out["classes"] = classes
+    return out
+
+
+def _compact_training_run(run: dict[str, Any] | None, *, details: bool = False) -> dict[str, Any] | None:
+    if not run:
+        return None
+    config = run.get("config_json") or {}
+    metrics = run.get("metrics_json") or {}
+    out: dict[str, Any] = {}
+    for key in ("id", "state", "trigger", "created_at", "started_at",
+                "finished_at", "model_id", "gate_passed", "error",
+                "data_fingerprint"):
+        if key in run and run.get(key) is not None:
+            out[key] = run.get(key)
+    out["classes"] = run.get("classes_json") or config.get("classes") or []
+    out["counts"] = metrics.get("counts") or config.get("selection_counts") or {}
+    out["positive_counts"] = (metrics.get("positive_counts")
+                              or config.get("positive_counts") or {})
+    out["class_counts"] = metrics.get("class_counts") or config.get("class_counts") or {}
+    gate = metrics.get("gate")
+    if isinstance(gate, dict) and gate:
+        out["gate"] = _compact_gate(gate) if details else {
+            k: gate.get(k) for k in ("passed_classes", "macro_ap50", "macro_delta_ap50")
+            if k in gate
+        }
+    if details and isinstance(metrics.get("binding"), dict):
+        out["binding"] = metrics.get("binding")
+    if details and isinstance(metrics.get("prompt_map"), dict):
+        out["prompt_map"] = metrics.get("prompt_map")
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -721,6 +858,12 @@ class ToolRegistry:
             "create_task": self._create_task,
             "create_comparison": self._create_comparison,
             "export_dataset": self._export_dataset,
+            "get_model_state": self._get_model_state,
+            "get_training_status": self._get_training_status,
+            "start_training": self._start_training,
+            "select_model": self._select_model,
+            "rollback_model": self._rollback_model,
+            "set_model_automation": self._set_model_automation,
             "ask_human": self._ask_human,
         }
 
@@ -2391,6 +2534,342 @@ class ToolRegistry:
         payload = result.to_dict()
         payload["note"] = "导出完成。产物在 data/exports 下。"
         return payload
+
+    # ------------------------------------------------------------------ #
+    # 模型记忆：状态 / 训练 / 选择 / 回滚 / 自动化
+    # ------------------------------------------------------------------ #
+
+    def _get_model_state(self) -> dict[str, Any]:
+        """当前模型与来源、可选模型、自动化和训练就绪度，全部来自后端真实状态。"""
+        from ..api import models as models_api
+        from ..services import model_registry as mr
+
+        if not mr.model_memory_enabled():
+            raise ToolError("模型记忆未启用（model_memory.enabled=false），无法查询模型状态")
+        state = models_api.project_model_state(self.ctx.project_id)
+        cur = state.get("current")
+        current = None
+        if cur:
+            model = cur.get("model") or {}
+            current = {
+                "model_id": cur.get("model_id"),
+                "label": model.get("label") or cur.get("model_id"),
+                "kind": model.get("kind"),
+                "source": cur.get("source"),
+                "source_label": cur.get("source_label"),
+                "reason_label": cur.get("reason_label"),
+                "threshold": cur.get("threshold"),
+                "description": model.get("description") or "",
+                "classes": model.get("classes") or [],
+            }
+        options = []
+        for opt in state.get("model_options") or []:
+            prov = opt.get("provenance") or {}
+            gate = prov.get("gate") or {}
+            options.append({
+                "model_id": opt.get("model_id"),
+                "label": opt.get("label"),
+                "kind": opt.get("kind"),
+                "status": opt.get("status"),
+                "scope": opt.get("scope"),
+                "classes": opt.get("classes") or [],
+                "bindable_classes": opt.get("bindable_classes") or [],
+                "disabled": bool(opt.get("disabled")),
+                "disabled_reason": opt.get("disabled_reason") or "",
+                "description": opt.get("description") or "",
+                "gate": _compact_gate(gate) if gate else {},
+            })
+        training = state.get("training") or {}
+        return {
+            "current": current,
+            "current_models": state.get("current_models") or [],
+            "bindings": [
+                {
+                    "class_name": b.get("class_name"),
+                    "model_id": b.get("model_id"),
+                    "label": (b.get("model") or {}).get("label") or b.get("model_id"),
+                    "source_label": b.get("source_label"),
+                    "reason_label": b.get("reason_label"),
+                    "threshold": b.get("threshold"),
+                }
+                for b in (state.get("bindings") or [])
+            ],
+            "model_options": options,
+            "auto_route": state.get("auto_route") or {},
+            "auto_train": training.get("auto_train") or {},
+            "training": {
+                "status": training.get("status"),
+                "reason": training.get("reason") or "",
+                "can_manual": bool(training.get("can_manual")),
+                "manual_reason": training.get("manual_reason") or "",
+                "confirmed_images": training.get("confirmed_images"),
+                "min_images": training.get("min_images"),
+                "min_manual_images": training.get("min_manual_images"),
+                "covered_classes": training.get("covered_classes") or [],
+                "counts": training.get("counts") or {},
+                "positive_counts": training.get("positive_counts") or {},
+                "class_counts": training.get("class_counts") or {},
+                "classes": training.get("classes") or [],
+                "data_fingerprint": training.get("data_fingerprint") or "",
+                "warnings": training.get("warnings") or [],
+                "active_run": _compact_training_run(training.get("active_run")),
+                "latest_run": _compact_training_run(training.get("latest_run")),
+            },
+            "note": "汇报模型与训练情况时使用这些字段；选择/回滚/训练/自动化修改必须调用"
+                    "对应工具生成确认卡片，等用户确认后才能说已生效。",
+        }
+
+    def _get_training_status(self, run_id: int | None = None) -> dict[str, Any]:
+        from ..services import model_training as training_mod
+
+        runs = training_mod.list_runs(self.ctx.project_id, limit=5)
+        run: dict[str, Any] | None = None
+        if run_id is not None:
+            run = training_mod.get_run(int(run_id))
+            if run is None or run.get("project_id") != self.ctx.project_id:
+                raise ToolError(f"训练任务不存在或不属于当前项目：{run_id}")
+        else:
+            state = training_mod.training_state(self.ctx.project_id)
+            run = state.get("active_run") or state.get("latest_run")
+            if run is None and runs:
+                run = runs[0]
+        if run is None:
+            return {"run": None, "recent_runs": [],
+                    "note": "项目还没有训练任务。"}
+        return {
+            "run": _compact_training_run(run, details=True),
+            "recent_runs": [_compact_training_run(r) for r in runs],
+            "note": ("state=queued/running 表示队列/训练中；done 时看 gate 每类结论与"
+                     "binding 是否已自动绑定。gate 未通过的类别保持原绑定。"),
+        }
+
+    def _start_training(self, reason: str = "") -> dict[str, Any]:
+        from ..services import model_registry as mr
+        from ..services import model_training as training_mod
+
+        cfg = get_config()
+        if not mr.model_memory_enabled(cfg):
+            raise ToolError("模型记忆未启用（model_memory.enabled=false）")
+        settings = training_mod.training_settings(cfg)
+        if not settings.get("enabled", True):
+            raise ToolError("模型训练未启用（model_memory.training.enabled=false）")
+        state = training_mod.training_state(self.ctx.project_id, cfg)
+        active = state.get("active_run")
+        if active:
+            raise ToolError(
+                f"已有训练任务 #{active.get('id')}（{active.get('state')}），"
+                "等它结束后再提交新训练；可用 get_training_status 查看进度。"
+            )
+        if not state.get("can_manual"):
+            raise ToolError(state.get("manual_reason") or "当前不满足手动训练条件")
+        fp = str(state.get("data_fingerprint") or "")
+        if fp and training_mod._already_trained(self.ctx.project_id, fp):
+            raise ToolError("当前已确认数据（相同数据指纹）已经训练过，无需重复提交；"
+                            "补充或修正已确认标注后再训练。")
+        training_payload = {
+            "confirmed_images": state.get("confirmed_images"),
+            "min_images": state.get("min_images"),
+            "min_manual_images": state.get("min_manual_images"),
+            "covered_classes": state.get("covered_classes") or [],
+            "classes": state.get("classes") or [],
+            "counts": state.get("counts") or {},
+            "positive_counts": state.get("positive_counts") or {},
+            "class_counts": state.get("class_counts") or {},
+            "data_fingerprint": fp,
+            "warnings": state.get("warnings") or [],
+            "auto_route": state.get("auto_route") or {},
+            "auto_train": state.get("auto_train") or {},
+            "reason": reason,
+        }
+        return {
+            "needs_confirmation": True,
+            "action": "start_training",
+            "training": training_payload,
+            "note": "已生成训练确认卡片，等待用户确认。确认前不要声称已提交训练；"
+                    "训练是一个项目级多类模型，完成后按类别闸门评估，不会自动重跑标注。",
+        }
+
+    def _select_model(self, model_id: str, reason: str = "") -> dict[str, Any]:
+        from ..api import models as models_api
+        from ..services import model_registry as mr
+
+        cfg = get_config()
+        if not mr.model_memory_enabled(cfg):
+            raise ToolError("模型记忆未启用（model_memory.enabled=false）")
+        mid = str(model_id or "").strip()
+        if mid in ("base", "基座", "sam3", "SAM3"):
+            mid = mr.BASE_MODEL_ID
+        classes = repo.list_classes(self.ctx.project_id)
+        class_names = [c["name"] for c in classes]
+        artifacts = mr.list_artifacts()
+        options = models_api._model_options(self.ctx.project_id, class_names, artifacts)
+        opt = next((o for o in options if o.get("model_id") == mid), None)
+        if opt is None:
+            available = "、".join(f"{o.get('model_id')}（{o.get('label')}）"
+                                  for o in options) or "（无）"
+            raise ToolError(f"模型不存在或已退役：{mid}。可选模型：{available}")
+        if opt.get("disabled") and mid != mr.BASE_MODEL_ID:
+            raise ToolError(opt.get("disabled_reason") or "该模型当前不可绑定")
+        if mid == mr.BASE_MODEL_ID:
+            targets = ["*"] + class_names
+        else:
+            targets = list(opt.get("bindable_classes") or [])
+            if not targets:
+                if class_names:
+                    raise ToolError("该模型不覆盖本项目的任何可用类别")
+                targets = ["*"]
+
+        def effective(class_name: str) -> dict[str, Any] | None:
+            b = mr.get_binding(self.ctx.project_id, class_name)
+            if b is None and class_name != "*":
+                b = mr.get_binding(self.ctx.project_id, "*")
+            return b
+
+        if all((effective(cn) or {}).get("model_id") == mid for cn in targets):
+            return {"ok": True, "changed": False, "model_id": mid,
+                    "classes": targets,
+                    "note": "当前项目已经是该模型，无需切换。"}
+        state = models_api.project_model_state(self.ctx.project_id)
+        prov = opt.get("provenance") or {}
+        gate = prov.get("gate") or {}
+        cur = state.get("current")
+        current = None
+        if cur:
+            model = cur.get("model") or {}
+            current = {
+                "model_id": cur.get("model_id"),
+                "label": model.get("label") or cur.get("model_id"),
+                "source_label": cur.get("source_label"),
+                "threshold": cur.get("threshold"),
+            }
+        return {
+            "needs_confirmation": True,
+            "action": "select_model",
+            "model_id": mid,
+            "model": {
+                "model_id": mid,
+                "label": opt.get("label"),
+                "kind": opt.get("kind"),
+                "status": opt.get("status"),
+                "scope": opt.get("scope"),
+                "description": opt.get("description") or "",
+                "classes": opt.get("classes") or [],
+                "bindable_classes": opt.get("bindable_classes") or [],
+                "gate": _compact_gate(gate) if gate else {},
+            },
+            "classes": targets,
+            "current": current,
+            "current_models": state.get("current_models") or [],
+            "reason": reason,
+            "note": "已生成模型切换确认卡片，等待用户确认。确认前不要声称已切换；"
+                    "不覆盖的类别保持原绑定。",
+        }
+
+    def _rollback_model(self, reason: str = "") -> dict[str, Any]:
+        from ..api import models as models_api
+        from ..services import model_registry as mr
+
+        cfg = get_config()
+        if not mr.model_memory_enabled(cfg):
+            raise ToolError("模型记忆未启用（model_memory.enabled=false）")
+        classes = repo.list_classes(self.ctx.project_id)
+        class_names = [c["name"] for c in classes]
+        bindings = {str(b.get("class_name")): b for b in mr.list_bindings(self.ctx.project_id)}
+
+        def effective(cn: str) -> dict[str, Any] | None:
+            return bindings.get(cn) or (bindings.get("*") if cn != "*" else None)
+
+        targets_cn = class_names or ["*"]
+        if all((effective(cn) or {}).get("model_id", mr.BASE_MODEL_ID) == mr.BASE_MODEL_ID
+               for cn in ["*"] + targets_cn):
+            return {"ok": True, "changed": False, "model_id": mr.BASE_MODEL_ID,
+                    "note": "当前已经全部使用基座模型，无需回滚。"}
+        state = models_api.project_model_state(self.ctx.project_id)
+        cur = state.get("current")
+        current = None
+        if cur:
+            model = cur.get("model") or {}
+            current = {
+                "model_id": cur.get("model_id"),
+                "label": model.get("label") or cur.get("model_id"),
+                "source_label": cur.get("source_label"),
+                "threshold": cur.get("threshold"),
+            }
+        base = models_api._artifact_provenance(self.ctx.project_id, mr.BASE_MODEL_ID)
+        return {
+            "needs_confirmation": True,
+            "action": "rollback_model",
+            "target": {
+                "model_id": mr.BASE_MODEL_ID,
+                "label": base.get("label") or "SAM3 基座模型",
+                "description": base.get("description") or "",
+            },
+            "classes": ["*"] + class_names,
+            "current": current,
+            "current_models": state.get("current_models") or [],
+            "reason": reason,
+            "note": "已生成回滚确认卡片，等待用户确认。确认前不要声称已回滚；"
+                    "回滚会把项目所有类别恢复到 SAM3 基座模型。",
+        }
+
+    def _set_model_automation(
+        self,
+        project_auto_route: bool | None = None,
+        project_auto_train: bool | None = None,
+        global_auto_route: bool | None = None,
+        global_auto_train: bool | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        from ..services import model_registry as mr
+        from ..services import model_router as router_mod
+        from ..services import model_training as training_mod
+
+        cfg = get_config()
+        if not mr.model_memory_enabled(cfg):
+            raise ToolError("模型记忆未启用（model_memory.enabled=false）")
+        requested = {
+            "project_auto_route": project_auto_route,
+            "project_auto_train": project_auto_train,
+            "global_auto_route": global_auto_route,
+            "global_auto_train": global_auto_train,
+        }
+        if all(v is None for v in requested.values()):
+            raise ToolError("至少提供一个要修改的自动化开关")
+        current = {
+            "project_auto_route": router_mod.project_auto_route_enabled(self.ctx.project_id),
+            "project_auto_train": training_mod.project_auto_train_enabled(self.ctx.project_id),
+            "global_auto_route": router_mod.global_auto_route_enabled(cfg),
+            "global_auto_train": training_mod.global_auto_train_enabled(cfg),
+        }
+        meta = {
+            "project_auto_route": ("project", "auto_route", "项目自动绑定"),
+            "project_auto_train": ("project", "auto_train", "项目自动训练"),
+            "global_auto_route": ("global", "auto_route", "全局自动绑定（所有项目）"),
+            "global_auto_train": ("global", "auto_train", "全局自动训练（所有项目）"),
+        }
+        changes = []
+        for key, value in requested.items():
+            if value is None:
+                continue
+            want = bool(value)
+            if want == bool(current[key]):
+                continue
+            scope, setting_key, label = meta[key]
+            changes.append({
+                "scope": scope, "key": setting_key, "name": key,
+                "label": label, "from": bool(current[key]), "to": want,
+            })
+        if not changes:
+            return {"ok": True, "changed": False, "settings": current,
+                    "note": "这些自动化开关已经是目标状态，无需修改。"}
+        return {
+            "needs_confirmation": True,
+            "action": "set_model_automation",
+            "automation": {"changes": changes, "settings": current},
+            "reason": reason,
+            "note": "已生成自动化设置确认卡片，等待用户确认。确认前不要声称已生效；"
+                    "全局开关会影响所有项目，请在汇报里明确提醒。",
+        }
 
     def _ask_human(self, question: str, options: list[str] | None = None) -> dict[str, Any]:
         """挂起会话等用户答复。

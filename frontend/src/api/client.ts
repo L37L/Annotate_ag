@@ -24,6 +24,7 @@ import type {
   Task,
   TaskImagesResponse,
   TaskSummary,
+  TrainingHint,
 } from './types'
 
 /**
@@ -252,26 +253,9 @@ export const api = {
   listProjects: () => request<{ projects: Project[] }>('/api/projects'),
   // ---------------- 模型记忆 ----------------
   listModels: () => request<{ enabled: boolean; base_model_id: string; models: any[] }>('/api/models'),
+  getModelDisplay: (id: string) => request<{ project_id: string; models: { model_id: string; label: string; source_label: string; classes?: string[] }[] }>(`/api/projects/${id}/model-display`),
   getModelState: (id: string) => request<any>(`/api/projects/${id}/model-state`),
-  setProjectAutoRoute: (id: string, enabled: boolean) =>
-    request<any>(`/api/projects/${id}/model-automation`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
-  getGlobalAutoRoute: () => request<{ enabled: boolean }>('/api/model-memory/auto-route'),
-  setGlobalAutoRoute: (enabled: boolean) =>
-    request<{ enabled: boolean }>('/api/model-memory/auto-route', { method: 'PUT', body: JSON.stringify({ enabled }) }),
-  bindModel: (id: string, model_id: string, class_name = '*', reason = 'manual') =>
-    request<any>(`/api/projects/${id}/model-binding`, { method: 'POST', body: JSON.stringify({ model_id, class_name, reason }) }),
-  rollbackModel: (id: string, class_name = '*', reason = 'manual rollback') =>
-    request<any>(`/api/projects/${id}/model-rollback`, { method: 'POST', body: JSON.stringify({ class_name, reason }) }),
-  selectModel: (id: string, model_id: string, reason = '手动选择模型') =>
-    request<any>(`/api/projects/${id}/model-select`, { method: 'POST', body: JSON.stringify({ model_id, reason }) }),
-  triggerTraining: (id: string, class_name?: string) =>
-    request<any>(`/api/projects/${id}/training-runs`, { method: 'POST', body: JSON.stringify({ class_name, trigger: 'manual' }) }),
-  listTrainingRuns: (id: string) => request<any>(`/api/projects/${id}/training-runs`),
-  listSharedModels: () => request<any>('/api/models/shared'),
-  shareModel: (model_id: string, reason = 'shared from UI') =>
-    request<any>(`/api/models/${model_id}/share`, { method: 'POST', body: JSON.stringify({ reason }) }),
-  retractModel: (model_id: string, reason = 'retracted from UI') =>
-    request<any>(`/api/models/${model_id}/retract`, { method: 'POST', body: JSON.stringify({ reason }) }),
+  getTrainingHint: (id: string) => request<TrainingHint>(`/api/projects/${id}/training-hint`),
 
   createProject: (body: {
     name: string

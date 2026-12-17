@@ -611,17 +611,22 @@ REST 模型接口只做列表/手动绑定/回滚/历史，无前端页面，不
 
 阶段 3（2026-12-17）：自动绑定/阈值校准/开关/手动覆盖测试 + 隔离 API+worker
 端到端（40 张已复核标签自动绑定 M1、阈值 0.65、source=auto）通过；前端项目页
-模型卡片和项目列表全局开关通过 `tsc --noEmit`。
+模型卡片和项目列表全局开关通过 `tsc --noEmit`（全局开关随后在阶段 4 收口到
+Agent `set_model_automation`）。
 
-阶段 4（2026-12-17，含修正）：`tests/test_training.py` 13 项覆盖多类整图确认
-（接受 auto 框/纯 auto 排除/缺失类负样本）、重复 prompt 拒绝、多类 COCO、显式
-split/分组泄漏、负样本限制、指纹幂等、项目级已确认图片 ≥100 门槛/冷却/配额/
+阶段 4（2026-12-17，含修正与 Agent 化）：`tests/test_training.py` 17 项覆盖多类
+整图确认（接受 auto 框/纯 auto 排除/缺失类负样本）、重复 prompt 拒绝、多类 COCO、
+显式 split/分组泄漏、负样本限制、指纹幂等、项目级已确认图片 ≥100 门槛/冷却/配额/
 单并发、按类别闸门通过与拒绝/样本不足、同一 model_id 多类绑定与任务解析、
 共享授权/脱敏/重叠/撤回/GC、统一导入（新图+标签一次完成/已有图只导标签/纯图片
-目录/外部 alias）、API model-state provenance/中文来源/下拉选项/手动回滚；
-合成 3 类 30 张导入 COCO 经统一导入 → 多类 runner 1 epoch → safetensors 注册 →
-隔离 worker 真实按类 probe 闸门冒烟通过（3 类均无增益如实拒绝，不绑定）；
-前端模型卡片与统一导入对话框通过 `tsc --noEmit`。
+目录/外部 alias）、API model-state provenance/中文来源/当前模型汇总与轻量
+model-display、Agent 模型工具 `get_model_state`/`get_training_status`/
+`start_training`/`select_model`/`rollback_model`/`set_model_automation` 的确认卡片
+与确认后执行（含 Agent 选择/回滚来源标签）、`training-hint` 阈值/活动任务/同指纹
+已训练/404 分支；合成 3 类 30 张导入 COCO 经统一导入 →
+多类 runner 1 epoch → safetensors 注册 → 隔离 worker 真实按类 probe 闸门冒烟通过
+（3 类均无增益如实拒绝，不绑定）；前端模型栏只展示当前模型+来源、Agent 模型操作
+确认卡片与统一导入对话框通过 `tsc --noEmit` 和 `npm run build`。
 
 ---
 

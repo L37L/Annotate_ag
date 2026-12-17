@@ -18,6 +18,8 @@ SOURCE_LABELS = {
     "provisional": "项目默认（基座）",
     "manual": "手动选择",
     "rollback": "手动回滚",
+    "agent": "Agent 选择",
+    "agent_rollback": "Agent 回滚",
     "auto": "自动闸门",
     "retract": "共享撤回回退",
 }
@@ -44,6 +46,10 @@ def _reason_label(binding: dict[str, Any]) -> str:
         return "手动选择"
     if source == "rollback":
         return "手动回滚"
+    if source == "agent":
+        return "Agent 选择"
+    if source == "agent_rollback":
+        return "Agent 回滚"
     if source == "retract":
         return "共享模型撤回，自动回退基座"
     return raw or "—"
@@ -417,6 +423,65 @@ def set_project_automation(project_id: str, body: ModelAutomationIn) -> dict[str
     return {"project_id": project_id, "enabled": enabled}
 
 
+def _current_models_view(
+    project_id: str,
+    project_classes: list[str],
+    bindings: list[dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """按类别汇总当前实际生效的模型与来源（类别绑定优先，否则项目默认 '*'）。"""
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    by_class = {str(b.get("class_name")): b for b in bindings}
+    for cls_name in (project_classes or ["*"]):
+        b = by_class.get(cls_name) or by_class.get("*")
+        if b is None:
+            model_id, source = mr.BASE_MODEL_ID, "provisional"
+            item: dict[str, Any] = {
+                "model_id": model_id, "source": source,
+                "reason": "default base on project creation",
+                "threshold": mr.DEFAULT_THRESHOLD,
+            }
+        else:
+            model_id = str(b.get("model_id") or mr.BASE_MODEL_ID)
+            source = str(b.get("source") or "provisional")
+            item = b
+        key = (model_id, source)
+        g = grouped.get(key)
+        if g is None:
+            prov = _artifact_provenance(project_id, model_id, artifacts)
+            g = {
+                "model_id": model_id,
+                "label": prov.get("label") or model_id,
+                "kind": prov.get("kind"),
+                "source": source,
+                "source_label": _source_label(source),
+                "reason_label": _reason_label(item),
+                "classes": [],
+                "thresholds": [],
+            }
+            grouped[key] = g
+        g["classes"].append(cls_name)
+        g["thresholds"].append(round(float(item.get("threshold") or mr.DEFAULT_THRESHOLD), 2))
+    return list(grouped.values())
+
+
+@router.get("/projects/{project_id}/model-display")
+def project_model_display(project_id: str) -> dict[str, Any]:
+    """工作台模型栏：只返回当前标注模型与来源，避免每次轮询计算训练状态。"""
+    from ..services import repository as repo
+
+    if repo.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    classes = repo.list_classes(project_id)
+    return {
+        "project_id": project_id,
+        "models": _current_models_view(
+            project_id, [c["name"] for c in classes],
+            mr.list_bindings(project_id), mr.list_artifacts(),
+        ),
+    }
+
+
 @router.get("/projects/{project_id}/model-state")
 def project_model_state(project_id: str) -> dict[str, Any]:
     from ..services import repository as repo
@@ -437,11 +502,21 @@ def project_model_state(project_id: str) -> dict[str, Any]:
         current_view["reason_label"] = _reason_label(current_view)
         current_view["model"] = _artifact_provenance(
             project_id, str(current_view.get("model_id") or ""), artifacts)
+    enriched_bindings = []
+    for b in bindings:
+        item = dict(b)
+        item["source_label"] = _source_label(item.get("source"))
+        item["reason_label"] = _reason_label(item)
+        item["model"] = _artifact_provenance(
+            project_id, str(item.get("model_id") or ""), artifacts)
+        enriched_bindings.append(item)
     last = router_mod.latest_recommendation(project_id)
     return {
         "project_id": project_id,
         "current": current_view,
-        "bindings": bindings,
+        "current_models": _current_models_view(
+            project_id, project_classes, bindings, artifacts),
+        "bindings": enriched_bindings,
         "model_options": _model_options(project_id, project_classes, artifacts),
         "auto_route": {
             "global_enabled": router_mod.global_auto_route_enabled(),
@@ -534,6 +609,15 @@ def get_training_run(run_id: int) -> dict[str, Any]:
 @router.get("/projects/{project_id}/training-state")
 def project_training_state(project_id: str) -> dict[str, Any]:
     return training_mod.training_state(project_id)
+
+
+@router.get("/projects/{project_id}/training-hint")
+def project_training_hint(project_id: str) -> dict[str, Any]:
+    from ..services import repository as repo
+
+    if repo.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    return training_mod.training_hint(project_id)
 
 
 @router.get("/model-memory/auto-train")

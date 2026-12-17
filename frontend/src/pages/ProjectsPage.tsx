@@ -13,7 +13,6 @@ export default function ProjectsPage() {
   const [notice, setNotice] = useState('')
   const [showNew, setShowNew] = useState(false)
   const [busyId, setBusyId] = useState('')
-  const [globalAuto, setGlobalAuto] = useState<boolean | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -30,20 +29,7 @@ export default function ProjectsPage() {
 
   useEffect(() => {
     void load()
-    void api.getGlobalAutoRoute().then((r) => setGlobalAuto(r.enabled)).catch(() => {})
   }, [load])
-
-  const toggleGlobalAuto = async () => {
-    const next = !globalAuto
-    if (!window.confirm(next
-      ? '开启全局自动路由：有新证据的项目会自动切换模型并校准阈值。确定开启？'
-      : '关闭全局自动路由：后续不再自动切换/回滚，当前已绑定模型保持不变。确定关闭？')) return
-    try {
-      const r = await api.setGlobalAutoRoute(next)
-      setGlobalAuto(r.enabled)
-      setNotice(r.enabled ? '全局自动路由已开启' : '全局自动路由已关闭（当前模型保持不变）')
-    } catch (e) { setError(errorText(e)) }
-  }
 
   /** 项目管理动作：重命名 / 重新索引 / 删除。 */
   const runAction = async (projectId: string, fn: () => Promise<string>) => {
@@ -108,11 +94,6 @@ export default function ProjectsPage() {
         <h1>Annotate_ag</h1>
         <p className="muted">自然语言驱动的视觉标注 Agent</p>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          {globalAuto !== null && (
-            <button type="button" className="btn-ghost" onClick={() => void toggleGlobalAuto()}>
-              全局自动路由：{globalAuto ? '开启' : '关闭'}
-            </button>
-          )}
           <button type="button" className="btn-primary" onClick={() => setShowNew(true)}>
             新建项目
           </button>
