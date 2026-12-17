@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""阶段 4 集成冒烟：合成导入 COCO -> 训练 runner -> safetensors 注册 -> 真实 probe 闸门。
+"""阶段 4 修正集成冒烟：合成 3 类导入 COCO -> 统一导入 -> 多类训练 runner ->
+safetensors 注册 -> 真实按类 probe 闸门。
 
 在 drop 环境执行：
   /home/ddc/miniconda3/envs/drop/bin/python scripts/exp_model_memory_training_smoke.py
@@ -70,6 +71,8 @@ def _prepare_config(cuda_index: int) -> Path:
     tr["min_manual_images"] = 10
     tr["min_val_images"] = 3
     tr["min_gate_images"] = 3
+    tr["min_class_val_boxes"] = 1
+    tr["min_class_gate_boxes"] = 1
     tr["cooldown_seconds"] = 10
     (cfg_root / "configs/default.yaml").write_text(
         yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
@@ -80,42 +83,55 @@ def _make_synthetic_dataset(temp: Path) -> tuple[Path, Path]:
     import numpy as np
     from PIL import Image, ImageDraw
 
-    img_dir = temp / "images"
+    ds = temp / "synth_dataset"
+    img_dir = ds / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
-    ann_dir = temp / "annotations"
+    ann_dir = ds / "annotations"
     ann_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(7)
-    splits = [("train", 20, "t"), ("val", 5, "v"), ("test", 5, "e")]
-    coco = {"images": [], "annotations": [],
-            "categories": [{"id": 1, "name": "box"}]}
+    classes = [("rectangle", "rectangle"), ("circle", "circle"), ("triangle", "triangle")]
+    coco = {
+        "images": [], "annotations": [],
+        "categories": [
+            {"id": i + 1, "name": prompt, "class_name": name}
+            for i, (name, prompt) in enumerate(classes)
+        ],
+    }
     img_id = 1
     ann_id = 1
-    for split, n, prefix in splits:
-        for i in range(n):
-            name = f"{prefix}{i:03d}.png"
-            arr = rng.integers(20, 60, size=(128, 128, 3), dtype=np.uint8)
-            img = Image.fromarray(arr)
-            d = ImageDraw.Draw(img)
-            x1 = int(rng.integers(8, 50)); y1 = int(rng.integers(8, 50))
-            x2 = x1 + int(rng.integers(35, 55)); y2 = y1 + int(rng.integers(35, 55))
-            x2 = min(x2, 126); y2 = min(y2, 126)
-            d.rectangle([x1, y1, x2, y2], fill=(245, 245, 245))
-            img.save(img_dir / name)
-            coco["images"].append({
-                "id": img_id, "file_name": name, "width": 128, "height": 128,
-                "split": split,
-            })
-            coco["annotations"].append({
-                "id": ann_id, "image_id": img_id, "category_id": 1,
-                "bbox": [x1, y1, x2 - x1, y2 - y1],
-                "area": float((x2 - x1) * (y2 - y1)), "iscrowd": 0,
-                "segmentation": [[x1, y1, x2, y1, x2, y2, x1, y2]],
-            })
-            img_id += 1
-            ann_id += 1
+    for cls_idx, (cname, _prompt) in enumerate(classes):
+        for split, n in (("train", 6), ("val", 2), ("test", 2)):
+            for i in range(n):
+                name = f"{cname}_{split}_{i}.png"
+                arr = rng.integers(20, 70, size=(128, 128, 3), dtype=np.uint8)
+                img = Image.fromarray(arr)
+                d = ImageDraw.Draw(img)
+                x1 = int(rng.integers(10, 45)); y1 = int(rng.integers(10, 45))
+                x2 = min(126, x1 + int(rng.integers(40, 55)))
+                y2 = min(126, y1 + int(rng.integers(40, 55)))
+                if cls_idx == 0:
+                    d.rectangle([x1, y1, x2, y2], fill=(245, 245, 245))
+                elif cls_idx == 1:
+                    d.ellipse([x1, y1, x2, y2], fill=(230, 40, 40))
+                else:
+                    d.polygon([(x1, y2), ((x1 + x2) // 2, y1), (x2, y2)],
+                              fill=(40, 80, 230))
+                img.save(img_dir / name)
+                coco["images"].append({
+                    "id": img_id, "file_name": f"images/{name}",
+                    "width": 128, "height": 128, "split": split,
+                })
+                coco["annotations"].append({
+                    "id": ann_id, "image_id": img_id, "category_id": cls_idx + 1,
+                    "bbox": [x1, y1, x2 - x1, y2 - y1],
+                    "area": float((x2 - x1) * (y2 - y1)), "iscrowd": 0,
+                    "segmentation": [[x1, y1, x2, y1, x2, y2, x1, y2]],
+                })
+                img_id += 1
+                ann_id += 1
     coco_path = ann_dir / "instances_synth.json"
     coco_path.write_text(json.dumps(coco), encoding="utf-8")
-    return img_dir, coco_path
+    return ds, coco_path
 
 
 def _start_worker(cfg_root: Path) -> subprocess.Popen:
@@ -150,35 +166,57 @@ def main() -> int:
         cuda = _pick_cuda()
         report["cuda_index"] = cuda
         cfg_root = _prepare_config(cuda)
-        img_dir, coco_path = _make_synthetic_dataset(TEMP)
+        ds, _coco_path = _make_synthetic_dataset(TEMP)
+        project_root = TEMP / "project_images"
+        project_root.mkdir(parents=True, exist_ok=True)
         os.environ["ANNOTATE_AG_CONFIG_ROOT"] = str(cfg_root)
         from annotate_ag import db
         from annotate_ag.config import get_config
-        from annotate_ag.services import label_import, model_registry as mr
+        from annotate_ag.services import dataset_import, model_registry as mr
         from annotate_ag.services import model_training as mt
-        from annotate_ag.services import repository as repo, storage
+        from annotate_ag.services import repository as repo
         from annotate_ag.services import training_data as td
 
         cfg = get_config()
         db.init_db()
         mr.ensure_base(cfg)
-        project = repo.create_project("smoke_train", str(img_dir))
-        cls = repo.add_class(project["id"], name="box", name_en="white box")
+        project = repo.create_project("smoke_multiclass", str(project_root))
+        classes = [("rectangle", "rectangle"), ("circle", "circle"),
+                   ("triangle", "triangle")]
+        class_ids = {}
+        for cname, name_en in classes:
+            c = repo.add_class(project["id"], name=cname, name_en=name_en)
+            class_ids[cname] = int(c["id"])
         mr.ensure_default_binding(project["id"], cfg)
-        refs = storage.index_folder(img_dir, cfg=cfg)
-        repo.upsert_images(project["id"], refs)
-        imp = label_import.run_import(
-            project["id"], str(coco_path), fmt="coco", replace_existing=True,
-            class_map={"coco:1": {"class_id": int(cls["id"])}}, name="smoke import",
-        )
-        report["import"] = {k: imp.get(k) for k in ("images_matched", "annotations", "splits")}
-        sel = td.select_dataset(project["id"], "box", min_gate=3, min_val=3)
-        report["selection"] = {
-            "counts": sel["counts"], "positive_counts": sel["positive_counts"],
-            "fingerprint": sel["data_fingerprint"],
-            "excluded_auto_annotations": sel["excluded_auto_annotations"],
+
+        pre = dataset_import.preview(project["id"], ds)
+        report["import_preview"] = {
+            "mode": pre["mode"], "dataset": pre["dataset"],
+            "annotations": pre["annotations"],
+            "classes": [r["key"] for r in pre.get("classes", [])],
         }
-        req = mt.request_run(project["id"], "box", trigger="manual", cfg=cfg)
+        res = dataset_import.run(
+            project["id"], ds,
+            class_map={f"coco:{i + 1}": {"class_id": class_ids[c[0]]}
+                       for i, c in enumerate(classes)},
+            name="smoke unified import",
+        )
+        imp_stats = (res.get("import") or {}).get("stats") or {}
+        report["import_run"] = {
+            "mode": res["mode"], "new_images": res["new_images"],
+            "annotations": imp_stats.get("annotations"),
+            "splits": imp_stats.get("splits"),
+        }
+        sel = td.select_project_dataset(project["id"], min_gate=3, min_val=3)
+        report["selection"] = {
+            "classes": [c["name"] for c in sel["classes"]],
+            "prompt_map": sel["prompts"],
+            "counts": sel["counts"], "positive_counts": sel["positive_counts"],
+            "class_counts": sel["class_counts"],
+            "fingerprint": sel["data_fingerprint"],
+            "excluded_auto_images": sel["excluded_auto_images"],
+        }
+        req = mt.request_run(project["id"], trigger="manual", cfg=cfg)
         report["request"] = {"created": req["created"], "reason": req["reason"],
                              "run_id": (req.get("run") or {}).get("id")}
         if not req["created"]:
@@ -197,12 +235,26 @@ def main() -> int:
         report["runner"] = {"returncode": proc.returncode,
                             "elapsed_s": round(time.time() - t0, 1),
                             "stdout_tail": proc.stdout[-1500:],
-                            "stderr_tail": proc.stderr[-1500:]}
+                            "stderr_tail": proc.stderr[-2500:]}
         run = mt.get_run(run_id)
+        metrics = run.get("metrics_json") or {}
+        gate = metrics.get("gate") or {}
         report["training_run"] = {
             "state": run["state"], "gate_passed": run["gate_passed"],
             "model_id": run["model_id"], "error": run["error"],
-            "metrics": run["metrics_json"],
+            "classes": run.get("classes_json"),
+            "gate": {
+                "passed_classes": gate.get("passed_classes"),
+                "macro_ap50": gate.get("macro_ap50"),
+                "macro_delta_ap50": gate.get("macro_delta_ap50"),
+                "classes": {
+                    k: {kk: v.get(kk) for kk in
+                        ("decision", "threshold", "delta_ap50", "delta_f1",
+                         "gate_boxes", "val_boxes", "reason")}
+                    for k, v in (gate.get("classes") or {}).items()
+                },
+            },
+            "binding": metrics.get("binding"),
         }
         if run["state"] == "done":
             manifest = mr.load_manifest(mr.registry_root_from_config(cfg), run["model_id"])
@@ -216,16 +268,28 @@ def main() -> int:
                 "classes": manifest["classes"],
                 "prompt_map": manifest["prompt_map"],
                 "thresholds": manifest["calibrated_thresholds"],
+                "class_gate": {
+                    k: v.get("decision")
+                    for k, v in (manifest.get("metrics", {}).get("class_gate") or {}).items()
+                },
             }
-            ev = db.query_one("SELECT * FROM model_eval_run WHERE model_id=?",
-                              (run["model_id"],))
-            report["eval_run"] = dict(ev) if ev else None
-            if run["model_id"]:
-                art = next((a for a in mr.list_artifacts()
-                            if a["model_id"] == run["model_id"]), None)
-                report["binding"] = mr.get_binding(project["id"], "box")
-                report["artifact_db_status"] = art["status"] if art else None
-        report["ok"] = bool(run["state"] == "done" and report.get("artifact", {}).get("delta_exists"))
+            report["bindings"] = [
+                mr.get_binding(project["id"], c)
+                for c in ("rectangle", "circle", "triangle")
+            ]
+            report["bindings_for_task"] = mr.bindings_for_task(
+                project["id"], ["rectangle", "circle", "triangle"])
+            evs = db.query_all(
+                "SELECT class_name, passed FROM model_eval_run WHERE model_id=?",
+                (run["model_id"],))
+            report["eval_runs"] = [dict(e) for e in evs]
+        report["ok"] = bool(
+            run["state"] == "done"
+            and report.get("artifact", {}).get("delta_exists")
+            and report["import_run"]["new_images"] == 30
+            and report["import_run"]["annotations"] == 30
+            and len(report.get("selection", {}).get("classes", [])) == 3
+        )
     except Exception as exc:  # noqa: BLE001
         report["ok"] = False
         report["error"] = repr(exc)
@@ -240,7 +304,8 @@ def main() -> int:
         REPORT.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str),
                           encoding="utf-8")
     print(json.dumps({k: report.get(k) for k in
-                      ("ok", "error", "import", "selection", "training_run", "artifact", "binding")},
+                      ("ok", "error", "import_preview", "import_run", "selection",
+                       "training_run", "artifact", "bindings")},
                      ensure_ascii=False, indent=2, default=str))
     return 0 if report.get("ok") else 1
 

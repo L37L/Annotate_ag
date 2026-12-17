@@ -500,7 +500,22 @@ export interface ImportClassRow {
   } | null
 }
 
+export interface DatasetImportInfo {
+  path: string
+  root: string
+  inside_project_root: boolean
+  source_alias: string | null
+  images_found: number
+  new_images: number
+  existing_images: number
+  new_image_samples: string[]
+  labels_found: boolean
+  note: string
+}
+
 export interface ImportPreview {
+  mode?: 'images_only' | 'labels_only' | 'images_and_labels'
+  dataset?: DatasetImportInfo
   format: string
   path: string
   images_matched: number

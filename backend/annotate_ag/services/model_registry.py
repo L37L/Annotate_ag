@@ -422,10 +422,16 @@ def bind_model(
         if manifest.get("scope") != "shared" and owner and owner != project_id:
             raise ModelRegistryError("项目私有模型不能绑定到其他项目，需先授权共享")
         if manifest.get("scope") == "shared" and owner and owner != project_id:
-            # 共享模型必须在目标项目自己的数据上重新过闸门
-            passed = db.query_one(
-                "SELECT id FROM model_eval_run WHERE model_id=? AND project_id=? "
-                "AND passed=1 ORDER BY id DESC LIMIT 1", (model_id, project_id))
+            # 共享模型必须在目标项目自己的数据上按类别重新过闸门
+            if class_name == "*":
+                passed = db.query_one(
+                    "SELECT id FROM model_eval_run WHERE model_id=? AND project_id=? "
+                    "AND passed=1 ORDER BY id DESC LIMIT 1", (model_id, project_id))
+            else:
+                passed = db.query_one(
+                    "SELECT id FROM model_eval_run WHERE model_id=? AND project_id=? "
+                    "AND class_name=? AND passed=1 ORDER BY id DESC LIMIT 1",
+                    (model_id, project_id, class_name))
             if passed is None:
                 raise ModelRegistryError("共享模型需先在目标项目通过 probe 闸门后才能绑定")
             ov = shared_overlap(model_id, project_id, cfg=cfg)
@@ -435,7 +441,9 @@ def bind_model(
         threshold = _manifest_threshold(root, model_id, class_name)
     prev = get_binding(project_id, class_name)
     now = db.now()
-    if prev and prev["model_id"] == model_id and abs(float(prev["threshold"]) - float(threshold)) < 1e-9:
+    if (prev and prev["model_id"] == model_id
+            and abs(float(prev["threshold"]) - float(threshold)) < 1e-9
+            and prev["source"] == source and (prev["reason"] or "") == (reason or "")):
         return prev
     db.execute(
         """

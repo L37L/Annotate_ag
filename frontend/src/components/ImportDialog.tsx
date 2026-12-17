@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { api, errorText } from '../api/client'
-import type { ClassLabel, ImportBatch, ImportClassRow, ImportPreview } from '../api/types'
+import type { ClassLabel, ImportClassRow, ImportPreview } from '../api/types'
 
 interface FolderEntry {
   name: string
@@ -90,6 +90,7 @@ function formatName(fmt: string): string {
 
 function classesFileLabel(preview: ImportPreview): string {
   const file = preview.classes_file
+  if (!file) return '仅图片目录（没有标注文件）'
   if (preview.format === 'coco') return '类别来自 COCO categories'
   if (!file.path) return '没有找到类别文件'
   if (file.mode === 'explicit') return '类别文件写明了 ID，已精确对应'
@@ -166,7 +167,7 @@ export interface ImportDialogProps {
   classes: ClassLabel[]
   initialPath?: string
   onClose: () => void
-  onImported: (batch: ImportBatch) => void
+  onImported: (result: unknown) => void
 }
 
 /**
@@ -255,7 +256,7 @@ export default function ImportDialog({
     setBusy(true)
     setError('')
     try {
-      const data = await api.previewImport(projectId, {
+      const data = await api.previewDatasetImport(projectId, {
         path: path.trim(),
         format,
         classes_path: classesPath.trim() || undefined,
@@ -281,50 +282,53 @@ export default function ImportDialog({
 
   const doImport = async () => {
     if (!preview) return
+    const hasLabels = preview.mode !== 'images_only' && (preview.classes?.length ?? 0) > 0
     const classMap: Record<string, unknown> = {}
     const sourceNames: Record<string, string> = {}
     let blocked = 0
-    for (const row of preview.classes) {
-      const m = mapping[row.key]
-      if (!m || m.mode === 'skip') {
-        classMap[row.key] = { skip: true }
-        continue
-      }
-      const sourceName = m.sourceName.trim()
-      if (sourceName) sourceNames[row.key] = sourceName
-      if (m.mode === 'existing' && m.classId != null) {
-        classMap[row.key] = { class_id: m.classId }
-      } else if (m.mode === 'new' && m.name.trim()) {
-        classMap[row.key] = {
-          new: {
-            name: m.name.trim(),
-            name_en: m.nameEn.trim() || m.name.trim(),
-          },
+    if (hasLabels) {
+      for (const row of preview.classes) {
+        const m = mapping[row.key]
+        if (!m || m.mode === 'skip') {
+          classMap[row.key] = { skip: true }
+          continue
         }
-      } else {
-        blocked += 1
+        const sourceName = m.sourceName.trim()
+        if (sourceName) sourceNames[row.key] = sourceName
+        if (m.mode === 'existing' && m.classId != null) {
+          classMap[row.key] = { class_id: m.classId }
+        } else if (m.mode === 'new' && m.name.trim()) {
+          classMap[row.key] = {
+            new: {
+              name: m.name.trim(),
+              name_en: m.nameEn.trim() || m.name.trim(),
+            },
+          }
+        } else {
+          blocked += 1
+        }
       }
     }
     if (blocked > 0) {
       setError(`还有 ${blocked} 个源类别没有选定目标类别，或新建类别还没填名称`)
       return
     }
-    if (!Object.values(classMap).some((v) => !(v as { skip?: boolean }).skip)) {
+    if (hasLabels && !Object.values(classMap).some((v) => !(v as { skip?: boolean }).skip)) {
       setError('至少保留一个类别')
       return
     }
     setBusy(true)
     setError('')
     try {
-      const res = await api.runImport(projectId, {
+      const res = await api.runDatasetImport(projectId, {
         path: path.trim(),
         format,
         classes_path: classesPath.trim() || undefined,
-        class_map: classMap,
-        source_names: sourceNames,
+        class_map: hasLabels ? classMap : {},
+        source_names: hasLabels ? sourceNames : {},
         replace_existing: replaceExisting,
       })
-      onImported(res.import)
+      onImported(res)
     } catch (e) {
       setError(errorText(e))
     } finally {
@@ -410,16 +414,18 @@ export default function ImportDialog({
   const noClassFile = isYolo && classesFile?.mode === 'none'
   const trustNote = preview ? classesFileLabel(preview) : ''
   const fileNoteWarn = untrusted || noClassFile
+  const hasLabels = preview != null && preview.mode !== 'images_only' && (preview.classes?.length ?? 0) > 0
+  const ds = preview?.dataset
 
   return (
     <div className="modal-backdrop" onClick={busy ? undefined : onClose}>
       <div className="modal import-modal" onClick={(e) => e.stopPropagation()}>
         <div className="import-head">
           <div>
-            <h2>导入已有标签</h2>
+            <h2>导入数据</h2>
             <p className="muted small">
-              COCO / YOLO detect / segment。先预览解析结果，再确认源类别对应的项目类别；
-              导入后是正式标注，可编辑、可导出。
+              选择数据集目录、COCO/YOLO 标注文件或纯图片目录：新的图片会先加入项目，
+              标注文件随后导入；已有图片只导入标签。预览确认后一次完成。
             </p>
           </div>
           <button type="button" className="btn-ghost tiny" disabled={busy} onClick={onClose}>
@@ -443,7 +449,7 @@ export default function ImportDialog({
         ) : (
           <div className="import-source">
             <label className="field">
-              标签文件 / 数据集目录（服务器路径）
+              图片目录 / 数据集 / 标签文件（服务器路径）
               <div className="row-input">
                 <input
                   value={path}
@@ -602,15 +608,34 @@ export default function ImportDialog({
         {preview && (
           <div className="import-preview">
             <div className="chips">
-              <span className="chip">格式 {formatName(preview.format)}</span>
-              <span className="chip">匹配图片 {preview.images_matched}</span>
-              <span className="chip">有标注 {preview.images_with_annotations}</span>
-              <span className="chip">负样本 {preview.images_without_annotations}</span>
-              <span className="chip">标注 {preview.annotations}</span>
-              <span className={`chip ${preview.mapping_suggestions.unresolved ? 'warn' : 'ok'}`}>
-                {preview.classes.length} 个源类别
-              </span>
+              {preview.mode === 'images_only' ? (
+                <>
+                  <span className="chip">仅图片（无标注文件）</span>
+                  <span className="chip">将新增 {ds?.new_images ?? 0} 张</span>
+                  <span className="chip">已有 {ds?.existing_images ?? 0} 张</span>
+                </>
+              ) : (
+                <>
+                  <span className="chip">格式 {formatName(preview.format)}</span>
+                  <span className={`chip ${ds?.new_images ? 'ok' : ''}`}>新增图片 {ds?.new_images ?? 0}</span>
+                  <span className="chip">已有图片 {ds?.existing_images ?? preview.images_matched}</span>
+                  <span className="chip">有标注 {preview.images_with_annotations}</span>
+                  <span className="chip">负样本 {preview.images_without_annotations}</span>
+                  <span className="chip">标注 {preview.annotations}</span>
+                  <span className={`chip ${preview.mapping_suggestions.unresolved ? 'warn' : 'ok'}`}>
+                    {preview.classes.length} 个源类别
+                  </span>
+                </>
+              )}
             </div>
+            {preview.mode === 'images_only' && (
+              <div className="muted small">
+                只添加图片，不导入标签。{ds?.new_images ? `确认后将在项目根/额外来源中登记 ${ds.new_images} 张新图。` : '项目里已有这些图片。'}
+              </div>
+            )}
+            {ds?.note && preview.mode === 'images_only' && (
+              <div className="muted small">识别说明：{ds.note}</div>
+            )}
 
             {Object.keys(preview.splits).length > 1 && (
               <div className="muted small">
@@ -623,6 +648,8 @@ export default function ImportDialog({
               </div>
             )}
 
+            {hasLabels && (
+              <>
             <div className={`import-file-note ${fileNoteWarn ? 'warn' : ''}`}>
               <div>
                 <strong>{trustNote}</strong>
@@ -669,6 +696,10 @@ export default function ImportDialog({
               </div>
             )}
 
+              </>
+            )}
+            {hasLabels && (
+              <>
             <div className="import-align-head">
               <div>
                 <strong>类别对齐</strong>
@@ -909,6 +940,8 @@ export default function ImportDialog({
               </div>
             )}
 
+              </>
+            )}
             <div className="modal-actions">
               <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>
                 取消
@@ -916,10 +949,16 @@ export default function ImportDialog({
               <button
                 type="button"
                 className="btn-primary"
-                disabled={busy || stats.missing > 0 || stats.existing + stats.creating === 0}
+                disabled={busy || (hasLabels
+                  ? (stats.missing > 0 || stats.existing + stats.creating === 0)
+                  : (ds?.new_images ?? 0) === 0)}
                 onClick={() => void doImport()}
               >
-                {busy ? '导入中（写入 staging 并激活）…' : `确认导入 ${stats.existing + stats.creating} 个类别`}
+                {busy
+                  ? '导入中…'
+                  : hasLabels
+                    ? `确认导入${ds?.new_images ? `（新增 ${ds.new_images} 张图片 + ${stats.existing + stats.creating} 个类别）` : ` ${stats.existing + stats.creating} 个类别`}`
+                    : `确认添加 ${ds?.new_images ?? 0} 张图片`}
               </button>
             </div>
           </div>

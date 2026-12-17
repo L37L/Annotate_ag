@@ -14,6 +14,255 @@ from ..services import model_training as training_mod
 router = APIRouter()
 
 
+SOURCE_LABELS = {
+    "provisional": "项目默认（基座）",
+    "manual": "手动选择",
+    "rollback": "手动回滚",
+    "auto": "自动闸门",
+    "retract": "共享撤回回退",
+}
+
+
+def _source_label(source: str) -> str:
+    return SOURCE_LABELS.get(str(source or ""), str(source or "未知"))
+
+
+def _reason_label(binding: dict[str, Any]) -> str:
+    source = str(binding.get("source") or "")
+    raw = str(binding.get("reason") or "")
+    if source == "auto":
+        if "auto training gate" in raw:
+            return "自动训练闸门通过"
+        if "auto probe gate" in raw:
+            return "自动路由 probe 闸门通过"
+        if "deterministic fallback" in raw:
+            return "自动回退基座（模型不可用或明确有害）"
+        return "自动闸门通过"
+    if source == "provisional":
+        return "项目默认（基座）"
+    if source == "manual":
+        return "手动选择"
+    if source == "rollback":
+        return "手动回滚"
+    if source == "retract":
+        return "共享模型撤回，自动回退基座"
+    return raw or "—"
+
+
+def _artifact_label(art: dict[str, Any]) -> str:
+    if art.get("model_id") == mr.BASE_MODEL_ID:
+        return "SAM3 基座模型"
+    src = art.get("source_json") or {}
+    classes = art.get("classes_json") or []
+    if art.get("scope") == "shared":
+        return f"共享模型（{len(classes)} 类）"
+    if src.get("data_fingerprint"):
+        return f"项目多类模型（{len(classes)} 类）"
+    return f"模型 {art.get('model_id')}"
+
+
+def _artifact_provenance(project_id: str, model_id: str,
+                         artifacts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    if model_id == mr.BASE_MODEL_ID:
+        return {
+            "model_id": mr.BASE_MODEL_ID,
+            "kind": "base",
+            "label": "SAM3 基座模型",
+            "description": "SAM3 基座预训练模型，未使用本项目数据微调",
+            "classes": [], "scope": "base", "status": "base",
+            "prompt_map": {}, "counts": {}, "positive_counts": {},
+            "class_counts": {}, "data_fingerprint": "", "created_at": None,
+            "gate": {},
+        }
+    arts = artifacts if artifacts is not None else mr.list_artifacts()
+    art = next((a for a in arts if a.get("model_id") == model_id), None)
+    if art is None:
+        return {
+            "model_id": model_id, "kind": "missing", "label": model_id,
+            "description": "模型不在注册表中", "classes": [], "scope": "",
+            "status": "missing", "prompt_map": {}, "counts": {},
+            "positive_counts": {}, "class_counts": {}, "data_fingerprint": "",
+            "created_at": None, "gate": {},
+        }
+    scope = str(art.get("scope") or "project")
+    src = art.get("source_json") or {}
+    if scope == "shared" and str(src.get("project_id") or "") != project_id:
+        kind = "shared"
+        src_public = {
+            "class_name": src.get("class_name"),
+            "data_fingerprint": src.get("data_fingerprint"),
+            "prompt": src.get("prompt"),
+            "counts": src.get("counts"),
+        }
+    else:
+        src_public = src
+        if src.get("data_fingerprint"):
+            kind = "project_train"
+        elif scope == "shared":
+            kind = "shared"
+        else:
+            kind = "manual"
+    classes = list(art.get("classes_json") or [])
+    metrics = art.get("metrics_json") or {}
+    gate = metrics.get("gate") or {}
+    gate_view = {
+        "passed_classes": gate.get("passed_classes") or [],
+        "macro_ap50": gate.get("macro_ap50"),
+        "macro_delta_ap50": gate.get("macro_delta_ap50"),
+        "classes": {
+            k: {
+                "decision": v.get("decision"),
+                "threshold": v.get("threshold"),
+                "delta_ap50": v.get("delta_ap50"),
+                "delta_f1": v.get("delta_f1"),
+            }
+            for k, v in (gate.get("classes") or {}).items()
+        },
+    }
+    counts = src_public.get("counts") or metrics.get("train") or {}
+    positive_counts = src_public.get("positive_counts") or {}
+    class_counts = src_public.get("class_counts") or metrics.get("class_counts") or {}
+    fp = str(src_public.get("data_fingerprint") or "")
+    if kind == "project_train":
+        desc = (f"本项目训练 · 覆盖类别 {'、'.join(classes) or '—'} · "
+                f"训练/验证/gate 图片 {counts.get('train', 0)}/{counts.get('val', 0)}/"
+                f"{counts.get('gate', 0)} · 数据指纹 {fp[:8]}")
+    elif kind == "shared":
+        desc = (f"共享模型 · 覆盖类别 {'、'.join(classes) or '—'} · "
+                f"数据指纹 {fp[:8] or '—'}")
+    else:
+        desc = f"手动导入模型 · 覆盖类别 {'、'.join(classes) or '—'}"
+    return {
+        "model_id": model_id,
+        "kind": kind,
+        "label": _artifact_label(art),
+        "description": desc,
+        "classes": classes,
+        "scope": scope,
+        "status": art.get("status"),
+        "prompt_map": art.get("prompt_map_json") or {},
+        "counts": counts,
+        "positive_counts": positive_counts,
+        "class_counts": class_counts,
+        "data_fingerprint": fp,
+        "created_at": art.get("created_at"),
+        "metrics": metrics,
+        "gate": gate_view,
+    }
+
+
+def _model_options(project_id: str, project_classes: list[str],
+                   artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    options: list[dict[str, Any]] = [{
+        "model_id": mr.BASE_MODEL_ID,
+        "label": "SAM3 基座模型",
+        "description": "SAM3 基座预训练模型，未使用本项目数据微调",
+        "kind": "base",
+        "status": "base",
+        "scope": "base",
+        "classes": [],
+        "bindable_classes": list(project_classes),
+        "disabled": False,
+        "disabled_reason": "",
+        "provenance": _artifact_provenance(project_id, mr.BASE_MODEL_ID, artifacts),
+    }]
+    lower_project = {c.lower(): c for c in project_classes}
+    for art in artifacts:
+        mid = art["model_id"]
+        if mid == mr.BASE_MODEL_ID or art.get("status") == "retired":
+            continue
+        src = art.get("source_json") or {}
+        owner = str(src.get("project_id") or "")
+        is_shared_cross = art.get("scope") == "shared" and owner and owner != project_id
+        model_classes = {str(c).lower() for c in (art.get("classes_json") or [])}
+        overlap = {"overlap": False}
+        if is_shared_cross:
+            try:
+                overlap = mr.shared_overlap(mid, project_id)
+            except Exception:  # noqa: BLE001
+                overlap = {"overlap": False}
+        covered = [orig for low, orig in lower_project.items() if low in model_classes]
+        bindable = list(covered)
+        disabled_reason = ""
+        if overlap.get("overlap"):
+            disabled_reason = (f"与来源项目数据重叠（sha {overlap.get('sha_overlap', 0)}/"
+                               f"group {overlap.get('group_overlap', 0)}），不可使用")
+            bindable = []
+        elif is_shared_cross:
+            passed_rows = query_all(
+                "SELECT DISTINCT class_name FROM model_eval_run WHERE model_id=? "
+                "AND project_id=? AND passed=1", (mid, project_id))
+            passed = {str(r["class_name"]) for r in passed_rows}
+            bindable = [c for c in covered if c in passed]
+            if not bindable:
+                disabled_reason = "共享模型需先在目标项目通过 probe 闸门"
+        elif not covered:
+            disabled_reason = "模型不覆盖本项目任何类别"
+        prov = _artifact_provenance(project_id, mid, artifacts)
+        options.append({
+            "model_id": mid,
+            "label": _artifact_label(art),
+            "description": prov["description"],
+            "kind": prov["kind"],
+            "status": art.get("status"),
+            "scope": art.get("scope"),
+            "classes": list(art.get("classes_json") or []),
+            "bindable_classes": bindable,
+            "disabled": bool(disabled_reason),
+            "disabled_reason": disabled_reason,
+            "provenance": prov,
+        })
+    return options
+
+
+def _select_model(project_id: str, model_id: str, reason: str = "",
+                  source: str = "manual") -> dict[str, Any]:
+    """项目级手动选择：基座=所有类别回基座；delta=其覆盖且可用的类别绑定该模型。"""
+    from ..services import repository as repo
+
+    classes = [c["name"] for c in repo.list_classes(project_id)]
+    artifacts = mr.list_artifacts()
+    options = _model_options(project_id, classes, artifacts)
+    opt = next((o for o in options if o["model_id"] == model_id), None)
+    if opt is None:
+        raise mr.ModelRegistryError(f"模型不存在或已退役: {model_id}")
+    if opt.get("disabled") and model_id != mr.BASE_MODEL_ID:
+        raise mr.ModelRegistryError(opt.get("disabled_reason") or "模型当前不可用")
+    if model_id == mr.BASE_MODEL_ID:
+        targets = ["*"] + classes
+        binding_reason = reason or "手动回退基座"
+        out = []
+        for cn in targets:
+            out.append(mr.bind_model(
+                project_id, mr.BASE_MODEL_ID, class_name=cn,
+                threshold=mr.DEFAULT_THRESHOLD, source=source,
+                reason=binding_reason, fallback_model_id=mr.BASE_MODEL_ID,
+            ))
+        return {"model_id": mr.BASE_MODEL_ID, "bindings": out,
+                "classes": targets, "changed": True}
+    targets = list(opt.get("bindable_classes") or [])
+    if not targets and not classes:
+        targets = ["*"]
+    if not targets:
+        raise mr.ModelRegistryError("模型不覆盖本项目的可用类别")
+    binding_reason = reason or "手动选择模型"
+    out = []
+    for cn in targets:
+        out.append(mr.bind_model(
+            project_id, model_id, class_name=cn, threshold=None,
+            source=source, reason=binding_reason,
+            fallback_model_id=mr.BASE_MODEL_ID,
+        ))
+    return {"model_id": model_id, "bindings": out,
+            "classes": targets, "changed": True}
+
+
+class SelectModelIn(BaseModel):
+    model_id: str
+    reason: str = ""
+
+
+
 class BindIn(BaseModel):
     model_id: str
     class_name: str = "*"
@@ -69,12 +318,24 @@ def set_binding(project_id: str, body: BindIn) -> dict[str, Any]:
 @router.post("/projects/{project_id}/model-rollback")
 def rollback(project_id: str, body: RollbackIn) -> dict[str, Any]:
     try:
+        if body.class_name == "*":
+            result = _select_model(project_id, mr.BASE_MODEL_ID,
+                                   body.reason or "手动回退基座", source="rollback")
+            return {"binding": result["bindings"][0], **result}
         binding = mr.rollback_binding(
             project_id, body.class_name, reason=body.reason,
         )
     except mr.ModelRegistryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"binding": binding}
+
+
+@router.post("/projects/{project_id}/model-select")
+def select_model(project_id: str, body: SelectModelIn) -> dict[str, Any]:
+    try:
+        return _select_model(project_id, body.model_id, body.reason)
+    except mr.ModelRegistryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 class RunIn(BaseModel):
@@ -168,11 +429,20 @@ def project_model_state(project_id: str) -> dict[str, Any]:
         current = next((b for b in bindings if b["class_name"] == "*"), None)
     if current is None and bindings:
         current = bindings[0]
+    artifacts = mr.list_artifacts()
+    project_classes = [c["name"] for c in classes]
+    current_view = dict(current) if current else None
+    if current_view is not None:
+        current_view["source_label"] = _source_label(current_view.get("source"))
+        current_view["reason_label"] = _reason_label(current_view)
+        current_view["model"] = _artifact_provenance(
+            project_id, str(current_view.get("model_id") or ""), artifacts)
     last = router_mod.latest_recommendation(project_id)
     return {
         "project_id": project_id,
-        "current": current,
+        "current": current_view,
         "bindings": bindings,
+        "model_options": _model_options(project_id, project_classes, artifacts),
         "auto_route": {
             "global_enabled": router_mod.global_auto_route_enabled(),
             "project_enabled": router_mod.project_auto_route_enabled(project_id),

@@ -471,14 +471,19 @@ safetensors delta 与绑定/回滚；项目默认绑定 `base-sam3`，任务 spe
 通过才自动切换 adopted 非 provisional 模型并原子写入校准阈值；有全局/项目
 开关（关闭只停自动变更，保留当前模型），项目页展示模型状态并可手动覆盖。
 
-阶段 4 增加自动训练与共享模型池：`services/training_data.py` 把 manual/edited/
-verified/imported 的 bbox 标注冻结为单类 COCO 数据集（自动标注排除、导入
-train/val/test split 优先且 test 永不训练、按序列分组防止泄漏、单独 gate
-验收集、空图负样本仅来自导入/复核且 ≤20%）；`services/model_training.py` 管
-队列、闸门（val 校准、gate AP50/F1 ≥+0.02 且 F1 降 ≤0.01）、注册与自动绑定；
-`scripts/model_training_runner.py` 独立进程单并发消费队列并复用微调脚本；
-`model_registry.py` 增加授权共享、目标项目重新 probe + 数据重叠检测、撤回
-回退基座与归档 GC。
+阶段 4 增加自动训练与共享模型池：`services/training_data.py` 以图片级确认构建
+项目级**多类** COCO（status verified/imported 或含人工标注的整图入训，含复核
+接受的 auto 框；纯 auto 图排除；覆盖类别取训练集出现类别，图中缺失类作为负样本；
+导入 split 优先且 test 永不训练、按序列分组防泄漏、单独 gate 验收集、纯空图负
+样本 ≤20%）；`services/model_training.py` 管项目级队列（已确认图片 ≥100 自动触发）、
+按类别 gate（val 校准、gate AP50/F1 ≥+0.02 且 F1 降 ≤0.01，通过类绑定同一
+model_id，样本不足/未通过保持原绑定）、注册后自动绑定；`scripts/model_training_runner.py`
+独立进程单并发消费队列并复用多类微调脚本（`exp_sam3_llvip_finetune.py` 按
+find_text_batch 缓存文本特征、val 按类评估取 macro AP50）；`model_registry.py`
+增加授权共享、目标项目重新 probe + 数据重叠检测、撤回回退基座与归档 GC；
+`services/dataset_import.py` 统一“导入数据”编排（新图索引 + 标注导入一次完成，
+已有图只导标签，无标注目录只加图）。模型状态接口返回中文来源/provenance 与
+可选模型列表，手动切换走项目级 `model-select`。
 
 ---
 

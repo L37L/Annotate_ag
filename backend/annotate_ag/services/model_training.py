@@ -1,16 +1,19 @@
-"""阶段 4：自动训练队列、训练任务状态、上线闸门与自动绑定。
+"""阶段 4 修正：项目级多类训练队列、按类闸门与自动绑定。
 
-API 进程只做 DB 队列与状态展示，不加载 torch；真正的训练由独立 runner
+API 进程只做 DB 队列与状态展示，不加载 torch；训练由独立 runner
 （scripts/model_training_runner.py，drop 环境）调用 process_run 执行。
+一次训练使用项目内整图已确认的全部类别 bbox 产出一个多类 delta，
+上线时按类别 gate，通过类别绑定同一 model_id。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-import os
 import re
 import shutil
 import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,6 +34,8 @@ DEFAULT_TRAINING = {
     "min_manual_images": 20,
     "min_val_images": 10,
     "min_gate_images": 20,
+    "min_class_val_boxes": 3,
+    "min_class_gate_boxes": 5,
     "cooldown_seconds": 3600,
     "max_daily_runs": 10,
     "max_daily_gpu_minutes": 240,
@@ -118,7 +123,7 @@ def auto_train_allowed(project_id: str, cfg=None) -> bool:
 
 def get_run(run_id: int) -> dict[str, Any] | None:
     row = db.query_one("SELECT * FROM training_run WHERE id=?", (run_id,))
-    return db.row_to_dict(row, json_fields=["config_json", "metrics_json"])
+    return db.row_to_dict(row, json_fields=["config_json", "metrics_json", "classes_json"])
 
 
 def list_runs(project_id: str, limit: int = 20) -> list[dict[str, Any]]:
@@ -126,30 +131,24 @@ def list_runs(project_id: str, limit: int = 20) -> list[dict[str, Any]]:
         "SELECT * FROM training_run WHERE project_id=? ORDER BY id DESC LIMIT ?",
         (project_id, limit),
     )
-    return db.rows_to_dicts(rows, json_fields=["config_json", "metrics_json"])
+    return db.rows_to_dicts(rows, json_fields=["config_json", "metrics_json", "classes_json"])
 
 
 def latest_run(project_id: str, class_name: str | None = None) -> dict[str, Any] | None:
-    if class_name:
-        row = db.query_one(
-            "SELECT * FROM training_run WHERE project_id=? AND class_name=? "
-            "ORDER BY id DESC LIMIT 1", (project_id, class_name),
-        )
-    else:
-        row = db.query_one(
-            "SELECT * FROM training_run WHERE project_id=? ORDER BY id DESC LIMIT 1",
-            (project_id,),
-        )
-    return db.row_to_dict(row, json_fields=["config_json", "metrics_json"])
-
-
-def _active_run(project_id: str, class_name: str) -> dict[str, Any] | None:
     row = db.query_one(
-        "SELECT * FROM training_run WHERE project_id=? AND class_name=? "
-        "AND state IN ('queued','running') ORDER BY id LIMIT 1",
-        (project_id, class_name),
+        "SELECT * FROM training_run WHERE project_id=? ORDER BY id DESC LIMIT 1",
+        (project_id,),
     )
-    return db.row_to_dict(row, json_fields=["config_json", "metrics_json"])
+    return db.row_to_dict(row, json_fields=["config_json", "metrics_json", "classes_json"])
+
+
+def _active_run(project_id: str, class_name: str | None = None) -> dict[str, Any] | None:
+    row = db.query_one(
+        "SELECT * FROM training_run WHERE project_id=? "
+        "AND state IN ('queued','running') ORDER BY id LIMIT 1",
+        (project_id,),
+    )
+    return db.row_to_dict(row, json_fields=["config_json", "metrics_json", "classes_json"])
 
 
 def _daily_usage(now: float | None = None) -> tuple[int, float]:
@@ -166,29 +165,43 @@ def _daily_usage(now: float | None = None) -> tuple[int, float]:
     return int(row["n"] or 0), float(row["secs"] or 0.0)
 
 
-def _model_id_for(project_id: str, class_name: str, fingerprint: str) -> str:
-    import hashlib
-
-    tag = hashlib.sha1(f"{project_id}:{class_name}:{fingerprint}".encode()).hexdigest()[:10]
-    slug = re.sub(r"[^a-z0-9]+", "-", class_name.lower()).strip("-") or "class"
-    return mr.validate_model_id(f"tr-{tag}-{slug[:24]}")
+def _model_id_for(project_id: str, fingerprint: str) -> str:
+    tag = hashlib.sha1(f"{project_id}:{fingerprint}".encode()).hexdigest()[:10]
+    return mr.validate_model_id(f"tr-{tag}-model")
 
 
-def _already_trained(project_id: str, class_name: str, fingerprint: str) -> bool:
+def _already_trained(project_id: str, fingerprint: str) -> bool:
     row = db.query_one(
-        "SELECT id FROM training_run WHERE project_id=? AND class_name=? "
+        "SELECT id FROM training_run WHERE project_id=? "
         "AND data_fingerprint=? AND state='done' LIMIT 1",
-        (project_id, class_name, fingerprint),
+        (project_id, fingerprint),
     )
     if row is not None:
         return True
     for art in mr.list_artifacts():
         src = art.get("source_json") or {}
-        if (art.get("model_id") != mr.BASE_MODEL_ID and art.get("status") != "retired"
-                and src.get("data_fingerprint") == fingerprint
-                and str(src.get("class_name", "")).lower() == class_name.lower()):
+        if (art.get("model_id") != mr.BASE_MODEL_ID
+                and art.get("status") != "retired"
+                and src.get("data_fingerprint") == fingerprint):
             return True
     return False
+
+
+def _validate_selection(selection: dict[str, Any], cfg, *, auto: bool) -> tuple[bool, str]:
+    settings = training_settings(cfg)
+    positives = sum(int(v) for v in selection.get("positive_counts", {}).values())
+    need = int(settings["min_images"] if auto else settings["min_manual_images"])
+    if not selection.get("classes"):
+        return False, "没有可训练的已确认标注（需人工确认/导入的 bbox）"
+    if positives < need:
+        return False, f"已确认图片不足：{positives} < {need}"
+    pc = selection.get("positive_counts", {})
+    if pc.get("train", 0) <= 0 or pc.get("val", 0) <= 0:
+        return False, "训练/验证集没有足够正样本，无法训练"
+    if pc.get("gate", 0) < int(settings["min_gate_images"]):
+        return False, (f"独立 gate 验收集正样本不足：{pc.get('gate', 0)} < "
+                       f"{int(settings['min_gate_images'])}")
+    return True, ""
 
 
 def request_run(
@@ -199,7 +212,7 @@ def request_run(
     cfg=None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """创建训练任务（去重/门槛/冷却），返回 created/run/reason。"""
+    """创建项目级多类训练任务（去重/门槛/冷却），返回 created/run/reason。"""
     if cfg is None:
         from ..config import get_config
 
@@ -210,22 +223,14 @@ def request_run(
     classes = repo.list_classes(project_id)
     if not classes:
         return {"created": False, "run": None, "reason": "项目没有类别"}
-    if class_name:
-        cls = next((c for c in classes if c["name"].lower() == class_name.lower()), None)
-        if cls is None:
-            raise ValueError(f"类别不存在: {class_name}")
-        class_name = cls["name"]
-    else:
-        class_name = classes[0]["name"]
-
-    active = _active_run(project_id, class_name)
+    active = _active_run(project_id)
     if active:
         return {"created": False, "run": active, "reason": "已有排队/运行中的训练任务"}
     auto = trigger != "manual"
     if auto:
         if not auto_train_allowed(project_id, cfg):
             return {"created": False, "run": None, "reason": "auto_train 未开启"}
-        last = latest_run(project_id, class_name)
+        last = latest_run(project_id)
         if last is not None and time.time() - float(last["created_at"] or 0) < float(settings["cooldown_seconds"]):
             return {"created": False, "run": None, "reason": "训练冷却期"}
         n_today, secs_today = _daily_usage()
@@ -234,40 +239,45 @@ def request_run(
         if secs_today >= float(settings["max_daily_gpu_minutes"]) * 60:
             return {"created": False, "run": None, "reason": "达到每日 GPU 时间上限"}
 
-    selection = td.select_dataset(
-        project_id, class_name,
-        min_gate=int(settings["min_gate_images"]),
-        min_val=int(settings["min_val_images"]),
-    )
+    try:
+        selection = td.select_project_dataset(
+            project_id,
+            min_gate=int(settings["min_gate_images"]),
+            min_val=int(settings["min_val_images"]),
+        )
+    except ValueError as exc:
+        return {"created": False, "run": None, "reason": str(exc)}
     fp = selection["data_fingerprint"]
-    positives = sum(selection["positive_counts"].values())
-    need = int(settings["min_images"] if auto else settings["min_manual_images"])
-    if positives < need and not force:
-        return {"created": False, "run": None,
-                "reason": f"可用标注图不足：{positives} < {need}",
-                "eligible_images": positives, "data_fingerprint": fp}
-    if (selection["positive_counts"]["train"] <= 0
-            or selection["positive_counts"]["val"] <= 0
-            or selection["positive_counts"]["gate"] < int(settings["min_gate_images"])):
-        return {"created": False, "run": None,
-                "reason": "训练/验证/gate 任一集合正样本不足",
-                "data_fingerprint": fp, "counts": selection["counts"],
-                "positive_counts": selection["positive_counts"]}
-    if _already_trained(project_id, class_name, fp):
+    ok, reason = _validate_selection(selection, cfg, auto=auto)
+    if not ok and not force:
+        return {"created": False, "run": None, "reason": reason,
+                "eligible_images": sum(selection.get("positive_counts", {}).values()),
+                "data_fingerprint": fp}
+    if not ok and force and not selection.get("classes"):
+        return {"created": False, "run": None, "reason": reason, "data_fingerprint": fp}
+    if _already_trained(project_id, fp):
         return {"created": False, "run": None, "reason": "相同数据指纹已训练过",
                 "data_fingerprint": fp}
 
+    class_names = [c["name"] for c in selection["classes"]]
     config = {
         "prompt_source": "name_en", "modality": "bbox-only",
-        "min_images": need, "min_gate_images": int(settings["min_gate_images"]),
+        "classes": class_names,
+        "prompt_map": selection.get("prompts", {}),
+        "min_images": int(settings["min_images"] if auto else settings["min_manual_images"]),
+        "min_gate_images": int(settings["min_gate_images"]),
         "epochs": int(settings["epochs"]), "lr": float(settings["lr"]),
         "wd": float(settings["wd"]), "seed": td.SEED,
         "selection_counts": selection["counts"],
         "positive_counts": selection["positive_counts"],
+        "class_counts": selection["class_counts"],
+        "excluded_auto_images": selection["excluded_auto_images"],
         "excluded_auto_annotations": selection["excluded_auto_annotations"],
+        "accepted_auto_annotations": selection["accepted_auto_annotations"],
     }
     rid = db.insert("training_run", {
-        "project_id": project_id, "class_name": class_name,
+        "project_id": project_id, "class_name": "*",
+        "classes_json": json.dumps(class_names, ensure_ascii=False),
         "state": "queued", "trigger": trigger, "data_fingerprint": fp,
         "config_json": json.dumps(config, ensure_ascii=False),
         "created_at": db.now(),
@@ -275,12 +285,15 @@ def request_run(
     return {"created": True, "run": get_run(rid), "reason": ""}
 
 
-def shared_match_for(project_id: str, class_name: str, cfg=None) -> list[dict[str, Any]]:
-    """目标项目可复用的共享模型（类别匹配、未退役、无数据重叠）。"""
+def shared_match_for(project_id: str, class_names: list[str], cfg=None) -> list[dict[str, Any]]:
+    """目标项目可复用的共享模型：覆盖所需全部类别、未退役、无数据重叠。"""
+    required = {str(c).lower() for c in class_names if c}
+    if not required:
+        return []
     out = []
     for art in mr.shared_models(cfg=cfg):
         cls = {str(c).lower() for c in (art.get("classes_json") or [])}
-        if class_name.lower() not in cls:
+        if not required.issubset(cls):
             continue
         if mr.shared_overlap(art["model_id"], project_id, cfg=cfg)["overlap"]:
             continue
@@ -288,8 +301,8 @@ def shared_match_for(project_id: str, class_name: str, cfg=None) -> list[dict[st
     return out
 
 
-def maybe_enqueue_on_labels(project_id: str, cfg=None) -> list[dict[str, Any]]:
-    """标注/复核/导入后：单类达到 min_images 自动排队；有共享模型时优先复用。"""
+def maybe_enqueue_on_labels(project_id: str, cfg=None) -> dict[str, Any]:
+    """标注/复核/导入后：已确认图片达到门槛自动排队；有共享模型时优先复用。"""
     try:
         if cfg is None:
             from ..config import get_config
@@ -298,29 +311,26 @@ def maybe_enqueue_on_labels(project_id: str, cfg=None) -> list[dict[str, Any]]:
         settings = training_settings(cfg)
         if (not mr.model_memory_enabled(cfg) or not settings["enabled"]
                 or not auto_train_allowed(project_id, cfg)):
-            return []
-        counts = td.labeled_image_counts(project_id)
-        out = []
-        for cls in repo.list_classes(project_id):
-            name = cls["name"]
-            if int(counts.get(name, 0)) < int(settings["min_images"]):
-                continue
-            if shared_match_for(project_id, name, cfg=cfg):
-                rid = router_mod.enqueue_async(project_id, trigger="shared_reuse")
-                out.append({"class_name": name, "action": "reuse_shared",
-                            "routing_run_id": rid})
-                continue
-            res = request_run(project_id, name, trigger="label_growth", cfg=cfg)
-            out.append({"class_name": name, "action": "train" if res["created"] else "skipped",
-                        "reason": res["reason"], "run": res["run"]})
-        return out
+            return {}
+        counts = td.confirmed_image_counts(project_id)
+        confirmed = int(counts["confirmed_images"])
+        if confirmed < int(settings["min_images"]):
+            return {"action": "skipped", "reason": f"已确认图片 {confirmed}/{int(settings['min_images'])} 张"}
+        classes = [name for name, n in (counts["per_class"] or {}).items() if n > 0]
+        if shared_match_for(project_id, classes, cfg=cfg):
+            rid = router_mod.enqueue_async(project_id, trigger="shared_reuse")
+            return {"action": "reuse_shared", "routing_run_id": rid,
+                    "classes": classes}
+        res = request_run(project_id, trigger="label_growth", cfg=cfg)
+        return {"action": "train" if res["created"] else "skipped",
+                "reason": res["reason"], "run": res["run"], "classes": classes}
     except Exception:  # noqa: BLE001 - 不影响标注主流程
         logger.warning("检查自动训练失败 project=%s", project_id, exc_info=True)
-        return []
+        return {}
 
 
 def scan_for_training(cfg=None) -> None:
-    """启动时补齐：关闭冷却限制但保留 100 张门槛与去重。"""
+    """启动时补齐：关闭冷却限制但保留已确认图片门槛与去重。"""
     try:
         if cfg is None:
             from ..config import get_config
@@ -328,43 +338,62 @@ def scan_for_training(cfg=None) -> None:
             cfg = get_config()
         if not global_auto_train_enabled(cfg):
             return
+        min_images = int(training_settings(cfg)["min_images"])
         for row in db.query_all("SELECT id FROM project"):
             pid = row["id"]
             if not project_auto_train_enabled(pid):
                 continue
-            counts = td.labeled_image_counts(pid)
-            min_images = int(training_settings(cfg)["min_images"])
-            for cls in repo.list_classes(pid):
-                if int(counts.get(cls["name"], 0)) >= min_images:
-                    request_run(pid, cls["name"], trigger="startup_resume", cfg=cfg)
+            counts = td.confirmed_image_counts(pid)
+            if int(counts["confirmed_images"]) >= min_images:
+                request_run(pid, trigger="startup_resume", cfg=cfg)
     except Exception:  # noqa: BLE001
         logger.warning("启动扫描自动训练失败", exc_info=True)
 
 
 # --------------------------------------------------------------------------- #
-# 闸门评估（val 校准阈值，gate 验收集定结论）
+# 多类闸门评估（val 校准阈值，gate 验收集按类别定结论）
 # --------------------------------------------------------------------------- #
 
-def _preds(resp: dict[str, Any]) -> list[list[tuple[np.ndarray, float]]]:
-    return [
-        [(np.asarray(b["box"], dtype=np.float32), float(b["score"]))
-         for b in r.get("boxes", [])]
-        for r in resp.get("results", [])
-    ]
-
-
-def _probe_rows(worker_base: str, model_id: str, rows: list[dict[str, Any]],
-                prompt: str) -> tuple[list, list[np.ndarray]]:
-    images = [{"image_path": r["image_path"], "prompt": prompt} for r in rows]
-    gts = [np.asarray(r.get("gt") or [], dtype=np.float32).reshape(-1, 4) for r in rows]
-    resp = router_mod._call_probe(worker_base, model_id, images)
+def _probe_per_class(
+    worker_base: str,
+    model_id: str,
+    rows: list[dict[str, Any]],
+    classes: list[dict[str, Any]],
+) -> dict[str, list[list[tuple[np.ndarray, float]]]]:
+    out: dict[str, list[list[tuple[np.ndarray, float]]]] = {
+        c["name"]: [[] for _ in rows] for c in classes
+    }
+    if not rows or not classes:
+        return out
+    items, meta = [], []
+    for c in classes:
+        for idx, r in enumerate(rows):
+            items.append({"image_path": r["image_path"], "prompt": c["prompt"]})
+            meta.append((c["name"], idx))
+    resp = router_mod._call_probe(worker_base, model_id, items)
     if resp.get("fallback") or resp.get("model_id") != model_id:
         raise RuntimeError(f"worker 加载 {model_id} 失败（fallback={resp.get('fallback')}）")
-    return _preds(resp), gts
+    results = resp.get("results") or []
+    if len(results) != len(items):
+        raise RuntimeError(f"worker probe 返回数量不匹配: {len(results)} != {len(items)}")
+    for res, (cname, idx) in zip(results, meta):
+        out[cname][idx] = [
+            (np.asarray(b["box"], dtype=np.float32), float(b["score"]))
+            for b in res.get("boxes", [])
+        ]
+    return out
+
+
+def _gts(rows: list[dict[str, Any]], class_name: str) -> list[np.ndarray]:
+    out = []
+    for r in rows:
+        boxes = (r.get("gt_by_class") or {}).get(class_name) or []
+        out.append(np.asarray(boxes, dtype=np.float32).reshape(-1, 4))
+    return out
 
 
 def evaluate_candidate_gate(
-    class_name: str,
+    project_id: str,
     dataset_manifest: dict[str, Any],
     candidate_model_id: str,
     cfg=None,
@@ -375,42 +404,84 @@ def evaluate_candidate_gate(
         cfg = get_config()
     settings = training_settings(cfg)
     base = settings["worker_base"]
-    prompt = str(dataset_manifest.get("prompt") or class_name)
+    classes = list(dataset_manifest.get("classes") or [])
     val_rows = dataset_manifest.get("val_eval") or []
     gate_rows = dataset_manifest.get("gate") or []
-    if not val_rows or not gate_rows:
-        raise RuntimeError("训练数据缺少 val/gate 验收集")
-    if sum(len(r.get("gt") or []) for r in gate_rows) <= 0:
-        raise RuntimeError("gate 验收集没有标注框")
+    if not classes or not val_rows or not gate_rows:
+        raise RuntimeError("训练数据缺少类别或 val/gate 验收集")
+    all_rows = list(val_rows) + list(gate_rows)
+    n_val = len(val_rows)
 
-    base_val_preds, val_gts = _probe_rows(base, mr.BASE_MODEL_ID, val_rows, prompt)
-    cand_val_preds, _ = _probe_rows(base, candidate_model_id, val_rows, prompt)
-    base_gate_preds, gate_gts = _probe_rows(base, mr.BASE_MODEL_ID, gate_rows, prompt)
-    cand_gate_preds, _ = _probe_rows(base, candidate_model_id, gate_rows, prompt)
-
-    base_thr, _ = router_mod._calibrate_threshold(base_val_preds, val_gts)
-    cand_thr, cand_calib_f1 = router_mod._calibrate_threshold(cand_val_preds, val_gts)
-    base_metrics = router_mod._eval_fixed(base_gate_preds, gate_gts, base_thr)
-    cand_metrics = router_mod._eval_fixed(cand_gate_preds, gate_gts, cand_thr)
-    d_ap = cand_metrics["ap50"] - base_metrics["ap50"]
-    d_f1 = cand_metrics["f1"] - base_metrics["f1"]
+    base_preds_all = _probe_per_class(base, mr.BASE_MODEL_ID, all_rows, classes)
+    cand_preds_all = _probe_per_class(base, candidate_model_id, all_rows, classes)
+    min_val_boxes = int(settings["min_class_val_boxes"])
+    min_gate_boxes = int(settings["min_class_gate_boxes"])
     gain_min = float(settings["gate_gain_min"])
     drop_max = float(settings["gate_drop_max"])
-    passed = (d_ap >= gain_min or d_f1 >= gain_min) and d_f1 >= -drop_max
+
+    class_results: dict[str, dict[str, Any]] = {}
+    for c in classes:
+        cname = c["name"]
+        b_preds = base_preds_all[cname]
+        c_preds = cand_preds_all[cname]
+        b_val, c_val = b_preds[:n_val], c_preds[:n_val]
+        b_gate, c_gate = b_preds[n_val:], c_preds[n_val:]
+        val_gts = _gts(val_rows, cname)
+        gate_gts = _gts(gate_rows, cname)
+        val_boxes = int(sum(len(g) for g in val_gts))
+        gate_boxes = int(sum(len(g) for g in gate_gts))
+        val_pos_imgs = int(sum(1 for g in val_gts if len(g)))
+        gate_pos_imgs = int(sum(1 for g in gate_gts if len(g)))
+        if val_boxes < min_val_boxes or gate_boxes < min_gate_boxes:
+            class_results[cname] = {
+                "class_name": cname, "prompt": c["prompt"],
+                "decision": "insufficient", "passed": False,
+                "threshold": 0.35, "base_threshold": 0.35,
+                "val_boxes": val_boxes, "gate_boxes": gate_boxes,
+                "val_images_with_pos": val_pos_imgs,
+                "gate_images_with_pos": gate_pos_imgs,
+                "delta_ap50": 0.0, "delta_f1": 0.0,
+                "reason": (f"验收集样本不足（val 框 {val_boxes}/{min_val_boxes}，"
+                           f"gate 框 {gate_boxes}/{min_gate_boxes}），不自动绑定"),
+            }
+            continue
+        base_thr, _ = router_mod._calibrate_threshold(b_val, val_gts)
+        cand_thr, cand_calib_f1 = router_mod._calibrate_threshold(c_val, val_gts)
+        base_m = router_mod._eval_fixed(b_gate, gate_gts, base_thr)
+        cand_m = router_mod._eval_fixed(c_gate, gate_gts, cand_thr)
+        d_ap = cand_m["ap50"] - base_m["ap50"]
+        d_f1 = cand_m["f1"] - base_m["f1"]
+        passed = (d_ap >= gain_min or d_f1 >= gain_min) and d_f1 >= -drop_max
+        class_results[cname] = {
+            "class_name": cname, "prompt": c["prompt"],
+            "decision": "adopted" if passed else "rejected",
+            "passed": bool(passed),
+            "threshold": float(cand_thr), "base_threshold": float(base_thr),
+            "candidate": cand_m, "base": base_m,
+            "delta_ap50": round(float(d_ap), 4),
+            "delta_f1": round(float(d_f1), 4),
+            "cand_calib_f1": float(cand_calib_f1),
+            "val_boxes": val_boxes, "gate_boxes": gate_boxes,
+            "val_images_with_pos": val_pos_imgs,
+            "gate_images_with_pos": gate_pos_imgs,
+            "reason": f"gate ΔAP50={d_ap:+.4f} ΔF1={d_f1:+.4f}",
+        }
+    evaluated = [r for r in class_results.values()
+                 if r.get("candidate") and r.get("base")]
+    macro_ap = float(np.mean([r["candidate"]["ap50"] for r in evaluated])) if evaluated else 0.0
+    macro_delta = float(np.mean([r["delta_ap50"] for r in evaluated])) if evaluated else 0.0
+    passed_classes = [name for name, r in class_results.items() if r["passed"]]
     return {
-        "passed": bool(passed),
-        "class_name": class_name,
-        "candidate_model_id": candidate_model_id,
-        "threshold": float(cand_thr),
-        "base_threshold": float(base_thr),
-        "candidate": cand_metrics,
-        "base": base_metrics,
-        "delta_ap50": round(float(d_ap), 4),
-        "delta_f1": round(float(d_f1), 4),
-        "cand_calib_f1": float(cand_calib_f1),
+        "passed": bool(passed_classes),
+        "passed_classes": passed_classes,
+        "classes": class_results,
+        "class_order": [c["name"] for c in classes],
         "val_images": len(val_rows), "gate_images": len(gate_rows),
-        "gate_boxes": int(sum(len(r.get("gt") or []) for r in gate_rows)),
         "gain_min": gain_min, "drop_max": drop_max,
+        "min_class_val_boxes": min_val_boxes,
+        "min_class_gate_boxes": min_gate_boxes,
+        "macro_ap50": round(macro_ap, 4),
+        "macro_delta_ap50": round(macro_delta, 4),
     }
 
 
@@ -419,7 +490,7 @@ def evaluate_candidate_gate(
 # --------------------------------------------------------------------------- #
 
 def _default_trainer(work: Path, prompt: str, config: dict[str, Any]) -> Path:
-    """在 drop 环境里直接调用 exp_sam3_llvip_finetune.train()。"""
+    """在 drop 环境里直接调用 exp_sam3_llvip_finetune.train()（多类）。"""
     import importlib.util
     import argparse
 
@@ -464,14 +535,12 @@ def process_run(
         raise ValueError("training_run 不存在")
     if row["state"] not in ACTIVE_STATES:
         return get_run(run_id) or {}
-    now = db.now()
     if row["state"] == "queued":
-        cur = db.execute(
+        db.execute(
             "UPDATE training_run SET state='running', started_at=? WHERE id=? AND state='queued'",
-            (now, run_id),
+            (db.now(), run_id),
         )
     project_id = row["project_id"]
-    class_name = row["class_name"]
     work = Path(settings["work_root"]) / f"run-{run_id}"
     started = time.time()
     try:
@@ -479,17 +548,18 @@ def process_run(
             shutil.rmtree(work)
         work.mkdir(parents=True, exist_ok=True)
         manifest = td.build_dataset(
-            project_id, class_name, work,
+            project_id, work,
             min_gate=int(settings["min_gate_images"]),
             min_val=int(settings["min_val_images"]),
         )
-        prompt = manifest["prompt"]
-        model_id = _model_id_for(project_id, class_name, manifest["data_fingerprint"])
+        classes = [c["name"] for c in manifest["classes"]]
+        prompt_map = dict(manifest.get("prompt_map") or {})
+        first_prompt = manifest["classes"][0]["prompt"]
+        model_id = _model_id_for(project_id, manifest["data_fingerprint"])
         epochs = int(settings["epochs"])
         total_steps = max(1, int(manifest["counts"]["train"]) * epochs)
         warmup = int(settings["warmup"])
         cooldown_steps = int(settings["cooldown_steps"])
-        # 小数据集/少 epoch 时总步数可能不大于 warmup，scheduler 会除零
         if total_steps <= warmup + 1:
             warmup = max(0, min(warmup, total_steps // 4))
         train_cfg = {
@@ -500,17 +570,18 @@ def process_run(
             "device": str(settings["device"]),
         }
         db.execute(
-            "UPDATE training_run SET manifest_path=?, config_json=? WHERE id=?",
+            "UPDATE training_run SET manifest_path=?, classes_json=?, config_json=? WHERE id=?",
             (str(work / "dataset_manifest.json"),
+             json.dumps(classes, ensure_ascii=False),
              json.dumps({**(json.loads(row["config_json"] or "{}")), **train_cfg,
-                         "prompt": prompt}, ensure_ascii=False), run_id),
+                         "classes": classes, "prompt_map": prompt_map},
+                        ensure_ascii=False), run_id),
         )
-        best = (trainer or _default_trainer)(work, prompt, train_cfg)
+        best = (trainer or _default_trainer)(work, first_prompt, train_cfg)
         best = Path(best)
         if not best.exists():
             raise RuntimeError(f"trainer 未产出 checkpoint: {best}")
 
-        # 训练数据指纹与重叠检测所需元数据（共享 API 输出时脱敏）
         rows = db.query_all(
             "SELECT id, sha1, rel_path FROM image WHERE project_id=?", (project_id,)
         )
@@ -518,78 +589,116 @@ def process_run(
         groups = sorted({td.group_key(str(r["rel_path"])) for r in rows})
         root = mr.registry_root_from_config(cfg)
         delta_fields = {
-            "classes": [class_name],
-            "prompt_map": {class_name: prompt},
+            "classes": classes,
+            "prompt_map": prompt_map,
             "calibrated_thresholds": {},
-            "metrics": {"train": {"val_ap50": None}, "data_fingerprint": manifest["data_fingerprint"]},
+            "metrics": {"data_fingerprint": manifest["data_fingerprint"]},
             "status": "candidate", "scope": "project",
             "source": {
-                "project_id": project_id, "class_name": class_name,
+                "project_id": project_id,
+                "classes": classes,
+                "class_names": classes,
                 "data_fingerprint": manifest["data_fingerprint"],
-                "training_run_id": run_id, "prompt": prompt,
+                "training_run_id": run_id,
+                "prompt_map": prompt_map,
                 "prompt_fallback_used": bool(manifest.get("prompt_fallback_used")),
                 "counts": manifest["counts"],
                 "positive_counts": manifest["positive_counts"],
+                "class_counts": manifest["class_counts"],
                 "image_shas": image_shas, "groups": groups,
             },
             "backbone_frozen": True,
         }
         if model_id == mr.BASE_MODEL_ID or (root / "models" / model_id).exists():
             raise RuntimeError(f"模型已存在或非法: {model_id}")
-        artifact_manifest = mr.import_delta(root, model_id, best, delta_fields)
-        db.execute("UPDATE training_run SET model_id=? WHERE id=?", (model_id, run_id))
+        mr.import_delta(root, model_id, best, delta_fields)
 
-        gate = evaluate_candidate_gate(class_name, manifest, model_id, cfg=cfg)
-        passed = bool(gate["passed"])
-        adopted = "adopted" if passed else "candidate"
-        # 先把阈值/指标/状态写回模型 manifest 与 DB
+        gate = evaluate_candidate_gate(project_id, manifest, model_id, cfg=cfg)
+        passed_classes = list(gate.get("passed_classes") or [])
+        model_status = "adopted" if passed_classes else "candidate"
+        thresholds = {
+            cname: float(gate["classes"][cname]["threshold"])
+            for cname in passed_classes
+        }
         upd = mr.update_manifest(root, model_id, {
-            "status": adopted,
-            "calibrated_thresholds": {class_name: float(gate["threshold"])},
+            "status": model_status,
+            "calibrated_thresholds": thresholds,
             "metrics": {
                 "data_fingerprint": manifest["data_fingerprint"],
                 "gate": gate,
+                "class_gate": gate["classes"],
                 "train": manifest["counts"],
+                "class_counts": manifest["class_counts"],
             },
             "provisional": False,
         })
         mr.sync_artifact(upd)
+        db.execute("UPDATE training_run SET model_id=? WHERE id=?", (model_id, run_id))
 
-        eval_id = db.insert("model_eval_run", {
-            "model_id": model_id, "project_id": project_id, "class_name": class_name,
-            "probe_ids_json": json.dumps(manifest.get("splits", {}).get("gate", [])),
-            "ap50": gate["candidate"]["ap50"], "f1": gate["candidate"]["f1"],
-            "threshold": gate["threshold"], "passed": int(passed),
-            "details_json": json.dumps({"mode": "train_gate", **gate}, ensure_ascii=False),
-            "created_at": db.now(),
-        })
+        eval_ids: dict[str, int] = {}
+        gate_rel_paths = manifest.get("splits", {}).get("gate", [])
+        for cname in gate.get("class_order", classes):
+            gr = gate["classes"][cname]
+            cand_m = gr.get("candidate") or {}
+            eval_ids[cname] = db.insert("model_eval_run", {
+                "model_id": model_id, "project_id": project_id, "class_name": cname,
+                "probe_ids_json": json.dumps(gate_rel_paths),
+                "ap50": float(cand_m.get("ap50") or 0.0),
+                "f1": float(cand_m.get("f1") or 0.0),
+                "threshold": float(gr.get("threshold") or 0.35),
+                "passed": int(bool(gr.get("passed"))),
+                "details_json": json.dumps({"mode": "train_gate_multiclass", **gr},
+                                           ensure_ascii=False),
+                "created_at": db.now(),
+            })
 
-        binding_info: dict[str, Any] = {"applied": False}
-        if passed and router_mod.auto_route_allowed(project_id, cfg):
-            reason = (f"auto training gate {model_id} ΔAP50={gate['delta_ap50']} "
-                      f"ΔF1={gate['delta_f1']} threshold={gate['threshold']}")
+        binding_info: dict[str, Any] = {}
+        auto_allowed = router_mod.auto_route_allowed(project_id, cfg)
+        for cname in gate.get("class_order", classes):
+            gr = gate["classes"][cname]
+            if not gr.get("passed"):
+                if gr.get("decision") == "insufficient":
+                    binding_info[cname] = {"applied": False, "skipped_reason": gr["reason"]}
+                elif gr.get("decision") == "rejected":
+                    binding_info[cname] = {"applied": False,
+                                           "skipped_reason": "gate 未通过，保持原绑定"}
+                continue
+            if not auto_allowed:
+                binding_info[cname] = {
+                    "applied": False,
+                    "skipped_reason": "auto_route 未开启（全局或项目）",
+                }
+                continue
+            reason = (f"auto training gate {model_id} class={cname} "
+                      f"ΔAP50={gr['delta_ap50']} ΔF1={gr['delta_f1']} "
+                      f"threshold={gr['threshold']}")
             binding = mr.bind_model(
-                project_id, model_id, class_name=class_name,
-                threshold=float(gate["threshold"]), source="auto", reason=reason,
+                project_id, model_id, class_name=cname,
+                threshold=float(gr["threshold"]), source="auto", reason=reason,
                 fallback_model_id=mr.BASE_MODEL_ID, cfg=cfg,
             )
-            binding_info = {"applied": True, "model_id": binding["model_id"],
-                            "threshold": binding["threshold"], "reason": reason}
-        elif passed:
-            binding_info["skipped_reason"] = "auto_route 未开启（全局或项目）"
+            binding_info[cname] = {
+                "applied": True, "model_id": binding["model_id"],
+                "threshold": binding["threshold"], "reason": reason,
+            }
 
         metrics = {
-            "gate": gate, "binding": binding_info, "eval_run_id": eval_id,
+            "gate": gate, "binding": binding_info, "eval_run_ids": eval_ids,
             "data_fingerprint": manifest["data_fingerprint"],
-            "prompt": prompt, "counts": manifest["counts"],
+            "classes": classes, "prompt_map": prompt_map,
+            "counts": manifest["counts"],
             "positive_counts": manifest["positive_counts"],
+            "class_counts": manifest["class_counts"],
+            "excluded_auto_images": manifest["excluded_auto_images"],
             "excluded_auto_annotations": manifest["excluded_auto_annotations"],
+            "accepted_auto_annotations": manifest["accepted_auto_annotations"],
             "duration_s": round(time.time() - started, 2),
         }
         db.execute(
             "UPDATE training_run SET state='done', gate_passed=?, metrics_json=?, "
             "finished_at=? WHERE id=?",
-            (int(passed), json.dumps(metrics, ensure_ascii=False), db.now(), run_id),
+            (int(bool(passed_classes)), json.dumps(metrics, ensure_ascii=False),
+             db.now(), run_id),
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("训练任务失败 run=%s", run_id)
@@ -601,33 +710,59 @@ def process_run(
 
 
 def training_state(project_id: str, cfg=None) -> dict[str, Any]:
-    """前端模型卡片用：可训练计数、开关、最近训练结果。"""
+    """前端模型卡片用：项目级已确认图片、覆盖类别与最近训练结果。"""
     if cfg is None:
         from ..config import get_config
 
         cfg = get_config()
     settings = training_settings(cfg)
-    counts = td.labeled_image_counts(project_id)
-    classes = []
+    counts = td.confirmed_image_counts(project_id)
+    confirmed = int(counts["confirmed_images"])
+    selection: dict[str, Any] | None = None
+    select_error = ""
+    try:
+        selection = td.select_project_dataset(
+            project_id,
+            min_gate=int(settings["min_gate_images"]),
+            min_val=int(settings["min_val_images"]),
+        )
+    except ValueError as exc:
+        select_error = str(exc)
+    covered = [c["name"] for c in (selection or {}).get("classes", [])]
+    latest = latest_run(project_id)
+    active = _active_run(project_id)
+    if active is not None:
+        status = "training" if active["state"] == "running" else "queued"
+        reason = ""
+    elif select_error:
+        status, reason = "not_ready", select_error
+    elif confirmed < int(settings["min_images"]):
+        status = "not_ready"
+        reason = f"已确认 {confirmed}/{int(settings['min_images'])} 张"
+    else:
+        status = "ready"
+        reason = ("达到自动训练门槛" if auto_train_allowed(project_id, cfg)
+                  else "auto_train 未开启，可手动训练")
+    ok_manual, manual_reason = False, ""
+    if select_error:
+        manual_reason = select_error
+    elif selection is None or not selection.get("classes"):
+        manual_reason = "没有可训练的已确认标注"
+    elif confirmed < int(settings["min_manual_images"]):
+        manual_reason = f"已确认 {confirmed} 张，手动训练至少需要 {int(settings['min_manual_images'])} 张"
+    else:
+        ok_manual, manual_reason = _validate_selection(selection, cfg, auto=False)
+    class_rows = []
     for cls in repo.list_classes(project_id):
         name = cls["name"]
-        n = int(counts.get(name, 0))
-        latest = latest_run(project_id, name)
-        active = _active_run(project_id, name)
-        if active is not None:
-            status = "training" if active["state"] == "running" else "queued"
-            reason = ""
-        elif n < int(settings["min_images"]):
-            status = "not_ready"
-            reason = f"已标注 {n}/{int(settings['min_images'])} 张"
-        else:
-            status = "ready"
-            reason = "达到自动训练门槛" if auto_train_allowed(project_id, cfg) else "auto_train 未开启，可手动触发"
-        classes.append({
-            "class_name": name, "eligible_images": n,
-            "min_images": int(settings["min_images"]),
-            "status": status, "reason": reason,
-            "active_run": active, "latest_run": latest,
+        cc = (selection or {}).get("class_counts", {}).get(name, {}) if selection else {}
+        class_rows.append({
+            "class_name": name,
+            "confirmed_images": int((counts["per_class"] or {}).get(name, 0)),
+            "covered": name in covered,
+            "train_images": int(cc.get("train", 0)),
+            "val_images": int(cc.get("val", 0)),
+            "gate_images": int(cc.get("gate", 0)),
         })
     return {
         "project_id": project_id,
@@ -637,6 +772,20 @@ def training_state(project_id: str, cfg=None) -> dict[str, Any]:
             "project_enabled": project_auto_train_enabled(project_id),
         },
         "global_auto_route": router_mod.global_auto_route_enabled(cfg),
-        "classes": classes,
-        "latest_run": latest_run(project_id),
+        "confirmed_images": confirmed,
+        "min_images": int(settings["min_images"]),
+        "min_manual_images": int(settings["min_manual_images"]),
+        "covered_classes": covered,
+        "status": status,
+        "reason": reason,
+        "can_manual": bool(ok_manual),
+        "manual_reason": manual_reason if not ok_manual else "",
+        "counts": (selection or {}).get("counts", {}),
+        "positive_counts": (selection or {}).get("positive_counts", {}),
+        "class_counts": (selection or {}).get("class_counts", {}),
+        "data_fingerprint": (selection or {}).get("data_fingerprint", ""),
+        "warnings": (selection or {}).get("warnings", []),
+        "classes": class_rows,
+        "active_run": active,
+        "latest_run": latest,
     }

@@ -63,6 +63,8 @@ model_memory:
     min_manual_images: 20
     min_val_images: 10
     min_gate_images: 20
+    min_class_val_boxes: 3
+    min_class_gate_boxes: 5
     cooldown_seconds: 3600
     max_daily_runs: 10
     max_daily_gpu_minutes: 240

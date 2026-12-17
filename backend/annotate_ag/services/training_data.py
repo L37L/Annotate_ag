@@ -1,12 +1,14 @@
-"""阶段 4：把项目里可用的复核/导入标注冻结成单类别训练集。
+"""阶段 4 修正：图片级确认的多类别项目训练集。
 
-规则：
-- 只用 manual/edited/verified/imported 的 GT；自动标注一律排除；
-- 只用 bbox（polygon/mask 不进入训练）；
-- 导入自带 image.split 优先：train 训练、val 选 best、test 只做上线 gate；
-  无 split 或某边不足时按图片/序列分组补齐，同一组绝不跨 split；
-- 空图负样本只取导入/已复核空图，训练集里最多占 20%；
-- 输出可与 exp_sam3_llvip_finetune.train() 直接配合的 work 目录 + 冻结 manifest。
+口径：
+- 图片级确认：有 manual/edited/verified/imported 标注，或 image.status 为
+  verified/imported；纯 auto 未确认图排除；已确认图内的全部非删除 bbox 标注
+  都入训（包括复核接受的 auto 框）；
+- 一次训练一个项目多类模型：覆盖类别 C = 训练集里出现过正样本的类别，
+  C 中在某张图缺失的类别作为负样本（配合 COCO loader include_negatives）；
+- 只用 bbox，polygon/RLE 不参与；
+- split 按图片/序列组划分一次：导入 split 优先，test 永不训练，val/gate 同组不跨集合；
+- 输出多类 COCO（train/val）+ 独立 gate 清单，带冻结 manifest 与数据指纹。
 """
 from __future__ import annotations
 
@@ -21,9 +23,10 @@ from typing import Any
 
 from .. import db
 
-ELIGIBLE_SOURCES = ("manual", "edited", "verified", "imported")
+HUMAN_SOURCES = ("manual", "edited", "verified", "imported")
+ELIGIBLE_SOURCES = HUMAN_SOURCES  # 兼容旧引用
 SEED = 42
-DECISION_VERSION = "train-data-v1"
+DECISION_VERSION = "train-data-multiclass-v2"
 
 
 def group_key(rel_path: str) -> str:
@@ -33,67 +36,92 @@ def group_key(rel_path: str) -> str:
     return f"{p.parent.as_posix()}/{prefix}"
 
 
-def _query_rows(project_id: str, class_name: str) -> tuple[list[dict], dict[int, list[dict]], dict[int, dict]]:
-    anns = db.query_all(
-        f"""
-        SELECT a.id, a.image_id, a.bbox_x1, a.bbox_y1, a.bbox_x2, a.bbox_y2,
-               a.source, a.import_id, a.polygon_json
-          FROM annotation a
-          JOIN class_label c ON c.id = a.class_id
-         WHERE c.project_id = ? AND lower(c.name) = lower(?)
-           AND a.deleted_at IS NULL
-           AND a.source IN ({','.join('?' for _ in ELIGIBLE_SOURCES)})
-         ORDER BY a.image_id, a.id
-        """,
-        (project_id, class_name, *ELIGIBLE_SOURCES),
-    )
-    images_rows = db.query_all(
-        """SELECT id, abs_path, rel_path, width, height, status, split
-             FROM image WHERE project_id = ? ORDER BY id""",
+def _project_classes(project_id: str) -> dict[int, dict[str, Any]]:
+    rows = db.query_all(
+        "SELECT id, name, name_en FROM class_label WHERE project_id=? ORDER BY order_index, id",
         (project_id,),
     )
-    images = {int(r["id"]): dict(r) for r in images_rows}
-    boxes_by_img: dict[int, list[dict]] = defaultdict(list)
-    excluded_auto = 0
-    for r in anns:
-        x1, y1, x2, y2 = (float(r["bbox_x1"]), float(r["bbox_y1"]),
-                          float(r["bbox_x2"]), float(r["bbox_y2"]))
-        if not (x2 > x1 and y2 > y1):
-            continue
-        boxes_by_img[int(r["image_id"])].append({
-            "ann_id": int(r["id"]), "bbox": [round(x1, 2), round(y1, 2),
-                                           round(x2, 2), round(y2, 2)],
-            "source": r["source"], "import_id": r["import_id"],
-        })
-    excluded_auto = int(db.query_scalar(
-        """SELECT COUNT(*) FROM annotation a JOIN class_label c ON c.id=a.class_id
-            WHERE c.project_id=? AND lower(c.name)=lower(?)
-              AND a.deleted_at IS NULL AND a.source='auto'""",
-        (project_id, class_name), 0,
-    ) or 0)
-    return images_rows, boxes_by_img, {"excluded_auto": excluded_auto}
+    return {int(r["id"]): dict(r) for r in rows}
 
 
-def select_dataset(project_id: str, class_name: str, *, min_gate: int = 20,
-                   min_val: int = 10) -> dict[str, Any]:
-    images_rows, boxes_by_img, audit = _query_rows(project_id, class_name)
-    images = {int(r["id"]): dict(r) for r in images_rows}
-    pos_ids = [iid for iid in images if boxes_by_img.get(iid)]
-    pos_set = set(pos_ids)
-    # 任何该类标注（包括 auto / 无效框）所在的图都不能当空图负样本
-    any_class_imgs = {
-        int(r["image_id"]) for r in db.query_all(
-            """SELECT DISTINCT a.image_id FROM annotation a
-                 JOIN class_label c ON c.id=a.class_id
-                WHERE c.project_id=? AND lower(c.name)=lower(?)
-                  AND a.deleted_at IS NULL""",
-            (project_id, class_name),
+def _confirmed_images(project_id: str) -> tuple[dict[int, dict], dict[int, list[dict]], set[int], dict[str, int]]:
+    """返回 (images, boxes_by_img, confirmed_ids, stats)。
+
+    boxes_by_img 包含已确认图上的全部非删除 bbox 标注（所有类别、任意来源）；
+    纯 auto 图不会进入。
+    """
+    images = {
+        int(r["id"]): dict(r)
+        for r in db.query_all(
+            """SELECT id, abs_path, rel_path, width, height, status, split
+                 FROM image WHERE project_id=? ORDER BY id""",
+            (project_id,),
         )
     }
+    ann_rows = db.query_all(
+        """SELECT a.id, a.image_id, a.class_id, a.bbox_x1, a.bbox_y1,
+                  a.bbox_x2, a.bbox_y2, a.source
+             FROM annotation a
+             JOIN class_label c ON c.id = a.class_id
+            WHERE c.project_id=? AND a.deleted_at IS NULL
+            ORDER BY a.image_id, a.id""",
+        (project_id,),
+    )
+    human_count: dict[int, int] = defaultdict(int)
+    boxes_by_img: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for r in ann_rows:
+        iid = int(r["image_id"])
+        if iid not in images:
+            continue
+        src = str(r["source"] or "")
+        if src in HUMAN_SOURCES:
+            human_count[iid] += 1
+        x1, y1, x2, y2 = (float(r["bbox_x1"]), float(r["bbox_y1"]),
+                          float(r["bbox_x2"]), float(r["bbox_y2"]))
+        valid = x2 > x1 and y2 > y1
+        boxes_by_img[iid].append({
+            "ann_id": int(r["id"]), "class_id": int(r["class_id"]),
+            "bbox": [round(x1, 2), round(y1, 2), round(x2, 2), round(y2, 2)],
+            "source": src, "valid": valid,
+        })
+    confirmed_ids = set()
+    for iid, im in images.items():
+        st = str(im["status"] or "")
+        if human_count.get(iid, 0) > 0 or st in ("verified", "imported"):
+            confirmed_ids.add(iid)
+    stats = {
+        "excluded_auto_images": 0,
+        "excluded_auto_annotations": 0,
+        "accepted_auto_annotations": 0,
+    }
+    for iid in list(images):
+        if iid not in confirmed_ids:
+            if boxes_by_img.get(iid):
+                stats["excluded_auto_images"] += 1
+                stats["excluded_auto_annotations"] += sum(
+                    1 for b in boxes_by_img[iid] if b["source"] == "auto")
+            boxes_by_img.pop(iid, None)
+    for iid in confirmed_ids:
+        for b in boxes_by_img.get(iid, []):
+            if b["source"] == "auto":
+                stats["accepted_auto_annotations"] += 1
+            elif b["source"] not in HUMAN_SOURCES:
+                b["valid"] = False
+    for iid in list(boxes_by_img):
+        boxes_by_img[iid] = [b for b in boxes_by_img[iid] if b["valid"]]
+    return images, boxes_by_img, confirmed_ids, stats
 
-    # 以组为单位分配 split：组内出现更严格 split 时整体归到更严格那边
+
+def select_project_dataset(project_id: str, *, min_gate: int = 20,
+                           min_val: int = 10) -> dict[str, Any]:
+    classes = _project_classes(project_id)
+    images, boxes_by_img, confirmed_ids, stats = _confirmed_images(project_id)
+    positive_ids = sorted(iid for iid in confirmed_ids if boxes_by_img.get(iid))
+    pos_set = set(positive_ids)
+    empty_ids = sorted(confirmed_ids - pos_set)
+
     groups: dict[str, list[int]] = defaultdict(list)
-    for iid in pos_ids:
+    for iid in positive_ids:
         groups[group_key(images[iid]["rel_path"])].append(iid)
     forced: dict[str, str] = {}
     for g, ids in groups.items():
@@ -112,7 +140,7 @@ def select_dataset(project_id: str, class_name: str, *, min_gate: int = 20,
             assigned[target].update(ids)
         else:
             free_groups.append(g)
-    rng = random.Random(f"{SEED}:split:{project_id}:{class_name}")
+    rng = random.Random(f"{SEED}:split:{project_id}")
     rng.shuffle(free_groups)
 
     def _take_from_free(target: str, need: int) -> None:
@@ -142,17 +170,45 @@ def select_dataset(project_id: str, class_name: str, *, min_gate: int = 20,
         _take_from_train("val", min_val - len(assigned["val"]))
     assigned["train"].update(i for g in free_groups for i in groups[g])
 
-    # 负样本：只取导入/已复核且无该类框的图；训练集负样本最多 20%
-    negatives = []
-    for r in images_rows:
-        iid = int(r["id"])
-        if iid in any_class_imgs:
-            continue
-        if str(r["status"] or "") in ("imported", "verified"):
-            negatives.append(iid)
+    train_class_ids: set[int] = set()
+    for iid in assigned["train"]:
+        for b in boxes_by_img.get(iid, []):
+            if b["class_id"] in classes:
+                train_class_ids.add(b["class_id"])
+    covered = [cid for cid in sorted(classes) if cid in train_class_ids]
+    covered_set = set(covered)
+    if not covered:
+        return {
+            "project_id": project_id, "classes": [], "class_order": [],
+            "prompts": {}, "images": [],
+            "counts": {"train": 0, "val": 0, "gate": 0},
+            "positive_counts": {"train": 0, "val": 0, "gate": 0},
+            "empty_counts": {"train": 0, "val": 0, "gate": 0},
+            "class_counts": {}, "data_fingerprint": "", "warnings": [], **stats,
+        }
+
+    prompts: dict[int, str] = {}
+    warnings: list[str] = []
+    for cid in covered:
+        name = str(classes[cid]["name"])
+        prompt = str(classes[cid].get("name_en") or "").strip()
+        if not prompt:
+            prompt = name
+            warnings.append(f"类别「{name}」缺少 name_en，回退使用中文名作为 prompt")
+        prompts[cid] = prompt
+    seen: dict[str, str] = {}
+    for cid in covered:
+        key = prompts[cid].strip().lower()
+        if key in seen:
+            raise ValueError(
+                f"覆盖类别「{seen[key]}」与「{classes[cid]['name']}」的提示词重复"
+                f"（{prompts[cid]!r}），请先修改 name_en 区分后再训练"
+            )
+        seen[key] = str(classes[cid]["name"])
+
     train_pos = assigned["train"]
     train_neg, val_neg, gate_neg = [], [], []
-    for iid in negatives:
+    for iid in empty_ids:
         sp = str(images[iid]["split"] or "").lower()
         if sp == "test":
             gate_neg.append(iid)
@@ -163,62 +219,95 @@ def select_dataset(project_id: str, class_name: str, *, min_gate: int = 20,
     cap = int(max(0, len(train_pos) * 0.2))
     train_neg = train_neg[:cap]
 
-    all_images = []
-    split_map = {}
-    for split_name, ids, negs in (
-        ("train", sorted(train_pos), train_neg),
-        ("val", sorted(assigned["val"]), val_neg),
-        ("gate", sorted(assigned["gate"]), gate_neg),
-    ):
-        for iid in ids:
-            split_map[iid] = split_name
-            all_images.append({
-                "image_id": iid, "rel_path": images[iid]["rel_path"],
-                "abs_path": images[iid]["abs_path"], "width": images[iid]["width"],
-                "height": images[iid]["height"], "split": split_name,
-                "group": group_key(images[iid]["rel_path"]),
-                "boxes": boxes_by_img[iid],
-                "negative": False,
-            })
-        for iid in negs:
-            split_map[iid] = split_name
-            all_images.append({
-                "image_id": iid, "rel_path": images[iid]["rel_path"],
-                "abs_path": images[iid]["abs_path"], "width": images[iid]["width"],
-                "height": images[iid]["height"], "split": split_name,
-                "group": group_key(images[iid]["rel_path"]),
-                "boxes": [], "negative": True,
-            })
-    counts = {s: sum(1 for r in all_images if r["split"] == s) for s in ("train", "val", "gate")}
-    pos_counts = {s: sum(1 for r in all_images if r["split"] == s and not r["negative"])
-                  for s in ("train", "val", "gate")}
+    records: list[dict[str, Any]] = []
+
+    def _add(iid: int, split_name: str, negative: bool) -> None:
+        boxes = []
+        present: set[int] = set()
+        if not negative:
+            for b in boxes_by_img.get(iid, []):
+                cid = b["class_id"]
+                if cid not in covered_set:
+                    continue
+                boxes.append({
+                    "class_id": cid, "class_name": classes[cid]["name"],
+                    "bbox": b["bbox"],
+                })
+                present.add(cid)
+        negative_classes = [
+            classes[cid]["name"] for cid in covered if cid not in present
+        ]
+        records.append({
+            "image_id": iid, "rel_path": images[iid]["rel_path"],
+            "abs_path": images[iid]["abs_path"], "width": images[iid]["width"],
+            "height": images[iid]["height"], "split": split_name,
+            "group": group_key(images[iid]["rel_path"]),
+            "boxes": boxes, "present_class_ids": sorted(present),
+            "negative_classes": negative_classes, "negative": negative,
+        })
+
+    for iid in sorted(assigned["train"]):
+        _add(iid, "train", False)
+    for iid in train_neg:
+        _add(iid, "train", True)
+    for iid in sorted(assigned["val"]):
+        _add(iid, "val", False)
+    for iid in val_neg:
+        _add(iid, "val", True)
+    for iid in sorted(assigned["gate"]):
+        _add(iid, "gate", False)
+    for iid in gate_neg:
+        _add(iid, "gate", True)
+
+    class_names = [classes[cid]["name"] for cid in covered]
+    class_counts: dict[str, dict[str, int]] = {
+        name: {"train": 0, "val": 0, "gate": 0} for name in class_names
+    }
+    for r in records:
+        if r["negative"]:
+            continue
+        present = {b["class_name"] for b in r["boxes"]}
+        for name in present:
+            class_counts[name][r["split"]] += 1
+    counts = {s: sum(1 for r in records if r["split"] == s) for s in ("train", "val", "gate")}
+    positive_counts = {s: sum(1 for r in records if r["split"] == s and not r["negative"])
+                       for s in ("train", "val", "gate")}
+    empty_counts = {s: counts[s] - positive_counts[s] for s in counts}
+
+    class_order = [{
+        "class_id": cid, "name": classes[cid]["name"],
+        "name_en": str(classes[cid].get("name_en") or ""),
+        "prompt": prompts[cid],
+        "prompt_fallback": not bool(str(classes[cid].get("name_en") or "").strip()),
+    } for cid in covered]
+
     material = {
-        "version": DECISION_VERSION, "project_id": project_id,
-        "class_name": class_name, "seed": SEED,
+        "version": DECISION_VERSION, "project_id": project_id, "seed": SEED,
+        "classes": class_order,
         "splits": {
-            s: sorted([{"image_id": r["image_id"], "sha": None,
-                        "boxes": r["boxes"], "negative": r["negative"]}
-                       for r in all_images if r["split"] == s],
-                      key=lambda x: x["image_id"])
+            s: [
+                {"image_id": r["image_id"], "negative": r["negative"],
+                 "boxes": [[b["class_id"], b["bbox"]] for b in r["boxes"]]}
+                for r in records if r["split"] == s
+            ]
             for s in ("train", "val", "gate")
         },
     }
     fp = hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:24]
     return {
-        "project_id": project_id, "class_name": class_name, "seed": SEED,
-        "images": all_images, "counts": counts, "positive_counts": pos_counts,
-        "data_fingerprint": fp, "excluded_auto_annotations": audit["excluded_auto"],
-        "negatives_train": len(train_neg),
+        "project_id": project_id, "classes": class_order,
+        "class_order": class_order,
+        "prompts": {c["name"]: c["prompt"] for c in class_order},
+        "images": records, "counts": counts, "positive_counts": positive_counts,
+        "empty_counts": empty_counts, "class_counts": class_counts,
+        "data_fingerprint": fp, "warnings": warnings, **stats,
     }
 
 
-def _prompt_for_class(project_id: str, class_name: str) -> tuple[str, bool]:
-    row = db.query_one(
-        "SELECT name_en FROM class_label WHERE project_id=? AND lower(name)=lower(?)",
-        (project_id, class_name),
-    )
-    name_en = str(row["name_en"] or "").strip() if row else ""
-    return (name_en or class_name), bool(not name_en)
+def select_dataset(project_id: str, class_name: str | None = None, *,
+                   min_gate: int = 20, min_val: int = 10) -> dict[str, Any]:
+    """兼容旧入口：忽略 class_name，返回项目级多类数据。"""
+    return select_project_dataset(project_id, min_gate=min_gate, min_val=min_val)
 
 
 def _link_or_copy(src: str, dst: Path) -> None:
@@ -231,38 +320,51 @@ def _link_or_copy(src: str, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
-def build_dataset(project_id: str, class_name: str, work: Path, *,
+def build_dataset(project_id: str, work: Path, *,
                   min_gate: int = 20, min_val: int = 10) -> dict[str, Any]:
-    """生成 exp.train 可用的 work 目录（train/val）和 gate 清单。"""
-    data = select_dataset(project_id, class_name, min_gate=min_gate, min_val=min_val)
-    prompt, used_fallback = _prompt_for_class(project_id, class_name)
+    """生成多类 COCO 的 exp 训练 work 目录（train/val）和 gate/val 验收集。"""
+    data = select_project_dataset(project_id, min_gate=min_gate, min_val=min_val)
+    if not data["classes"]:
+        raise ValueError("没有可训练的已确认标注（需人工确认/导入的 bbox）")
     if data["positive_counts"]["train"] == 0 or data["positive_counts"]["val"] == 0:
-        raise ValueError("训练/验证集没有该类别正样本，无法训练")
+        raise ValueError("训练/验证集没有足够正样本，无法训练")
     work.mkdir(parents=True, exist_ok=True)
+    cat_id = {c["class_id"]: i + 1 for i, c in enumerate(data["classes"])}
     coco_by_split: dict[str, dict[str, Any]] = {
-        s: {"images": [], "annotations": [],
-            "categories": [{"id": 1, "name": prompt}]} for s in ("train", "val")
+        s: {
+            "images": [], "annotations": [],
+            "categories": [
+                {"id": cat_id[c["class_id"]], "name": c["prompt"], "class_name": c["name"]}
+                for c in data["classes"]
+            ],
+        }
+        for s in ("train", "val")
     }
-    gate_rows = []
-    val_rows = []
+    gate_rows, val_rows = [], []
     meta_splits: dict[str, list[str]] = {"train": [], "val": [], "gate": []}
     split_next_id = {"train": 0, "val": 0}
+    pure_negatives: dict[str, int] = {"train": 0, "val": 0, "gate": 0}
+
+    def _eval_row(r: dict[str, Any]) -> dict[str, Any]:
+        gt_by_class = {c["name"]: [] for c in data["classes"]}
+        for b in r["boxes"]:
+            gt_by_class[b["class_name"]].append(b["bbox"])
+        return {
+            "image_id": r["image_id"], "rel_path": r["rel_path"],
+            "image_path": r["abs_path"], "width": r["width"], "height": r["height"],
+            "gt_by_class": gt_by_class,
+            "negative_classes": list(r["negative_classes"]),
+            "negative": r["negative"], "group": r["group"],
+        }
+
     for r in data["images"]:
         split = r["split"]
         meta_splits[split].append(r["rel_path"])
-        if split == "val":
-            val_rows.append({
-                "image_id": r["image_id"], "rel_path": r["rel_path"],
-                "image_path": r["abs_path"], "width": r["width"], "height": r["height"],
-                "gt": [b["bbox"] for b in r["boxes"]], "negative": r["negative"],
-            })
         if split == "gate":
-            gate_rows.append({
-                "image_id": r["image_id"], "rel_path": r["rel_path"],
-                "image_path": r["abs_path"], "width": r["width"], "height": r["height"],
-                "gt": [b["bbox"] for b in r["boxes"]], "negative": r["negative"],
-            })
+            gate_rows.append(_eval_row(r))
             continue
+        if split == "val":
+            val_rows.append(_eval_row(r))
         coco = coco_by_split[split]
         idx = split_next_id[split]
         split_next_id[split] += 1
@@ -270,10 +372,13 @@ def build_dataset(project_id: str, class_name: str, work: Path, *,
         _link_or_copy(r["abs_path"], work / "images" / split / fname)
         coco["images"].append({"id": idx, "file_name": fname,
                                "width": r["width"], "height": r["height"]})
+        if r["negative"]:
+            pure_negatives[split] += 1
         for b in r["boxes"]:
             x1, y1, x2, y2 = b["bbox"]
             coco["annotations"].append({
-                "id": len(coco["annotations"]), "image_id": idx, "category_id": 1,
+                "id": len(coco["annotations"]), "image_id": idx,
+                "category_id": cat_id[b["class_id"]],
                 "bbox": [x1, y1, x2 - x1, y2 - y1],
                 "area": max(0.0, (x2 - x1) * (y2 - y1)),
                 "iscrowd": 0, "segmentation": [],
@@ -281,48 +386,71 @@ def build_dataset(project_id: str, class_name: str, work: Path, *,
     ann_dir = work / "data/ann"
     ann_dir.mkdir(parents=True, exist_ok=True)
     manifest = {
-        "seed": SEED, "resolution": 1008, "prompt": prompt,
-        "project_id": project_id, "class_name": class_name,
+        "seed": SEED, "resolution": 1008,
+        "classes": [
+            {"class_id": c["class_id"], "name": c["name"], "prompt": c["prompt"]}
+            for c in data["classes"]
+        ],
+        "prompt_map": {c["name"]: c["prompt"] for c in data["classes"]},
+        "project_id": project_id,
         "data_fingerprint": data["data_fingerprint"], "splits": {},
     }
     for split in ("train", "val"):
         ann_path = ann_dir / f"{split}.json"
-        ann_path.write_text(json.dumps(coco_by_split[split], ensure_ascii=False), encoding="utf-8")
+        ann_path.write_text(json.dumps(coco_by_split[split], ensure_ascii=False),
+                            encoding="utf-8")
         manifest["splits"][split] = {
             "n_images": len(coco_by_split[split]["images"]),
             "n_boxes": len(coco_by_split[split]["annotations"]),
             "ann_file": str(ann_path), "img_dir": str(work / "images" / split),
             "images": [im["file_name"] for im in coco_by_split[split]["images"]],
         }
-    (work / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
-                                        encoding="utf-8")
+    (work / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     dataset_manifest = {
-        "project_id": project_id, "class_name": class_name, "prompt": prompt,
-        "prompt_fallback_used": used_fallback, "data_fingerprint": data["data_fingerprint"],
+        "project_id": project_id,
+        "classes": data["classes"],
+        "prompt_map": data["prompts"],
+        "prompt_fallback_used": any(c["prompt_fallback"] for c in data["classes"]),
+        "warnings": data["warnings"],
+        "data_fingerprint": data["data_fingerprint"],
         "counts": data["counts"], "positive_counts": data["positive_counts"],
+        "empty_counts": data["empty_counts"], "class_counts": data["class_counts"],
+        "excluded_auto_images": data["excluded_auto_images"],
         "excluded_auto_annotations": data["excluded_auto_annotations"],
-        "negatives_train": data["negatives_train"],
-        "splits": meta_splits, "val_eval": val_rows, "gate": gate_rows,
-        "eligible_sources": list(ELIGIBLE_SOURCES),
+        "accepted_auto_annotations": data["accepted_auto_annotations"],
+        "negatives_train": pure_negatives["train"],
+        "splits": meta_splits,
+        "val_eval": val_rows, "gate": gate_rows,
+        "eligible_sources": list(HUMAN_SOURCES),
         "annotation_modality": "bbox-only",
+        "selection_version": DECISION_VERSION,
     }
     (work / "dataset_manifest.json").write_text(
         json.dumps(dataset_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return dataset_manifest
 
 
+def confirmed_image_counts(project_id: str) -> dict[str, Any]:
+    """项目级已确认图片数（按图去重）和每类确认图片数。"""
+    _images, boxes_by_img, confirmed_ids, _stats = _confirmed_images(project_id)
+    class_names = {
+        int(r["id"]): str(r["name"])
+        for r in db.query_all("SELECT id, name FROM class_label WHERE project_id=?", (project_id,))
+    }
+    positive_ids = [iid for iid in confirmed_ids if boxes_by_img.get(iid)]
+    per_class: dict[str, int] = defaultdict(int)
+    for iid in positive_ids:
+        for cid in {b["class_id"] for b in boxes_by_img[iid]}:
+            if cid in class_names:
+                per_class[class_names[cid]] += 1
+    return {
+        "confirmed_images": len(positive_ids),
+        "confirmed_images_with_empty": len(confirmed_ids),
+        "per_class": dict(per_class),
+    }
+
+
 def labeled_image_counts(project_id: str) -> dict[str, int]:
-    """每个类别可用的已标注图数量（用于 100 张触发门槛/前端展示）。"""
-    rows = db.query_all(
-        f"""
-        SELECT c.name, COUNT(DISTINCT a.image_id) AS n
-          FROM class_label c
-          JOIN annotation a ON a.class_id = c.id
-         WHERE c.project_id = ? AND a.deleted_at IS NULL
-           AND a.source IN ({','.join('?' for _ in ELIGIBLE_SOURCES)})
-           AND a.bbox_x2 > a.bbox_x1 AND a.bbox_y2 > a.bbox_y1
-         GROUP BY c.name
-        """,
-        (project_id, *ELIGIBLE_SOURCES),
-    )
-    return {str(r["name"]): int(r["n"]) for r in rows}
+    """兼容旧接口：每类已确认正样本图片数。"""
+    return dict(confirmed_image_counts(project_id)["per_class"])

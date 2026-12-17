@@ -24,7 +24,7 @@ from typing import Any
 
 from .config import get_config
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 # --------------------------------------------------------------------------- #
 # 表结构
@@ -447,7 +447,8 @@ CREATE TABLE IF NOT EXISTS model_memory_setting (
 CREATE TABLE IF NOT EXISTS training_run (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id         TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
-    class_name         TEXT NOT NULL,
+    class_name         TEXT NOT NULL DEFAULT '*',
+    classes_json       TEXT NOT NULL DEFAULT '[]',
     state              TEXT NOT NULL DEFAULT 'queued', -- queued|running|done|failed
     trigger            TEXT NOT NULL DEFAULT 'manual',
     data_fingerprint   TEXT NOT NULL DEFAULT '',
@@ -465,7 +466,7 @@ CREATE INDEX IF NOT EXISTS idx_training_run_project ON training_run(project_id, 
 CREATE TABLE IF NOT EXISTS model_share_event (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     model_id           TEXT NOT NULL,
-    action             TEXT NOT NULL, -- share|retract
+    action             TEXT NOT NULL, -- share|retract|gc
     reason             TEXT NOT NULL DEFAULT '',
     created_at         REAL NOT NULL
 );
@@ -612,6 +613,20 @@ def _migrate(conn: sqlite3.Connection) -> None:
         if name not in session_cols:
             try:
                 conn.execute(f"ALTER TABLE agent_session ADD COLUMN {name} {decl}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc):
+                    raise
+
+
+    # v9：项目级多类训练任务覆盖类别
+    if "training_run" in {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}:
+        training_cols = _table_columns(conn, "training_run")
+        if "classes_json" not in training_cols:
+            try:
+                conn.execute(
+                    "ALTER TABLE training_run ADD COLUMN classes_json TEXT NOT NULL DEFAULT '[]'"
+                )
             except sqlite3.OperationalError as exc:
                 if "duplicate column name" not in str(exc):
                     raise

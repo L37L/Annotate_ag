@@ -10,7 +10,6 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'reac
 
 import { api, errorText } from '../api/client'
 import type { ClassLabel, ImageRow, Project, Task } from '../api/types'
-import AddImagesDialog, { type AddImagesResult } from '../components/AddImagesDialog'
 import AgentPanel from '../components/AgentPanel'
 import WorkspaceSplitCanvas from '../components/Canvas/WorkspaceSplitCanvas'
 import ImportDialog from '../components/ImportDialog'
@@ -87,7 +86,6 @@ export default function WorkspacePage() {
 
   const [viewerUrl, setViewerUrl] = useState<string | null>(null)
   const [showImport, setShowImport] = useState(false)
-  const [showAddImages, setShowAddImages] = useState(false)
   const [addImagesNotice, setAddImagesNotice] = useState('')
   const [showGrid, setShowGrid] = useState(() =>
     readStoredBool('annotate.workspace.showGrid', true),
@@ -457,21 +455,24 @@ export default function WorkspacePage() {
     setShowImport(true)
   }
 
-  const openAddImages = async () => {
-    if (!(await saveBeforeDialog())) return
-    setShowAddImages(true)
-  }
-
-  const onImagesAdded = async (result: AddImagesResult) => {
-    setShowAddImages(false)
-    const added = result.added ?? result.indexed
-    setAddImagesNotice(
-      added > 0
-        ? `已添加 ${added} 张图片，项目共 ${result.total} 张。`
-        : `没有发现新图片，项目共 ${result.total} 张。`,
-    )
+  const onDatasetImported = async (result: any) => {
+    setShowImport(false)
+    const parts: string[] = []
+    if (result?.new_images > 0) parts.push(`新增 ${result.new_images} 张图片`)
+    if (result?.import) {
+      const stats = result.import.stats_json ?? result.import.stats ?? {}
+      const anns = stats.annotations ?? ''
+      parts.push(anns !== '' ? `导入 ${anns} 条标注` : '导入标签完成')
+    } else if (!parts.length) {
+      parts.push('没有新增图片或标签')
+    }
+    if (result?.total_images != null) parts.push(`项目共 ${result.total_images} 张`)
+    setAddImagesNotice(`导入数据完成：${parts.join('，')}。`)
     await loadProject()
     void loadImages(true)
+    if (!useEditor.getState().dirty) {
+      void useEditor.getState().reload()
+    }
   }
 
   const counts = project?.image_counts ?? {}
@@ -490,11 +491,8 @@ export default function WorkspacePage() {
           <button type="button" className="btn-ghost tiny" onClick={toggleGrid}>
             {showGrid ? '隐藏图库' : '显示图库'}
           </button>
-          <button type="button" className="btn-ghost" onClick={() => void openAddImages()}>
-            添加图片
-          </button>
           <button type="button" className="btn-ghost" onClick={() => void openImport()}>
-            导入标签
+            导入数据
           </button>
           <Link
             className="btn-primary"
@@ -517,23 +515,7 @@ export default function WorkspacePage() {
           classes={classes}
           initialPath={project?.root_dir ?? ''}
           onClose={() => setShowImport(false)}
-          onImported={async () => {
-            setShowImport(false)
-            await loadProject()
-            void loadImages(true)
-            if (!useEditor.getState().dirty) {
-              void useEditor.getState().reload()
-            }
-          }}
-        />
-      )}
-
-      {showAddImages && (
-        <AddImagesDialog
-          projectId={projectId}
-          projectRoot={project?.root_dir ?? ''}
-          onClose={() => setShowAddImages(false)}
-          onAdded={(result) => void onImagesAdded(result)}
+          onImported={(result) => void onDatasetImported(result)}
         />
       )}
 

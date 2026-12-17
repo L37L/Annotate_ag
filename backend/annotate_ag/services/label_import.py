@@ -1005,8 +1005,12 @@ def _check_limits(files: Sequence[Path]) -> None:
 
 def _parse(project_id: str, path: Path, fmt: str, *,
            materialize: bool,
-           classes_path: str | Path | None = None) -> tuple[ParseResult, _ImageMatcher]:
+           classes_path: str | Path | None = None,
+           extra_rows: Sequence[dict[str, Any]] | None = None) -> tuple[ParseResult, _ImageMatcher]:
     rows = repo.list_images(project_id, limit=1_000_000)
+    if extra_rows:
+        known_ids = {int(r["id"]) for r in rows}
+        rows = list(rows) + [r for r in extra_rows if int(r["id"]) not in known_ids]
     if not rows:
         raise ImportDataError("项目里还没有图片，请先索引图片文件夹")
     matcher = _ImageMatcher(rows)
@@ -1052,7 +1056,8 @@ def _exif_warnings(result: ParseResult, limit: int = 50) -> list[str]:
 
 
 def preview(project_id: str, path: str | Path, fmt: str = "auto",
-            classes_path: str | Path | None = None) -> dict[str, Any]:
+            classes_path: str | Path | None = None,
+            extra_rows: Sequence[dict[str, Any]] | None = None) -> dict[str, Any]:
     project = repo.get_project(project_id)
     if project is None:
         raise ImportDataError(f"项目不存在：{project_id}")
@@ -1063,6 +1068,7 @@ def preview(project_id: str, path: str | Path, fmt: str = "auto",
     base = "coco" if actual == "coco" else "yolo"
     result, _ = _parse(
         project_id, p, base, materialize=False, classes_path=classes_path,
+        extra_rows=extra_rows,
     )
     classes = repo.list_classes(project_id)
     history = _history_class_suggestions(project_id, list(result.classes))

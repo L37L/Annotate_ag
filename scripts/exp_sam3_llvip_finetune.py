@@ -269,6 +269,46 @@ def load_gt(split_info: dict[str, Any]) -> dict[int, np.ndarray]:
     }
 
 
+def load_gt_by_class(split_info: dict[str, Any],
+                     class_specs: list[dict[str, str]]) -> dict[str, dict[int, np.ndarray]]:
+    """按类别读取 COCO GT，返回 class_name -> {coco_image_id -> boxes}。"""
+    coco = json.loads(Path(split_info["ann_file"]).read_text(encoding="utf-8"))
+    prompt_to_class = {str(c["prompt"]).strip().lower(): c["name"] for c in class_specs}
+    class_to_cat: dict[str, int] = {}
+    for cat in coco.get("categories", []):
+        cname = str(cat.get("class_name") or "").strip()
+        cid = int(cat["id"])
+        matched = None
+        for c in class_specs:
+            if cname and c["name"] == cname:
+                matched = c["name"]
+                break
+        if matched is None:
+            matched = prompt_to_class.get(str(cat.get("name") or "").strip().lower())
+        if matched is not None:
+            class_to_cat[matched] = cid
+    out: dict[str, dict[int, np.ndarray]] = {}
+    img_ids = [int(im["id"]) for im in coco.get("images", [])]
+    for c in class_specs:
+        name = c["name"]
+        cat_id = class_to_cat.get(name)
+        by_img: dict[int, list[list[float]]] = {iid: [] for iid in img_ids}
+        if cat_id is not None:
+            for ann in coco.get("annotations", []):
+                if int(ann.get("category_id", -1)) != cat_id:
+                    continue
+                iid = int(ann["image_id"])
+                if iid not in by_img:
+                    continue
+                x, y, w, h = ann["bbox"]
+                by_img[iid].append([x, y, x + w, y + h])
+        out[name] = {
+            iid: np.asarray(boxes, dtype=np.float32).reshape(-1, 4)
+            for iid, boxes in by_img.items()
+        }
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # 训练：冻结 backbone + 缓存特征
 # --------------------------------------------------------------------------- #
@@ -356,6 +396,24 @@ def build_loss():
     )
 
 
+def manifest_classes(manifest: dict[str, Any]) -> list[dict[str, str]]:
+    """读取 manifest 的类别/提示词；旧单类 manifest 回退到全局 PROMPT。"""
+    out = []
+    for item in manifest.get("classes") or []:
+        if isinstance(item, dict):
+            name = str(item.get("name") or item.get("class_name") or "")
+            prompt = str(item.get("prompt") or manifest.get("prompt") or name)
+            if name:
+                out.append({"name": name, "prompt": prompt})
+    if not out:
+        pmap = manifest.get("prompt_map") or {}
+        for name, prompt in pmap.items():
+            out.append({"name": str(name), "prompt": str(prompt)})
+    if not out:
+        out.append({"name": "default", "prompt": str(manifest.get("prompt") or PROMPT)})
+    return out
+
+
 def precompute_train_records(work: Path, manifest: dict[str, Any], model, device: str, limit: int | None = None):
     torch = torch_modules()
     from sam3.model.geometry_encoders import Prompt  # noqa: F401
@@ -379,12 +437,19 @@ def precompute_train_records(work: Path, manifest: dict[str, Any], model, device
     )
     model.eval()
     dev = torch.device(device)
-    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        text_out = {
-            k: v.detach()
-            for k, v in model.backbone.forward_text([PROMPT], device=dev).items()
-            if torch.is_tensor(v)
-        }
+    text_cache: dict[tuple[str, ...], dict[str, Any]] = {}
+
+    def encode_texts(texts) -> dict[str, Any]:
+        key = tuple(str(t) for t in texts)
+        if key not in text_cache:
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                text_cache[key] = {
+                    k: v.detach()
+                    for k, v in model.backbone.forward_text(list(key), device=dev).items()
+                    if torch.is_tensor(v)
+                }
+        return text_cache[key]
+
     records = []
     t0 = time.time()
     n = len(ds)
@@ -402,13 +467,14 @@ def precompute_train_records(work: Path, manifest: dict[str, Any], model, device
         find_input = b.find_inputs[0]
         find_target = b.find_targets[0]
         target = model.back_convert(find_target)
-        records.append((find_input, find_target, target, feat))
+        text_out_i = encode_texts(b.find_text_batch)
+        records.append((find_input, find_target, target, feat, text_out_i))
         if (i + 1) % 50 == 0 or i + 1 == n:
             print(
                 f"[precompute] {i + 1}/{n}  {time.time() - t0:.1f}s",
                 flush=True,
             )
-    return records, text_out, time.time() - t0
+    return records, text_cache, time.time() - t0
 
 
 def make_optimizer(model, lr: float, wd: float):
@@ -740,7 +806,7 @@ def train(args, work: Path) -> None:
     )
 
     torch.cuda.reset_peak_memory_stats()
-    records, text_out, precompute_s = precompute_train_records(
+    records, text_cache, precompute_s = precompute_train_records(
         work, manifest, model, device, limit=args.limit_train
     )
     peak_precompute_gb = torch.cuda.max_memory_allocated() / 1e9
@@ -764,15 +830,26 @@ def train(args, work: Path) -> None:
         flush=True,
     )
 
-    # val 数据一次预处理进内存（GPU），每个 epoch 复用来选最优 epoch
+    # val 数据一次预处理进内存（GPU），每个 epoch 按类别复用来选最优 epoch
     torch.backends.cudnn.benchmark = True
+    class_specs = manifest_classes(manifest)
+    prompt_map = {c["name"]: c["prompt"] for c in class_specs}
     val_split = manifest["splits"]["val"]
     val_transform = make_eval_transform(torch)
-    val_gt = load_gt(val_split)
+    val_gt_by_class = load_gt_by_class(val_split, class_specs)
     val_names = list(val_split["images"])
     if args.val_limit is not None:
         val_names = val_names[: args.val_limit]
-        val_gt = {i: val_gt[i] for i in range(len(val_names))}
+        val_gt_by_class = {
+            name: {i: gt.get(i, np.zeros((0, 4), np.float32)) for i in range(len(val_names))}
+            for name, gt in val_gt_by_class.items()
+        }
+    else:
+        # 推理输出用 0..len(val_names)-1 的本地下标，这里补齐/对齐
+        val_gt_by_class = {
+            name: {i: gt.get(i, np.zeros((0, 4), np.float32)) for i in range(len(val_names))}
+            for name, gt in val_gt_by_class.items()
+        }
     val_img_dir = Path(val_split["img_dir"])
     val_tensors = []
     val_sizes = []
@@ -784,7 +861,18 @@ def train(args, work: Path) -> None:
     dev = torch.device(device)
     find_stage = make_find_stage(device, torch)
 
-    def val_predictions():
+    def encode_text(text: str) -> dict[str, Any]:
+        key = (str(text),)
+        if key not in text_cache:
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                text_cache[key] = {
+                    k: v.detach()
+                    for k, v in model.backbone.forward_text(list(key), device=dev).items()
+                    if torch.is_tensor(v)
+                }
+        return text_cache[key]
+
+    def val_predictions(text_out_cur: dict[str, Any]):
         model.eval()
         out_preds: dict[int, list[tuple[np.ndarray, float]]] = {}
         with torch.inference_mode():
@@ -793,7 +881,7 @@ def train(args, work: Path) -> None:
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     bo = model.backbone.forward_image(x_gpu)
                     backbone_out = dict(bo)
-                    backbone_out.update(text_out)
+                    backbone_out.update(text_out_cur)
                     out = model.forward_grounding(
                         backbone_out=backbone_out,
                         find_input=find_stage,
@@ -813,10 +901,37 @@ def train(args, work: Path) -> None:
 
     def measure_val():
         t0 = time.time()
-        preds = val_predictions()
-        m = summarize_predictions(preds, val_gt)
-        m["elapsed_s"] = round(time.time() - t0, 2)
-        return m
+        per_class: dict[str, Any] = {}
+        thr_values = [f"{thr:.2f}" for thr in THRESHOLDS]
+        thr_rows: dict[str, dict[str, float]] = {k: {"recall": 0.0, "precision": 0.0, "f1": 0.0}
+                                                for k in thr_values}
+        for c in class_specs:
+            cname = c["name"]
+            text_cur = encode_text(c["prompt"])
+            preds = val_predictions(text_cur)
+            gt_cur = val_gt_by_class.get(cname, {})
+            m = summarize_predictions(preds, gt_cur)
+            per_class[cname] = m
+            for k in thr_values:
+                row = m.get("thresholds", {}).get(k, {})
+                thr_rows[k]["recall"] += float(row.get("recall", 0.0))
+                thr_rows[k]["precision"] += float(row.get("precision", 0.0))
+                thr_rows[k]["f1"] += float(row.get("f1", 0.0))
+        nc = max(1, len(class_specs))
+        for k in thr_values:
+            for f in ("recall", "precision", "f1"):
+                thr_rows[k][f] = round(thr_rows[k][f] / nc, 4)
+        ap50 = float(np.mean([m["ap50"] for m in per_class.values()])) if per_class else 0.0
+        return {
+            "ap50": round(ap50, 4),
+            "best_f1": round(max((v["f1"] for v in thr_rows.values()), default=0.0), 4),
+            "best_threshold": 0.35,
+            "default_f1": round(thr_rows.get("0.35", {}).get("f1", 0.0), 4),
+            "thresholds": thr_rows,
+            "per_class": per_class,
+            "macro_ap50": round(ap50, 4),
+            "elapsed_s": round(time.time() - t0, 2),
+        }
 
     model.train()
     model.backbone.eval()
@@ -839,7 +954,7 @@ def train(args, work: Path) -> None:
         step_times = []
         for i, idx in enumerate(order):
             tstep = time.time()
-            find_input, find_target, target, feat = records[idx]
+            find_input, find_target, target, feat, text_out_i = records[idx]
             opt.zero_grad(set_to_none=True)
             exact_epoch = epoch + i / n
             where = exact_epoch / args.epochs
@@ -854,7 +969,7 @@ def train(args, work: Path) -> None:
                     "backbone_fpn": [feat[0]],
                     "vision_pos_enc": [feat[1]],
                 }
-                backbone_out.update(text_out)
+                backbone_out.update(text_out_i)
                 gp = Prompt(
                     box_embeddings=find_input.input_boxes,
                     box_mask=find_input.input_boxes_mask,
@@ -921,7 +1036,9 @@ def train(args, work: Path) -> None:
                 "train_loss": mean_loss,
                 "trainable_params": trainable_params,
                 "frozen_params": frozen_params,
-                "prompt": PROMPT,
+                "prompt": class_specs[0]["prompt"] if len(class_specs) == 1 else "",
+                "prompt_map": prompt_map,
+                "classes": [c["name"] for c in class_specs],
                 "resolution": RESOLUTION,
                 "seed": SEED,
             }
@@ -950,7 +1067,9 @@ def train(args, work: Path) -> None:
                 "val_ap50": ap50,
                 "val_f1_035": f1_35,
                 "train_loss": mean_loss,
-                "prompt": PROMPT,
+                "prompt": class_specs[0]["prompt"] if len(class_specs) == 1 else "",
+                "prompt_map": prompt_map,
+                "classes": [c["name"] for c in class_specs],
                 "resolution": RESOLUTION,
                 "seed": SEED,
             },
@@ -970,7 +1089,7 @@ def train(args, work: Path) -> None:
             model,
             trainable_names,
             ckpt_dir / "last.pt",
-            {"epoch": epoch_stats[-1]["epoch"], "prompt": PROMPT, "resolution": RESOLUTION},
+            {"epoch": epoch_stats[-1]["epoch"], "prompt_map": prompt_map, "resolution": RESOLUTION},
         )
     result = {
         "device": torch.cuda.get_device_name(torch.device(device)),
@@ -984,7 +1103,9 @@ def train(args, work: Path) -> None:
             "cooldown_steps": args.cooldown,
             "timescale": args.timescale,
             "amp_dtype": "bfloat16",
-            "prompt": PROMPT,
+            "prompt": class_specs[0]["prompt"] if len(class_specs) == 1 else "",
+            "prompt_map": prompt_map,
+            "classes": [c["name"] for c in class_specs],
             "resolution": RESOLUTION,
             "frozen": "backbone.vision_backbone + backbone.language_backbone",
             "trainable_modules": "transformer encoder/decoder + geometry_encoder + dot_prod_scoring",
@@ -1024,6 +1145,7 @@ def train(args, work: Path) -> None:
         },
         "best_epoch": best_epoch,
         "best_val_ap50": best_ap50,
+        "val_per_class": val_m.get("per_class", {}) if epoch_stats else {},
         "epochs": epoch_stats,
     }
     out = work / "train_result.json"

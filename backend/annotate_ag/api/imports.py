@@ -8,6 +8,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from ..services import dataset_import
 from ..services import import_store
 from ..services import label_import
 from ..services import repository as repo
@@ -119,4 +120,57 @@ def delete_import(project_id: str, import_id: str) -> dict:
     try:
         return label_import.delete_import(project_id, import_id)
     except Exception as exc:  # noqa: BLE001
+        raise _http_error(exc) from exc
+
+
+# --------------------------------------------------------------------------- #
+# 统一「导入数据」：新图索引 + 标注导入一次完成
+# --------------------------------------------------------------------------- #
+
+@router.post("/projects/{project_id}/dataset-import/preview")
+def preview_dataset_import(project_id: str, body: PreviewIn) -> dict:
+    if repo.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    try:
+        return dataset_import.preview(
+            project_id, body.path, body.format, classes_path=body.classes_path,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("统一导入预览失败: %s", exc)
+        raise _http_error(exc) from exc
+
+
+@router.post("/projects/{project_id}/dataset-import/run")
+def run_dataset_import(project_id: str, body: ImportIn) -> dict:
+    if repo.get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    try:
+        result = dataset_import.run(
+            project_id, body.path, fmt=body.format,
+            class_map=body.class_map,
+            replace_existing=bool(body.replace_existing),
+            name=body.name,
+            classes_path=body.classes_path,
+            source_names=body.source_names,
+        )
+        if result.get("import"):
+            try:
+                from ..services import model_router
+
+                model_router.maybe_enqueue_on_labels(project_id)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                from ..services import model_training
+
+                model_training.maybe_enqueue_on_labels(project_id)
+            except Exception:  # noqa: BLE001
+                pass
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("统一导入失败: %s", exc)
         raise _http_error(exc) from exc

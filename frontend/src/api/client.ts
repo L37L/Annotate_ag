@@ -262,6 +262,8 @@ export const api = {
     request<any>(`/api/projects/${id}/model-binding`, { method: 'POST', body: JSON.stringify({ model_id, class_name, reason }) }),
   rollbackModel: (id: string, class_name = '*', reason = 'manual rollback') =>
     request<any>(`/api/projects/${id}/model-rollback`, { method: 'POST', body: JSON.stringify({ class_name, reason }) }),
+  selectModel: (id: string, model_id: string, reason = '手动选择模型') =>
+    request<any>(`/api/projects/${id}/model-select`, { method: 'POST', body: JSON.stringify({ model_id, reason }) }),
   triggerTraining: (id: string, class_name?: string) =>
     request<any>(`/api/projects/${id}/training-runs`, { method: 'POST', body: JSON.stringify({ class_name, trigger: 'manual' }) }),
   listTrainingRuns: (id: string) => request<any>(`/api/projects/${id}/training-runs`),
@@ -506,6 +508,30 @@ export const api = {
     ),
 
   // ---------------- 导入已有标签 ----------------
+  previewDatasetImport: (
+    projectId: string,
+    body: { path: string; format: string; classes_path?: string },
+  ) => post<ImportPreview>(`/api/projects/${projectId}/dataset-import/preview`, body),
+  runDatasetImport: (
+    projectId: string,
+    body: {
+      path: string
+      format: string
+      class_map: Record<string, unknown>
+      source_names?: Record<string, string>
+      replace_existing?: boolean
+      name?: string
+      classes_path?: string
+    },
+  ) => post<{
+    mode: string
+    indexed: number
+    new_images: number
+    total_images: number
+    source_alias: string | null
+    dataset_images: number
+    import: ImportBatch | null
+  }>(`/api/projects/${projectId}/dataset-import/run`, body),
   previewImport: (
     projectId: string,
     body: { path: string; format: string; classes_path?: string },
