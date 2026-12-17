@@ -943,7 +943,19 @@ class JobPuller(threading.Thread):
         class_params: dict[str, dict[str, float]] = {}
         t0 = time.time()
 
+        requested_model = (task_spec.model_id or getattr(method, "model_id", "") or "").strip()
+        actual_model = getattr(adapter, "active_model_id", "sam3")
         with self.runtime.inference(), self.runtime.oom_guard():
+            switch = getattr(adapter, "switch_model", None)
+            if callable(switch):
+                try:
+                    actual_model = switch(requested_model)
+                except Exception as exc:  # noqa: BLE001 - 加载失败回退基座，不中断任务
+                    logger.warning("模型 %s 加载失败，回退基座: %s", requested_model or "base", exc)
+                    try:
+                        actual_model = switch("")
+                    except Exception:  # noqa: BLE001
+                        actual_model = getattr(adapter, "active_model_id", "sam3")
             for cls, prompt, variants in plans:
                 if not prompt:
                     raise ValueError(f"类别 {cls.name!r} 没有可用的提示词")
@@ -1026,6 +1038,7 @@ class JobPuller(threading.Thread):
             "decode_cached": bool(decode_info.get("decode_cached", False)),
             "decode_prefetched": bool(decode_info.get("decode_prefetched", False)),
             "decode_wait_s": float(decode_info.get("decode_wait_s", 0.0)),
+            "model_id": actual_model,
         }
 
     def _serialize_raw(self, raw: dict[str, Any]) -> dict[str, Any]:
@@ -1105,6 +1118,7 @@ class JobPuller(threading.Thread):
             "masks": all_rles,
             "presence": raw.get("presence"),
             "class_presence": raw.get("class_presence") or {},
+            "model_id": raw.get("model_id", ""),
             "timings": times,
         }
 

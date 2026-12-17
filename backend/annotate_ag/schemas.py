@@ -146,6 +146,8 @@ class MethodSpec(BaseModel):
     # fast: 只用整图推理；standard: 按 tiling 设置执行；precise: 额外对每个检出
     # 做「裁剪放大再分割」，用更多像素换更贴合的边缘（更慢）。
     precision: Literal["fast", "standard", "precise"] = "standard"
+    # 可选模型版本；留空时由任务解析项目/类别绑定，再回退基座
+    model_id: str = ""
 
 
 class ExemplarSpec(BaseModel):
@@ -211,6 +213,9 @@ class TaskSpec(BaseModel):
     granularity: Literal["bbox", "mask+polygon"] = "mask+polygon"
     verification: VerificationSpec = Field(default_factory=VerificationSpec)
     export: ExportSpec | None = None
+    # 实际使用的模型版本（由创建任务时解析绑定写入）；旧路径为空=基座
+    model_id: str = ""
+    threshold_source: str = ""
 
     # 执行前必须由人确认的点（前端渲染成待确认项）
     needs_confirmation: list[str] = Field(default_factory=list)

@@ -14,7 +14,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import db
-from .api import activity
+from .api import activity, models
 from .api.http import SelectiveGZipMiddleware
 from .config import apply_runtime_env, get_config
 
@@ -29,6 +29,18 @@ async def lifespan(app: FastAPI):
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     apply_runtime_env(cfg)
     db.init_db()
+    try:
+        from .services import model_registry as mr
+
+        mr.ensure_base(cfg)
+        if mr.model_memory_enabled(cfg):
+            logger.info("模型记忆已启用：registry_root=%s（仅基座，自动路由关闭）",
+                        mr.registry_root_from_config(cfg))
+            from .services import model_router
+
+            model_router.resume_pending()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("模型注册表初始化失败：%s", exc)
     logger.info("Annotate_ag API 启动：data_root=%s", cfg.data_root)
     logger.info("路径白名单：%s", ", ".join(str(r) for r in cfg.allowed_roots))
     host = str(cfg.get("app.host", "127.0.0.1"))
@@ -150,6 +162,7 @@ def create_app() -> FastAPI:
     app.include_router(imports.router, prefix="/api", tags=["imports"])
     app.include_router(comparisons.router, prefix="/api", tags=["comparisons"])
     app.include_router(agent.router, prefix="/api", tags=["agent"])
+    app.include_router(models.router, prefix="/api", tags=["models"])
     # worker 的回传接口不挂 /api 前缀，便于在日志里区分内外部流量
     app.include_router(internal.router, prefix="/internal", tags=["internal"])
     app.include_router(ws.router, tags=["ws"])

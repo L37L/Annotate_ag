@@ -600,6 +600,19 @@ VOC、LabelMe、split，并回读校验类别、坐标、mask、负样本和软�
   `verify_report.json`。
 - 现有回归/单元测试不受影响；阶段 0 不新增生产测试用例。
 
+阶段 1（2026-12-17）：新增模型注册表/绑定/回滚契约测试
+`tests/test_model_registry.py` 和 GPU 切换测试 `scripts/exp_model_memory_stage1.py`；
+REST 模型接口只做列表/手动绑定/回滚/历史，无前端页面，不自动路由。
+
+阶段 2（2026-12-17）：影子路由只有只读 REST 与后台记录，绑定修改次数必须为 0；
+测试覆盖类别过滤/域打分/probe 决策（monkeypatch 视觉与 probe）以及 worker
+`/probe` 真实模型调用；离线路由实验脚本 `exp_model_memory_router_test.py`
+在 44 个阶段 0 项目上完成（probe 闸门 test 有害采用 0、有益采用 11）。
+
+阶段 3（2026-12-17）：自动绑定/阈值校准/开关/手动覆盖测试 + 隔离 API+worker
+端到端（40 张已复核标签自动绑定 M1、阈值 0.65、source=auto）通过；前端项目页
+模型卡片和项目列表全局开关通过 `tsc --noEmit`。
+
 ---
 
 ## 4. 回归清单

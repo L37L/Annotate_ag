@@ -1092,6 +1092,7 @@ def create_task(project_id: str, spec: dict, name: str = "",
     db.insert("task", {
         "id": tid, "project_id": project_id, "name": name,
         "spec_json": json.dumps(spec, ensure_ascii=False),
+        "model_id": str(spec.get("model_id") or ""),
         "state": "pending", "total": len(ids), "created_at": ts,
         "comparison_id": comparison_id,
     })
@@ -1435,10 +1436,10 @@ def claim_job(worker_id: str, lease_seconds: int = 900,
                    JOIN task t ON t.id = j.task_id
                   WHERE j.state = 'queued' AND t.state IN ('pending', 'running')
                     AND (? <= 0 OR j.attempts < ?)
-                  -- 按图片优先：同一张图在不同任务里的 job 连续被认领，
-                  -- 后一个 job 可以直接命中前一个 job 留下的 backbone 编码。
-                  -- 单任务时 image_id 顺序与原来的 job.id 顺序一致，行为不变。
-                  ORDER BY j.image_id, j.id
+                  -- 先按 model_id 分组，尽量减少 worker 的权重切换；同组内
+                  -- 再按图片优先，让后一个 job 命中前一个 job 的 backbone 编码。
+                  -- 旧路径/仅基座时 model_id 相同，顺序与原来一致。
+                  ORDER BY t.model_id, j.image_id, j.id
                   LIMIT 1
              )
             RETURNING id, task_id, image_id, payload_json, attempts

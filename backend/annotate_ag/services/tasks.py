@@ -129,6 +129,34 @@ def create_annotation_task(
         for c in spec.classes:
             repo.find_or_create_class(project_id, name=c.name, name_en=c.name_en)
 
+    # 模型记忆阶段 1：解析 model_id（显式 > 项目/类别绑定 > 基座）并绑定阈值。
+    # 只解析版本，不做自动路由；加载失败时 worker 会自动回退基座。
+    try:
+        from . import model_registry as mr
+
+        if mr.model_memory_enabled():
+            explicit = (spec.model_id or getattr(spec.method, "model_id", "") or "").strip()
+            if explicit:
+                mr.load_manifest(mr.registry_root_from_config(), explicit)
+                spec.model_id = explicit
+            else:
+                cls_names = [c.name for c in spec.classes] or ["*"]
+                by_cls = mr.bindings_for_task(project_id, cls_names)
+                chosen = set(by_cls.values())
+                spec.model_id = chosen.pop() if len(chosen) == 1 else mr.BASE_MODEL_ID
+            if spec.model_id and spec.model_id != mr.BASE_MODEL_ID:
+                binding = mr.get_binding(project_id, spec.classes[0].name) or mr.get_binding(project_id, "*")
+                if binding and binding.get("model_id") == spec.model_id:
+                    spec.method.confidence = float(binding["threshold"])
+                    spec.threshold_source = "binding"
+            elif spec.model_id == mr.BASE_MODEL_ID:
+                spec.threshold_source = spec.threshold_source or "default"
+    except TaskError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 绑定/注册表异常不阻塞建任务，回退基座
+        logger.warning("解析任务模型版本失败，回退基座: %s", exc)
+        spec.model_id = ""
+
     # 任务名里直接写清「全量 / 小批量」，避免前端把全量任务也标成小批量。
     # 判定看实际处理的图片数，而不是是否写了 limit：limit 可能恰好等于总数。
     project_total = repo.count_images(project_id)

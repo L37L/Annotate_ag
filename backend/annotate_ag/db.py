@@ -24,7 +24,7 @@ from typing import Any
 
 from .config import get_config
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 7
 
 # --------------------------------------------------------------------------- #
 # 表结构
@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS task (
     stats_json    TEXT NOT NULL DEFAULT '{}',
     error         TEXT DEFAULT '',
     comparison_id TEXT,                         -- v2：对比任务才有值
+    model_id      TEXT NOT NULL DEFAULT '',     -- v5：调度分组用（空=基座旧路径）
     created_at    REAL NOT NULL,
     started_at    REAL,
     finished_at   REAL
@@ -332,6 +333,116 @@ CREATE TABLE IF NOT EXISTS feature_cache (
     created_at    REAL NOT NULL,
     UNIQUE (sha1, resolution)
 );
+
+-- 模型记忆（阶段 1）：不可变 artifact + 项目/类别绑定 + 审计历史
+CREATE TABLE IF NOT EXISTS model_artifact (
+    model_id             TEXT PRIMARY KEY,
+    base_model           TEXT NOT NULL DEFAULT 'sam3',
+    base_sha256          TEXT NOT NULL DEFAULT '',
+    artifact_type        TEXT NOT NULL DEFAULT 'delta',  -- base|delta
+    delta_path           TEXT DEFAULT '',
+    delta_sha256         TEXT DEFAULT '',
+    delta_bytes          INTEGER NOT NULL DEFAULT 0,
+    trainable_params     INTEGER NOT NULL DEFAULT 0,
+    classes_json         TEXT NOT NULL DEFAULT '[]',
+    prompt_map_json      TEXT NOT NULL DEFAULT '{}',
+    domain_tags_json     TEXT NOT NULL DEFAULT '[]',
+    calibrated_thresholds_json TEXT NOT NULL DEFAULT '{}',
+    metrics_json         TEXT NOT NULL DEFAULT '{}',
+    status               TEXT NOT NULL DEFAULT 'adopted',
+    scope                TEXT NOT NULL DEFAULT 'project',
+    source_json          TEXT NOT NULL DEFAULT '{}',
+    manifest_json        TEXT NOT NULL DEFAULT '{}',
+    created_at           REAL NOT NULL,
+    updated_at           REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_model_binding (
+    project_id         TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    class_name         TEXT NOT NULL DEFAULT '*',
+    model_id           TEXT NOT NULL,
+    threshold          REAL NOT NULL DEFAULT 0.35,
+    source             TEXT NOT NULL DEFAULT 'provisional',
+    reason             TEXT NOT NULL DEFAULT '',
+    evaluated_at       REAL,
+    fallback_model_id  TEXT,
+    updated_at         REAL NOT NULL,
+    PRIMARY KEY (project_id, class_name)
+);
+CREATE TABLE IF NOT EXISTS model_binding_history (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id         TEXT NOT NULL,
+    class_name         TEXT NOT NULL DEFAULT '*',
+    from_model_id      TEXT,
+    to_model_id        TEXT NOT NULL,
+    from_threshold     REAL,
+    to_threshold       REAL,
+    source             TEXT NOT NULL DEFAULT 'manual',
+    reason             TEXT NOT NULL DEFAULT '',
+    created_at         REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_binding_history_project
+    ON model_binding_history(project_id, created_at);
+CREATE TABLE IF NOT EXISTS model_eval_run (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    model_id           TEXT NOT NULL,
+    project_id         TEXT NOT NULL,
+    class_name         TEXT NOT NULL DEFAULT '',
+    probe_ids_json     TEXT NOT NULL DEFAULT '[]',
+    ap50               REAL,
+    f1                 REAL,
+    threshold          REAL,
+    passed             INTEGER NOT NULL DEFAULT 0,
+    details_json       TEXT NOT NULL DEFAULT '{}',
+    created_at         REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_usage_stat (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id         TEXT NOT NULL,
+    class_name         TEXT NOT NULL DEFAULT '',
+    model_id           TEXT NOT NULL,
+    metric             TEXT NOT NULL,
+    value              REAL NOT NULL DEFAULT 0,
+    sample_count       INTEGER NOT NULL DEFAULT 0,
+    updated_at         REAL NOT NULL
+);
+
+-- 阶段 2：影子路由（只记录推荐，不改绑定）
+CREATE TABLE IF NOT EXISTS routing_run (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id         TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    trigger            TEXT NOT NULL DEFAULT 'manual',
+    state              TEXT NOT NULL DEFAULT 'queued', -- queued|running|done|failed
+    stage              TEXT NOT NULL DEFAULT '',
+    result_json        TEXT NOT NULL DEFAULT '{}',
+    error              TEXT NOT NULL DEFAULT '',
+    created_at         REAL NOT NULL,
+    started_at         REAL,
+    finished_at        REAL
+);
+CREATE INDEX IF NOT EXISTS idx_routing_run_project ON routing_run(project_id, id DESC);
+CREATE TABLE IF NOT EXISTS routing_candidate (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id             INTEGER NOT NULL REFERENCES routing_run(id) ON DELETE CASCADE,
+    model_id           TEXT NOT NULL,
+    class_ok           INTEGER NOT NULL DEFAULT 0,
+    embedding_score    REAL,
+    margin             REAL,
+    top1_rate          REAL,
+    semantic_pass      INTEGER NOT NULL DEFAULT 0,
+    probe_ap50         REAL,
+    probe_f1           REAL,
+    probe_threshold    REAL,
+    decision           TEXT NOT NULL DEFAULT 'insufficient_evidence',
+    reason             TEXT NOT NULL DEFAULT '',
+    details_json       TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_routing_candidate_run ON routing_candidate(run_id);
+-- 阶段 3：全局自动路由运行期开关（key/value）
+CREATE TABLE IF NOT EXISTS model_memory_setting (
+    key            TEXT PRIMARY KEY,
+    value_json     TEXT NOT NULL DEFAULT 'null',
+    updated_at     REAL NOT NULL
+);
 """
 
 
@@ -446,6 +557,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "comparison_id" not in task_cols:
         try:
             conn.execute("ALTER TABLE task ADD COLUMN comparison_id TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc):
+                raise
+    if "model_id" not in task_cols:
+        try:
+            conn.execute("ALTER TABLE task ADD COLUMN model_id TEXT NOT NULL DEFAULT ''")
         except sqlite3.OperationalError as exc:
             if "duplicate column name" not in str(exc):
                 raise

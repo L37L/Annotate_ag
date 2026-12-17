@@ -73,7 +73,7 @@ def run_import(project_id: str, body: ImportIn) -> dict:
     if repo.get_project(project_id) is None:
         raise HTTPException(status_code=404, detail="项目不存在")
     try:
-        return label_import.run_import(
+        result = label_import.run_import(
             project_id, body.path, fmt=body.format,
             class_map=body.class_map,
             replace_existing=bool(body.replace_existing),
@@ -81,6 +81,13 @@ def run_import(project_id: str, body: ImportIn) -> dict:
             classes_path=body.classes_path,
             source_names=body.source_names,
         )
+        try:
+            from ..services import model_router
+
+            model_router.maybe_enqueue_on_labels(project_id)
+        except Exception:  # noqa: BLE001
+            pass
+        return result
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001

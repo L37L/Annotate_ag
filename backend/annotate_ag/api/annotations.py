@@ -176,6 +176,12 @@ def replace_annotations(image_id: int, body: ReplaceIn) -> dict:
 
         # 只有真的改动了标注，才把这张图的待复核项标为已修正
         repo.resolve_pending_reviews(image_id)
+        try:
+            from ..services import model_router
+
+            model_router.maybe_enqueue_on_labels(img["project_id"])
+        except Exception:  # noqa: BLE001 - 不阻塞标注保存
+            pass
 
         return {
             "ok": True, "count": n, "unchanged": False,

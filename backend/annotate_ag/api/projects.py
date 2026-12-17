@@ -296,6 +296,14 @@ def create_project(body: ProjectIn) -> dict:
         )
     repo.normalize_class_colors(project["id"])
 
+    # 模型记忆阶段 1：立即绑定基座（provisional），不阻塞建项目
+    try:
+        from ..services import model_registry as mr
+
+        mr.ensure_default_binding(project["id"])
+    except Exception as exc:  # noqa: BLE001 - 注册表异常不影响建项目
+        logger.warning("写入默认基座绑定失败：%s", exc)
+
     # 建项目时若给了目录，顺手索引一次
     indexed: int | None = None
     index_error = ""
@@ -309,6 +317,14 @@ def create_project(body: ProjectIn) -> dict:
         except Exception as exc:  # noqa: BLE001
             logger.warning("建项目后索引失败：%s", exc)
             index_error = str(exc)
+
+    # 阶段 2 影子路由：索引完成后异步计算推荐，只记录不改绑定
+    try:
+        from ..services import model_router
+
+        model_router.enqueue_async(project["id"], trigger="create_project")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("投递影子路由失败：%s", exc)
 
     # 返回和 GET /projects/{id} 一致的结构，前端不必再请求一次
     result = repo.get_project(project["id"])

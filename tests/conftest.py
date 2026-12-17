@@ -59,6 +59,8 @@ class _TestConfig:
             ],
             "indexing.ignore_dirs": [],
             "indexing.workers": 1,
+            # 单测默认关闭模型记忆，避免每个用例都去哈希 3.45GB 基座权重
+            "model_memory.enabled": False,
         }
         return values.get(key, default)
 

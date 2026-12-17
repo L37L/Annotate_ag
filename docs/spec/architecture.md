@@ -456,7 +456,20 @@ run（每步改动前后）
 - P1~P8 文件 manifest 虚拟项目及 router-dev/test 划分；
 - oracle 矩阵：复用 `exp_sam3_llvip_finetune` 的 bbox-only 推理/NMS/AP50，
   predictions 与 GT 落盘，`replay` 可无 GPU 重算；
-- 训练/评测只通过实验脚本入口调用，生产兼容性检查留到阶段 1。
+- 训练/评测只通过实验脚本入口调用。
+
+阶段 1 已接入模型生命周期：`services/model_registry.py` 管不可变 manifest、
+safetensors delta 与绑定/回滚；项目默认绑定 `base-sam3`，任务 spec 解析后带
+`model_id`，worker 用单基座 + 单激活 delta 热切换并在标注中记录实际模型版本。
+自动路由/训练/回滚开关仍为 false，输出默认与基座一致。
+
+阶段 2 增加影子路由（`services/model_router.py` + `routing_run/routing_candidate`）：
+建项目后后台算类别过滤、embedding 域分数和 worker `/probe` 实测，只把推荐、
+理由和指标写入 DB，通过只读 REST 查询；前端暂不展示。
+
+阶段 3 启用有限自动绑定：校准/验收集分开、至少 40 张已复核标签，probe 闸门
+通过才自动切换 adopted 非 provisional 模型并原子写入校准阈值；有全局/项目
+开关（关闭只停自动变更，保留当前模型），项目页展示模型状态并可手动覆盖。
 
 ---
 

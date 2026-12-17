@@ -62,6 +62,7 @@ class ResultIn(BaseModel):
     presence: float | None = None
     class_presence: dict[str, float] = Field(default_factory=dict)
     timings: dict[str, Any] = Field(default_factory=dict)
+    model_id: str = ""
     error: str = ""
 
 
@@ -247,7 +248,7 @@ def submit_result(body: ResultIn) -> dict:
                 "score": float(det.get("score", 0.0)),
                 "clip_score": float(det.get("clip_score", 0.0)),
                 "source": "auto",
-                "model": "sam3",
+                "model": body.model_id or spec.model_id or "sam3",
                 "prompt": str(det.get("label", "")),
             })
             class_counts[cname] = class_counts.get(cname, 0) + 1

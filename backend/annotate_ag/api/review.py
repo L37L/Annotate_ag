@@ -121,6 +121,13 @@ def resolve_review(review_id: int, body: ResolveIn) -> dict:
 
     image = repo.get_image(image_id)
     counts = repo.review_counts(image["project_id"]) if image else {}
+    if image:
+        try:
+            from ..services import model_router
+
+            model_router.maybe_enqueue_on_labels(image["project_id"])
+        except Exception:  # noqa: BLE001
+            pass
     return {
         "ok": True,
         "state": body.state,

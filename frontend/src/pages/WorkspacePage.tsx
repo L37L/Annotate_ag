@@ -5,6 +5,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
+import ModelStateCard from '../components/ModelStateCard'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { api, errorText } from '../api/client'
@@ -508,6 +509,7 @@ export default function WorkspacePage() {
           </Link>
         </div>
       </header>
+      <ModelStateCard projectId={projectId} />
 
       {showImport && (
         <ImportDialog

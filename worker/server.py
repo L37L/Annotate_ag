@@ -192,6 +192,10 @@ def _register_adapters(rt: Runtime, cfg: Config) -> None:
     """注册可加载的模型。真正加载发生在第一次用到时（显存预检也在那时做）。"""
     from worker.adapters.sam3_adapter import Sam3Adapter
 
+    registry_root = None
+    if bool(cfg.get("model_memory.enabled", True)):
+        registry_root = cfg.path("model_memory.registry_root")
+
     def make_sam3() -> Sam3Adapter:
         return Sam3Adapter(
             repo_path=cfg.path("paths.sam3_repo"),
@@ -205,9 +209,22 @@ def _register_adapters(rt: Runtime, cfg: Config) -> None:
                 cfg.get("worker.job_feature_cache_size", 12)
             ),
             text_cache_size=int(cfg.get("worker.text_cache_size", 32)),
+            registry_root=registry_root,
         )
 
     rt.register("sam3", make_sam3)
+
+
+def _base_adapter(rt: Runtime):
+    """交互式请求固定走基座，避免上一个任务留下的激活 delta 串到 /annotate 等接口。"""
+    adapter = rt.get("sam3")
+    switch = getattr(adapter, "switch_model", None)
+    if callable(switch):
+        try:
+            switch("")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("切回基座失败: %s", exc)
+    return adapter
 
 
 def _shutdown() -> None:
@@ -325,6 +342,69 @@ def _clip_dets_to_boxes(dets, boxes, width: int, height: int):
 # 健康 / 管理
 # --------------------------------------------------------------------------- #
 
+class ProbeImageIn(BaseModel):
+    image_path: str
+    prompt: str = "person"
+
+
+class ProbeRequest(BaseModel):
+    model_id: str = ""
+    images: list[ProbeImageIn]
+    confidence: float = Field(default=0.02, ge=0.001, le=1.0)
+
+
+@app.post("/probe")
+def probe(req: ProbeRequest) -> dict:
+    """阶段 2 影子路由探针：按 model_id 跑真实推理，只返回框和分数。
+
+    失败时自动回退基座并在返回值里标明，供路由侧记录；不改项目绑定。
+    """
+    from annotate_ag.services import model_registry as mr
+
+    rt = _rt()
+    requested = (req.model_id or "").strip()
+    actual = requested or mr.BASE_MODEL_ID
+    fallback = False
+    results = []
+    with rt.inference(), rt.oom_guard():
+        adapter = rt.get("sam3")
+        switch = getattr(adapter, "switch_model", None)
+        if callable(switch):
+            try:
+                actual = switch(requested)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("probe 模型 %s 加载失败，回退基座: %s", requested, exc)
+                actual = switch("")
+                fallback = True
+        cache = {}
+        for item in req.images:
+            try:
+                if item.prompt not in cache:
+                    pass
+                image = _load_rgb(item.image_path)
+                dets = adapter.annotate(
+                    image, text=item.prompt, confidence=req.confidence,
+                    label=item.prompt, cache_key=item.image_path,
+                    cache_pool="interactive", reset=True,
+                )
+                results.append({
+                    "image_path": item.image_path,
+                    "boxes": [
+                        {"box": [float(v) for v in d.bbox],
+                         "score": float(d.score)}
+                        for d in dets
+                    ],
+                })
+            except Exception as exc:  # noqa: BLE001
+                results.append({"image_path": item.image_path, "error": str(exc)})
+    return {
+        "requested_model_id": requested or mr.BASE_MODEL_ID,
+        "model_id": actual,
+        "fallback": fallback or (bool(requested) and actual != requested),
+        "results": results,
+    }
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     rt = _rt()
@@ -405,8 +485,8 @@ def annotate(req: AnnotateRequest) -> dict[str, Any]:
 
     tiling = req.tiling.model_dump() if req.tiling else None
     try:
-        adapter = rt.get("sam3")
         with rt.inference(), rt.oom_guard():
+            adapter = _base_adapter(rt)
             dets, times = annotate_image(
                 adapter, image,
                 text=req.text,
@@ -486,8 +566,8 @@ def refine(req: RefineRequest) -> dict[str, Any]:
             positive_boxes_px.append((x1, y1, x2, y2))
 
     try:
-        adapter = rt.get("sam3")
         with rt.inference(), rt.oom_guard():
+            adapter = _base_adapter(rt)
             dets = adapter.refine(
                 image, points=req.points, boxes=norm_boxes, text=req.text,
                 confidence=req.confidence, label=req.label or req.text,
@@ -564,9 +644,9 @@ def encode(req: AnnotateRequest) -> dict[str, Any]:
     """
     rt = _rt()
     image = _load_rgb(req.image_path)
-    adapter = rt.get("sam3")
     t0 = time.time()
     with rt.inference(), rt.oom_guard():
+        adapter = _base_adapter(rt)
         adapter.encode(image, cache_key=req.image_path)
     return {
         "ok": True, "seconds": round(time.time() - t0, 3),

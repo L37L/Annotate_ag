@@ -147,6 +147,8 @@ class Sam3Adapter(Adapter):
         job_feature_cache_size: int = 12,
         text_cache_size: int = 32,
         disable_act_ckpt: bool = True,
+        registry_root: str | Path | None = None,
+        base_model_id: str = "base-sam3",
     ):
         super().__init__(device=device, dtype=dtype)
         self.repo_path = Path(repo_path)
@@ -157,6 +159,12 @@ class Sam3Adapter(Adapter):
         self.job_feature_cache_size = max(0, job_feature_cache_size)
         self.text_cache_size = max(0, text_cache_size)
         self.disable_act_ckpt = bool(disable_act_ckpt)
+        self.registry_root = Path(registry_root) if registry_root else None
+        self.base_model_id = base_model_id
+        self.active_model_id = base_model_id
+        self._base_state: dict[str, Any] = {}
+        self._active_manifest: dict[str, Any] | None = None
+        self._active_backbone_compatible = True
 
         self.model = None
         self.processor = None
@@ -247,8 +255,119 @@ class Sam3Adapter(Adapter):
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
+        # 基座可训练部分的 CPU 快照（约 120MB）：切回基座/失败回退不需要重载整模型
+        self._base_state = {
+            k: v.detach().cpu().clone()
+            for k, v in model.named_parameters()
+            if not k.startswith("backbone.")
+        }
         self._loaded = True
+        self.active_model_id = self.base_model_id
+        self._active_manifest = None
+        self._active_backbone_compatible = True
+        if self.registry_root is not None:
+            from annotate_ag.services import model_registry as mr
+
+            base = mr.ensure_base_manifest(self.registry_root, self.checkpoint,
+                                           resolution=self.resolution)
+            if mr.sha256_file(self.checkpoint) != base.get("sha256"):
+                raise mr.ModelRegistryError("本地基座权重与注册表 sha256 不一致")
         logger.info("SAM3 加载完成")
+
+    # ------------------------------------------------------------------ #
+    # 模型记忆：基座 + 单激活 delta 热切换
+    # ------------------------------------------------------------------ #
+
+    def _clear_all_caches(self) -> None:
+        self._feature_cache.clear()
+        self._job_feature_cache.clear()
+        self._text_cache.clear()
+
+    def _restore_base_params(self) -> None:
+        import torch
+
+        with torch.no_grad():
+            params = dict(self.model.named_parameters())
+            for key, tensor in self._base_state.items():
+                p = params.get(key)
+                if p is not None:
+                    p.copy_(tensor.to(device=p.device, dtype=p.dtype))
+        self.active_model_id = self.base_model_id
+        self._active_manifest = None
+        self._active_backbone_compatible = True
+
+    def switch_model(self, model_id: str | None) -> str:
+        """切换到指定 model_id；失败时保留/恢复上一个可用状态并回退基座。
+
+        返回实际激活的 model_id。单基座 + 单激活 delta，由 self._lock 串行化。
+        """
+        from annotate_ag.services import model_registry as mr
+
+        target = (model_id or "").strip() or self.base_model_id
+        with self._lock:
+            if not self._loaded:
+                self.load()
+            if target == self.active_model_id:
+                return target
+            if self.registry_root is None:
+                logger.warning("未配置 registry_root，模型 %s 无法加载，保持基座", target)
+                if self.active_model_id != self.base_model_id:
+                    self._restore_base_params()
+                    self._clear_all_caches()
+                return self.active_model_id
+            if target == self.base_model_id:
+                prev_compatible = self._active_backbone_compatible
+                self._restore_base_params()
+                if not prev_compatible:
+                    self._clear_all_caches()
+                self._active_backbone_compatible = True
+                return self.active_model_id
+            manifest = mr.load_manifest(self.registry_root, target)
+            if manifest.get("status") == "retired":
+                raise mr.ModelRegistryError(f"模型已退役: {target}")
+            tensors = mr.load_delta_tensors(self.registry_root, manifest)  # 校验 + CPU 张量
+            import torch
+
+            params = dict(self.model.named_parameters())
+            for key, tensor in tensors.items():
+                p = params.get(key)
+                if p is None:
+                    raise mr.ModelRegistryError(f"delta key 不存在于模型: {key}")
+                if tuple(p.shape) != tuple(tensor.shape):
+                    raise mr.ModelRegistryError(
+                        f"delta 形状不匹配 {key}: {tuple(tensor.shape)} vs {tuple(p.shape)}"
+                    )
+            # 兼容性：backbone 冻结且基座 hash 相同才可复用视觉/文本特征缓存
+            compatible = bool(manifest.get("backbone_frozen")) and (
+                manifest.get("base_sha256") == mr.expected_base_sha(self.registry_root)
+            )
+            try:
+                with torch.no_grad():
+                    # 从基座切到 delta 前，模型可能残留其他 delta：先恢复全部基座参数
+                    if self.active_model_id != self.base_model_id:
+                        for key, tensor in self._base_state.items():
+                            p = params.get(key)
+                            if p is not None:
+                                p.copy_(tensor.to(device=p.device, dtype=p.dtype))
+                    for key, tensor in tensors.items():
+                        params[key].copy_(tensor.to(device=params[key].device,
+                                                     dtype=params[key].dtype))
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("delta 应用失败，回退基座: %s", target)
+                try:
+                    self._restore_base_params()
+                except Exception:
+                    logger.exception("恢复基座参数也失败")
+                self._clear_all_caches()
+                raise mr.ModelRegistryError(f"delta 应用失败: {exc}") from exc
+            self.active_model_id = target
+            self._active_manifest = manifest
+            if not (self._active_backbone_compatible and compatible):
+                self._clear_all_caches()
+            self._active_backbone_compatible = compatible
+            logger.info("SAM3 模型切换: %s（backbone 缓存%s）",
+                        target, "复用" if compatible else "已清空")
+            return target
 
     def unload(self) -> None:
         with self._lock:
@@ -258,6 +377,10 @@ class Sam3Adapter(Adapter):
             self.model = None
             self.processor = None
             self._loaded = False
+            self._base_state = {}
+            self._active_manifest = None
+            self.active_model_id = self.base_model_id
+            self._active_backbone_compatible = True
             try:
                 import torch
 

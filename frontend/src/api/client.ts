@@ -250,6 +250,18 @@ export const api = {
 
   // ---------------- 项目 ----------------
   listProjects: () => request<{ projects: Project[] }>('/api/projects'),
+  // ---------------- 模型记忆 ----------------
+  listModels: () => request<{ enabled: boolean; base_model_id: string; models: any[] }>('/api/models'),
+  getModelState: (id: string) => request<any>(`/api/projects/${id}/model-state`),
+  setProjectAutoRoute: (id: string, enabled: boolean) =>
+    request<any>(`/api/projects/${id}/model-automation`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
+  getGlobalAutoRoute: () => request<{ enabled: boolean }>('/api/model-memory/auto-route'),
+  setGlobalAutoRoute: (enabled: boolean) =>
+    request<{ enabled: boolean }>('/api/model-memory/auto-route', { method: 'PUT', body: JSON.stringify({ enabled }) }),
+  bindModel: (id: string, model_id: string, class_name = '*', reason = 'manual') =>
+    request<any>(`/api/projects/${id}/model-binding`, { method: 'POST', body: JSON.stringify({ model_id, class_name, reason }) }),
+  rollbackModel: (id: string, class_name = '*', reason = 'manual rollback') =>
+    request<any>(`/api/projects/${id}/model-rollback`, { method: 'POST', body: JSON.stringify({ class_name, reason }) }),
 
   createProject: (body: {
     name: string
