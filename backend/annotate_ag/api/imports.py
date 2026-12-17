@@ -87,6 +87,12 @@ def run_import(project_id: str, body: ImportIn) -> dict:
             model_router.maybe_enqueue_on_labels(project_id)
         except Exception:  # noqa: BLE001
             pass
+        try:
+            from ..services import model_training
+
+            model_training.maybe_enqueue_on_labels(project_id)
+        except Exception:  # noqa: BLE001
+            pass
         return result
     except HTTPException:
         raise

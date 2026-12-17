@@ -93,6 +93,21 @@ start_vision() {
   echo $! >"$RUN/vision.pid"
 }
 
+training_alive() {
+  pgrep -f "scripts/model_training_runner.py" >/dev/null 2>&1
+}
+
+start_training_runner() {
+  if training_alive; then
+    echo "· Training runner 已在运行"
+    return 0
+  fi
+  echo "· 启动 Training runner（模型记忆阶段 4）"
+  nohup "$WORKER_PY" "$ROOT/scripts/model_training_runner.py" --poll 5 \
+    >>"$LOG/training_runner.log" 2>&1 &
+  echo $! >"$RUN/training_runner.pid"
+}
+
 start_tunnel() {
   if [ -z "$TUNNEL_HOST" ]; then
     echo "· TUNNEL_HOST 未设置，跳过 SSH 隧道"
@@ -159,12 +174,14 @@ stop_all() {
   stop_one "API" "$RUN/api.pid" 8010 "uvicorn annotate_ag.main:app"
   stop_one "Worker" "$RUN/worker.pid" 9101 "python.*-m worker\.server"
   stop_one "Vision" "$RUN/vision.pid" 9102 "worker/vision_server\.py"
+  stop_one "Training" "$RUN/training_runner.pid" "" "scripts/model_training_runner\.py"
 }
 
 status() {
   printf '%-8s %s\n' "API" "$(port_open 8010 && echo '127.0.0.1:8010 ✓' || echo '未运行')"
   printf '%-8s %s\n' "Worker" "$(port_open 9101 && echo '127.0.0.1:9101 ✓' || echo '未运行')"
   printf '%-8s %s\n' "Vision" "$(port_open 9102 && echo '127.0.0.1:9102 ✓' || echo '未运行/禁用')"
+  printf '%-8s %s\n' "Training" "$(training_alive && echo '运行中 ✓' || echo '未运行')"
   printf '%-8s %s\n' "Tunnel" "$(tunnel_alive && echo '18010 ✓' || echo '未运行')"
   if [ -f "$RUN/tunnel.pid" ]; then
     echo "tunnel pid: $(cat "$RUN/tunnel.pid")"
@@ -176,6 +193,7 @@ case "${1:-start}" in
     start_api
     start_worker
     start_vision
+    start_training_runner
     start_tunnel
     ;;
   status)
@@ -192,6 +210,7 @@ case "${1:-start}" in
     start_api
     start_worker
     start_vision
+    start_training_runner
     start_tunnel
     echo
     status

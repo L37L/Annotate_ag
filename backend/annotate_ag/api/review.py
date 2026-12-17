@@ -128,6 +128,12 @@ def resolve_review(review_id: int, body: ResolveIn) -> dict:
             model_router.maybe_enqueue_on_labels(image["project_id"])
         except Exception:  # noqa: BLE001
             pass
+        try:
+            from ..services import model_training
+
+            model_training.maybe_enqueue_on_labels(image["project_id"])
+        except Exception:  # noqa: BLE001
+            pass
     return {
         "ok": True,
         "state": body.state,

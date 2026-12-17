@@ -182,6 +182,12 @@ def replace_annotations(image_id: int, body: ReplaceIn) -> dict:
             model_router.maybe_enqueue_on_labels(img["project_id"])
         except Exception:  # noqa: BLE001 - 不阻塞标注保存
             pass
+        try:
+            from ..services import model_training
+
+            model_training.maybe_enqueue_on_labels(img["project_id"])
+        except Exception:  # noqa: BLE001
+            pass
 
         return {
             "ok": True, "count": n, "unchanged": False,

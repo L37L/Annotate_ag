@@ -613,6 +613,13 @@ REST 模型接口只做列表/手动绑定/回滚/历史，无前端页面，不
 端到端（40 张已复核标签自动绑定 M1、阈值 0.65、source=auto）通过；前端项目页
 模型卡片和项目列表全局开关通过 `tsc --noEmit`。
 
+阶段 4（2026-12-17）：新增 `tests/test_training.py` 11 项（导入/来源筛选与
+auto 排除、显式 split/分组泄漏、负样本限制、bbox-only/单类 prompt、指纹幂等、
+100 张门槛/冷却/配额/单并发、闸门通过与拒绝、自动绑定、共享授权/脱敏/重叠/
+撤回/GC、API）；合成导入 COCO 30 张 + 真实 GPU 训练 runner 1 epoch + safetensors
+注册 + 隔离 worker 真实 probe 闸门冒烟通过（gate 无增益如实拒绝，不绑定）；
+前端模型卡片训练状态通过 `tsc --noEmit`。
+
 ---
 
 ## 4. 回归清单

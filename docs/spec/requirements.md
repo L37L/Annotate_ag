@@ -199,6 +199,13 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 - 阶段 3 起仅有已复核/导入标签 ≥40 张且 probe 验收集通过的项目才自动绑定
   adopted 非 provisional delta；embedding 只做推荐解释；关闭开关只停止自动
   变更，不自动改回当前模型。
+- 阶段 4 训练数据只用 manual/edited/verified/imported 的 bbox（auto 与 polygon
+  不进训练），尊重导入 split 且 test 永不训练，按图片/序列分组防泄漏，单独
+  gate 验收集；单类 ≥100 张且开关开启才自动排队（默认自动训练关闭，可手动触发），
+  训练任务由独立 runner 单并发执行；闸门通过才 adopted，失败保留 candidate。
+- 阶段 4 共享模型需显式授权，目标项目必须用自己的数据重新过 probe 闸门并通过
+  数据重叠检测；撤回后所有绑定回退基座；GC 仅删除无引用且超保留期的产物，
+  删除前归档审计。
 
 ---
 

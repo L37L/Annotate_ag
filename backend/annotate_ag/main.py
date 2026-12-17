@@ -39,6 +39,12 @@ async def lifespan(app: FastAPI):
             from .services import model_router
 
             model_router.resume_pending()
+            try:
+                from .services import model_training
+
+                model_training.scan_for_training(cfg)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("自动训练启动扫描失败：%s", exc)
     except Exception as exc:  # noqa: BLE001
         logger.warning("模型注册表初始化失败：%s", exc)
     logger.info("Annotate_ag API 启动：data_root=%s", cfg.data_root)

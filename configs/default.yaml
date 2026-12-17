@@ -56,6 +56,27 @@ model_memory:
     semantic_top1_min: 0.5
     probe_gain_min: 0.02
     probe_drop_max: 0.01
+  # 阶段 4：单类自动训练 + 共享模型池（auto_train 默认仍关闭，手动触发可用）
+  training:
+    enabled: true
+    min_images: 100
+    min_manual_images: 20
+    min_val_images: 10
+    min_gate_images: 20
+    cooldown_seconds: 3600
+    max_daily_runs: 10
+    max_daily_gpu_minutes: 240
+    epochs: 10
+    lr: 8.0e-5
+    wd: 0.1
+    warmup: 20
+    cooldown_steps: 20
+    timescale: 20
+    device: cuda:0
+    work_root: /media/ddc/新加卷/hys/ljf/Annotate_ag/data/experiments/model_training
+    gate_gain_min: 0.02
+    gate_drop_max: 0.01
+    retention_days: 30
 
 storage:
   thumbnail_size: 256          # 网格缩略图边长（px）

@@ -314,6 +314,8 @@ def sync_artifact(manifest: dict[str, Any]) -> None:
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(model_id) DO UPDATE SET
             status=excluded.status, metrics_json=excluded.metrics_json,
+            scope=excluded.scope, source_json=excluded.source_json,
+            calibrated_thresholds_json=excluded.calibrated_thresholds_json,
             manifest_json=excluded.manifest_json, updated_at=excluded.updated_at
         """,
         (
@@ -415,6 +417,20 @@ def bind_model(
     manifest = _check_model_usable(root, model_id)
     if project_id and db.query_one("SELECT id FROM project WHERE id=?", (project_id,)) is None:
         raise ModelRegistryError(f"项目不存在: {project_id}")
+    if model_id != BASE_MODEL_ID:
+        owner = (manifest.get("source") or {}).get("project_id")
+        if manifest.get("scope") != "shared" and owner and owner != project_id:
+            raise ModelRegistryError("项目私有模型不能绑定到其他项目，需先授权共享")
+        if manifest.get("scope") == "shared" and owner and owner != project_id:
+            # 共享模型必须在目标项目自己的数据上重新过闸门
+            passed = db.query_one(
+                "SELECT id FROM model_eval_run WHERE model_id=? AND project_id=? "
+                "AND passed=1 ORDER BY id DESC LIMIT 1", (model_id, project_id))
+            if passed is None:
+                raise ModelRegistryError("共享模型需先在目标项目通过 probe 闸门后才能绑定")
+            ov = shared_overlap(model_id, project_id, cfg=cfg)
+            if ov.get("overlap"):
+                raise ModelRegistryError("共享模型与目标项目存在数据重叠，拒绝绑定")
     if threshold is None:
         threshold = _manifest_threshold(root, model_id, class_name)
     prev = get_binding(project_id, class_name)
@@ -512,3 +528,235 @@ def history(project_id: str | None = None, limit: int = 100) -> list[dict[str, A
     else:
         rows = db.query_all("SELECT * FROM model_binding_history ORDER BY id DESC LIMIT ?", (limit,))
     return db.rows_to_dicts(rows)
+
+
+# --------------------------------------------------------------------------- #
+# 阶段 4：共享模型池、撤回与 GC
+# --------------------------------------------------------------------------- #
+
+_GC_PROTECTED_KEYS = {"delta_path", "delta_sha256", "delta_keys", "model_id",
+                      "base_sha256", "artifact_type"}
+
+
+def update_manifest(root: Path, model_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+    """更新可变元数据（status/scope/metrics/阈值等）；权重相关字段不可改。"""
+    validate_model_id(model_id)
+    if model_id == BASE_MODEL_ID:
+        raise ModelRegistryError("基座 manifest 不允许修改")
+    if _GC_PROTECTED_KEYS & set(updates):
+        raise ModelRegistryError("不允许修改权重相关 manifest 字段")
+    manifest = load_manifest(root, model_id)
+    manifest.update(updates)
+    _atomic_json(manifest_path(root, model_id), manifest)
+    return manifest
+
+
+def _share_event(model_id: str, action: str, reason: str = "") -> None:
+    db = _db()
+    db.insert("model_share_event", {
+        "model_id": model_id, "action": action, "reason": reason, "created_at": db.now(),
+    })
+
+
+def redacted_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
+    src = dict(artifact.get("source_json") or {})
+    safe_src = {
+        "class_name": src.get("class_name"),
+        "data_fingerprint": src.get("data_fingerprint"),
+        "prompt": src.get("prompt"),
+        "counts": src.get("counts"),
+    }
+    out = dict(artifact)
+    out["source_json"] = safe_src
+    out.pop("manifest_json", None)
+    return out
+
+
+def share_model(model_id: str, *, reason: str = "", cfg=None) -> dict[str, Any]:
+    """显式授权共享：仅已 adopted 的 delta 可共享；写审计事件。"""
+    root = registry_root_from_config(cfg)
+    manifest = _check_model_usable(root, model_id)
+    if model_id == BASE_MODEL_ID:
+        raise ModelRegistryError("基座无需共享")
+    if manifest.get("status") != "adopted":
+        raise ModelRegistryError("只有已通过闸门（adopted）的模型可共享")
+    manifest = update_manifest(root, model_id, {
+        "scope": "shared",
+        "sharing": {**(manifest.get("sharing") or {}), "authorized": True,
+                    "reason": reason, "shared_at": time.time()},
+    })
+    sync_artifact(manifest)
+    _share_event(model_id, "share", reason)
+    return share_model_manifest_view(manifest)
+
+
+def share_model_manifest_view(manifest: dict[str, Any]) -> dict[str, Any]:
+    out = dict(manifest)
+    src = dict(out.get("source") or {})
+    out["source"] = {
+        "class_name": src.get("class_name"),
+        "data_fingerprint": src.get("data_fingerprint"),
+        "prompt": src.get("prompt"),
+        "counts": src.get("counts"),
+    }
+    return out
+
+
+def retract_model(model_id: str, *, reason: str = "", cfg=None) -> dict[str, Any]:
+    """撤回共享：标 retired；所有引用它的绑定回退基座并写历史。"""
+    db = _db()
+    root = registry_root_from_config(cfg)
+    if model_id == BASE_MODEL_ID:
+        raise ModelRegistryError("不能撤回基座")
+    manifest = load_manifest(root, model_id)
+    bindings = db.query_all(
+        "SELECT project_id, class_name FROM project_model_binding WHERE model_id=?",
+        (model_id,),
+    )
+    if manifest.get("status") != "retired":
+        manifest = update_manifest(root, model_id, {
+            "status": "retired",
+            "sharing": {**(manifest.get("sharing") or {}), "authorized": False,
+                        "retracted_at": time.time(), "retract_reason": reason},
+        })
+        sync_artifact(manifest)
+    reverted = []
+    for b in bindings:
+        bid = bind_model(
+            b["project_id"], BASE_MODEL_ID, class_name=b["class_name"],
+            threshold=DEFAULT_THRESHOLD, source="retract",
+            reason=reason or f"共享模型 {model_id} 已撤回，回退基座",
+            fallback_model_id=BASE_MODEL_ID, cfg=cfg,
+        )
+        reverted.append({"project_id": b["project_id"],
+                         "class_name": b["class_name"], "model_id": bid["model_id"]})
+    _share_event(model_id, "retract", reason)
+    return {"model_id": model_id, "status": "retired", "reverted_bindings": reverted}
+
+
+def shared_models(cfg=None) -> list[dict[str, Any]]:
+    out = []
+    for art in list_artifacts():
+        if art["model_id"] == BASE_MODEL_ID:
+            continue
+        if art.get("scope") != "shared" or art.get("status") == "retired":
+            continue
+        out.append(redacted_artifact(art))
+    return out
+
+
+def _project_media_keys(project_id: str) -> tuple[set[str], set[str]]:
+    db = _db()
+    rows = db.query_all("SELECT sha1, rel_path FROM image WHERE project_id=?", (project_id,))
+    shas = {str(r["sha1"]) for r in rows if r["sha1"]}
+    groups = set()
+    for r in rows:
+        p = Path(str(r["rel_path"] or ""))
+        stem = p.stem
+        prefix = stem.rsplit("_", 1)[0] if "_" in stem else stem
+        groups.add(f"{p.parent.as_posix()}/{prefix}")
+    return shas, groups
+
+
+def shared_overlap(model_id: str, target_project_id: str, cfg=None) -> dict[str, Any]:
+    """来源训练数据与目标项目图片的重叠检测（sha1 + 序列分组）。"""
+    db = _db()
+    root = registry_root_from_config(cfg)
+    manifest = load_manifest(root, model_id)
+    src = manifest.get("source") or {}
+    owner = src.get("project_id")
+    if owner == target_project_id:
+        return {"overlap": False, "same_project": True, "sha_overlap": 0, "group_overlap": 0}
+    src_shas = set(src.get("image_shas") or [])
+    src_groups = set(src.get("groups") or [])
+    if owner and not src_shas and not src_groups:
+        rows = db.query_all(
+            "SELECT sha1, rel_path FROM image WHERE project_id=?", (owner,))
+        for r in rows:
+            if r["sha1"]:
+                src_shas.add(str(r["sha1"]))
+            p = Path(str(r["rel_path"] or ""))
+            stem = p.stem
+            prefix = stem.rsplit("_", 1)[0] if "_" in stem else stem
+            src_groups.add(f"{p.parent.as_posix()}/{prefix}")
+    t_shas, t_groups = _project_media_keys(target_project_id)
+    sha_hit = len(src_shas & t_shas)
+    grp_hit = len(src_groups & t_groups)
+    return {"overlap": bool(sha_hit or grp_hit), "same_project": False,
+            "sha_overlap": sha_hit, "group_overlap": grp_hit}
+
+
+def list_share_events(limit: int = 100) -> list[dict[str, Any]]:
+    db = _db()
+    rows = db.query_all("SELECT * FROM model_share_event ORDER BY id DESC LIMIT ?", (limit,))
+    return db.rows_to_dicts(rows)
+
+
+def gc_models(*, dry_run: bool = False, cfg=None, retention_days: int | None = None) -> dict[str, Any]:
+    """GC 无绑定/无任务/无训练引用且超过保留期的非基座 delta（先归档再删）。"""
+    db = _db()
+    root = registry_root_from_config(cfg)
+    days = 30 if retention_days is None else int(retention_days)
+    if retention_days is None:
+        from ..config import get_config
+
+        c = cfg or get_config()
+        days = int(c.get("model_memory.training.retention_days", 30))
+    cutoff = time.time() - days * 86400
+    removed, skipped = [], []
+    for art in list_artifacts():
+        mid = art["model_id"]
+        if mid == BASE_MODEL_ID:
+            continue
+        if art.get("status") not in ("retired", "candidate"):
+            skipped.append({"model_id": mid, "reason": "status_active"})
+            continue
+        if float(art.get("updated_at") or art.get("created_at") or 0) > cutoff:
+            skipped.append({"model_id": mid, "reason": "retention"})
+            continue
+        bind = db.query_one(
+            "SELECT project_id FROM project_model_binding WHERE model_id=? OR fallback_model_id=? LIMIT 1",
+            (mid, mid),
+        )
+        if bind is not None:
+            skipped.append({"model_id": mid, "reason": "binding"})
+            continue
+        task = db.query_one(
+            "SELECT id FROM task WHERE model_id=? AND state IN ('pending','running','paused') LIMIT 1",
+            (mid,),
+        )
+        if task is not None:
+            skipped.append({"model_id": mid, "reason": "task"})
+            continue
+        tr = db.query_one(
+            "SELECT id FROM training_run WHERE model_id=? AND state IN ('queued','running') LIMIT 1",
+            (mid,),
+        )
+        if tr is not None:
+            skipped.append({"model_id": mid, "reason": "training"})
+            continue
+        mdir = model_dir(root, mid)
+        archive_path = root / "archived" / f"{mid}-{int(time.time())}.json"
+        if dry_run:
+            removed.append({"model_id": mid, "archive": str(archive_path)})
+            continue
+        events = db.rows_to_dicts(db.query_all(
+            "SELECT * FROM model_share_event WHERE model_id=? ORDER BY id", (mid,)))
+        archive = {
+            "model_id": mid, "artifact": art,
+            "manifest": load_manifest(root, mid) if manifest_path(root, mid).exists() else None,
+            "bindings": db.rows_to_dicts(db.query_all(
+                "SELECT * FROM project_model_binding WHERE model_id=?", (mid,))),
+            "history": db.rows_to_dicts(db.query_all(
+                "SELECT * FROM model_binding_history WHERE from_model_id=? OR to_model_id=?",
+                (mid, mid))),
+            "events": events, "archived_at": time.time(),
+        }
+        _atomic_json(archive_path, archive)
+        if mdir.exists():
+            shutil.rmtree(mdir)
+        db.execute("DELETE FROM model_artifact WHERE model_id=?", (mid,))
+        _share_event(mid, "gc", str(archive_path))
+        removed.append({"model_id": mid, "archive": str(archive_path)})
+    return {"dry_run": dry_run, "retention_days": days,
+            "removed": removed, "skipped": skipped}

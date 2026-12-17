@@ -262,6 +262,14 @@ export const api = {
     request<any>(`/api/projects/${id}/model-binding`, { method: 'POST', body: JSON.stringify({ model_id, class_name, reason }) }),
   rollbackModel: (id: string, class_name = '*', reason = 'manual rollback') =>
     request<any>(`/api/projects/${id}/model-rollback`, { method: 'POST', body: JSON.stringify({ class_name, reason }) }),
+  triggerTraining: (id: string, class_name?: string) =>
+    request<any>(`/api/projects/${id}/training-runs`, { method: 'POST', body: JSON.stringify({ class_name, trigger: 'manual' }) }),
+  listTrainingRuns: (id: string) => request<any>(`/api/projects/${id}/training-runs`),
+  listSharedModels: () => request<any>('/api/models/shared'),
+  shareModel: (model_id: string, reason = 'shared from UI') =>
+    request<any>(`/api/models/${model_id}/share`, { method: 'POST', body: JSON.stringify({ reason }) }),
+  retractModel: (model_id: string, reason = 'retracted from UI') =>
+    request<any>(`/api/models/${model_id}/retract`, { method: 'POST', body: JSON.stringify({ reason }) }),
 
   createProject: (body: {
     name: string

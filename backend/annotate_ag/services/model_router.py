@@ -593,6 +593,26 @@ def process_run(run_id: int) -> dict[str, Any]:
             item["auto_eligible"] = (
                 art["status"] == "adopted" and not item["provisional"]
             )
+            src = manifest.get("source") or {}
+            owner = src.get("project_id")
+            is_shared = manifest.get("scope") == "shared"
+            item["scope"] = "shared" if is_shared else "project"
+            if not is_shared and owner and owner != project_id:
+                item.update({"decision": "rejected_scope",
+                             "reason": "项目私有模型不能用于其他项目"})
+                candidates.append(item)
+                continue
+            if is_shared and owner and owner != project_id:
+                overlap = mr.shared_overlap(art["model_id"], project_id, cfg=cfg)
+                if overlap["overlap"]:
+                    item.update({
+                        "decision": "rejected_overlap",
+                        "reason": (f"与来源项目数据重叠 sha={overlap['sha_overlap']} "
+                                   f"group={overlap['group_overlap']}"),
+                        "overlap": overlap,
+                    })
+                    candidates.append(item)
+                    continue
             if not item["class_ok"]:
                 item.update({"decision": "rejected_class", "reason": "模型类别不覆盖项目类别"})
                 candidates.append(item)
@@ -741,7 +761,8 @@ def process_run(run_id: int) -> dict[str, Any]:
         order = {"would_adopt": 0, "recommended_candidate_only": 1,
                  "recommended_insufficient_labels": 2, "recommended_unverified": 2,
                  "boundary": 2, "rejected_probe": 3, "rejected_load_fallback": 3,
-                 "probe_error": 3, "rejected_domain": 4, "rejected_class": 5}
+                 "probe_error": 3, "rejected_domain": 4, "rejected_class": 5,
+                 "rejected_scope": 5, "rejected_overlap": 5}
         candidates.sort(key=lambda c: (
             order.get(c.get("decision", ""), 6),
             -(c.get("margin") if c.get("margin") is not None else -99),

@@ -24,7 +24,7 @@ from typing import Any
 
 from .config import get_config
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # --------------------------------------------------------------------------- #
 # 表结构
@@ -442,6 +442,32 @@ CREATE TABLE IF NOT EXISTS model_memory_setting (
     key            TEXT PRIMARY KEY,
     value_json     TEXT NOT NULL DEFAULT 'null',
     updated_at     REAL NOT NULL
+);
+-- 阶段 4：自动训练任务与共享审计
+CREATE TABLE IF NOT EXISTS training_run (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id         TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    class_name         TEXT NOT NULL,
+    state              TEXT NOT NULL DEFAULT 'queued', -- queued|running|done|failed
+    trigger            TEXT NOT NULL DEFAULT 'manual',
+    data_fingerprint   TEXT NOT NULL DEFAULT '',
+    manifest_path      TEXT NOT NULL DEFAULT '',
+    config_json        TEXT NOT NULL DEFAULT '{}',
+    metrics_json       TEXT NOT NULL DEFAULT '{}',
+    model_id           TEXT NOT NULL DEFAULT '',
+    gate_passed        INTEGER NOT NULL DEFAULT 0,
+    error              TEXT NOT NULL DEFAULT '',
+    created_at         REAL NOT NULL,
+    started_at         REAL,
+    finished_at        REAL
+);
+CREATE INDEX IF NOT EXISTS idx_training_run_project ON training_run(project_id, id DESC);
+CREATE TABLE IF NOT EXISTS model_share_event (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    model_id           TEXT NOT NULL,
+    action             TEXT NOT NULL, -- share|retract
+    reason             TEXT NOT NULL DEFAULT '',
+    created_at         REAL NOT NULL
 );
 """
 
