@@ -62,6 +62,7 @@ def create_task(
         payload = {"task": task}
     except task_service.TaskError as exc:
         if owned:
+            # 删除占位
             idempotency.abort(key)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception:
@@ -71,6 +72,7 @@ def create_task(
 
     if owned:
         try:
+            # 操作完成将响应入库，完成幂等
             idempotency.finish(key, payload)
         except Exception:  # noqa: BLE001 - 记录失败不该让已建好的任务变成 500
             logger.exception("保存建任务幂等记录失败 key=%s", key)

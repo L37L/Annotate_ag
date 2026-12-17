@@ -2,12 +2,13 @@ import { useCallback, useEffect, useState } from 'react'
 
 import { api, errorText } from '../api/client'
 
-/** 项目当前模型、来源说明与项目级训练状态（阶段 4 修正）。 */
+/** 项目当前模型、来源说明与项目级训练状态（紧凑单行，详情可展开）。 */
 export default function ModelStateCard({ projectId }: { projectId: string }) {
   const [state, setState] = useState<any>(null)
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
   const [selected, setSelected] = useState('')
+  const [showDetails, setShowDetails] = useState(false)
   const [showTrainConfirm, setShowTrainConfirm] = useState(false)
 
   const load = useCallback(async () => {
@@ -45,7 +46,8 @@ export default function ModelStateCard({ projectId }: { projectId: string }) {
   const trainLabel = trainStatus === 'training' ? '训练中'
     : trainStatus === 'queued' ? '排队中'
     : trainStatus === 'ready' ? '可训练'
-    : `不可训练（${training.reason || `已确认 ${confirmed}/${minImages} 张`}）`
+    : '不可训练'
+  const trainShort = `${trainLabel} · 已确认 ${confirmed}/${minImages}`
   const trainDetail = [
     covered.length ? `覆盖类别：${covered.join('、')}` : '',
     counts.train !== undefined ? `训练/验证/gate：${counts.train ?? 0}/${counts.val ?? 0}/${counts.gate ?? 0} 张` : '',
@@ -54,6 +56,8 @@ export default function ModelStateCard({ projectId }: { projectId: string }) {
   const currentLabel = model.kind === 'base'
     ? 'SAM3 基座模型'
     : (model.label || cur?.model_id || '未绑定')
+  const reasonLabel = cur?.reason_label ?? cur?.reason ?? ''
+  const sourceLabel = cur?.source_label ?? cur?.source ?? '-'
 
   const switchModel = async () => {
     if (!selected) return
@@ -69,73 +73,92 @@ export default function ModelStateCard({ projectId }: { projectId: string }) {
     await run(() => api.triggerTraining(projectId), '已提交项目多类模型训练任务')
   }
 
+  const sep = <span className="muted" style={{ opacity: 0.45 }}>|</span>
+
   return (
-    <div className="model-state-card" style={{ padding: '6px 12px', borderBottom: '1px solid var(--border)', fontSize: 12 }}>
-      <div>
-        <strong>当前模型：</strong>{currentLabel}
-        {model.kind !== 'base' && cur?.model_id && (
-          <span className="muted"> · {cur.model_id}</span>
-        )}
-        <span className="muted"> · 阈值 {cur ? Number(cur.threshold).toFixed(2) : '-'}</span>
-        <span className="muted"> · 来源 {cur?.source_label ?? cur?.source ?? '-'}</span>
-        {(cur?.reason_label ?? cur?.reason) && (cur?.reason_label ?? cur?.reason) !== (cur?.source_label ?? cur?.source) && (
-          <span className="muted" title={cur?.reason}> · {cur?.reason_label ?? cur?.reason}</span>
-        )}
-        {model.description && <span className="muted" title={model.description}> · {model.description}</span>}
-        {state.latest_run?.result_json?.recommended_model_id && (
-          <span className="muted"> · 推荐 {state.latest_run.result_json.recommended_model_id}（{state.latest_run.result_json.recommended_decision}）</span>
-        )}
-        <span style={{ marginLeft: 12 }}>
-          自动路由：{enabled ? '已启用' : '已关闭'}
-          <button disabled={busy} className="btn-ghost tiny" style={{ marginLeft: 6 }}
+    <div className="model-state-card" style={{ padding: '4px 12px', borderBottom: '1px solid var(--border)', fontSize: 12, lineHeight: '22px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', columnGap: 8, rowGap: 2 }}>
+        <span title={model.description || ''}>
+          <strong>模型：</strong>{cur ? currentLabel : '未绑定'}
+          {cur && <span className="muted"> · 阈值 {Number(cur.threshold).toFixed(2)}</span>}
+          {cur && <span className="muted"> · {sourceLabel}</span>}
+          {reasonLabel && reasonLabel !== sourceLabel && <span className="muted"> · {reasonLabel}</span>}
+        </span>
+
+        {sep}
+
+        <span title={[training.reason, trainDetail, training.manual_reason].filter(Boolean).join(' · ')}>
+          <strong>训练：</strong>{trainShort}
+          {trainingRun && trainingRun.state === 'running' && <span className="muted"> · 运行中 #{trainingRun.id}</span>}
+          {trainingRun && trainingRun.state === 'queued' && <span className="muted"> · 排队 #{trainingRun.id}</span>}
+        </span>
+        <button disabled={busy || trainBusy || !training.can_manual} className="btn-ghost tiny"
+          title={training.manual_reason || '手动触发项目多类模型训练'}
+          onClick={() => setShowTrainConfirm(true)}>
+          {trainBusy ? '训练中…' : '手动训练'}
+        </button>
+
+        {sep}
+
+        <span>
+          <span className="muted">自动绑定 </span>{enabled ? '开' : '关'}
+          <button disabled={busy} className="btn-ghost tiny" style={{ marginLeft: 4 }}
+            title={enabled ? '禁用项目自动绑定' : '启用项目自动绑定'}
             onClick={() => void run(() => api.setProjectAutoRoute(projectId, !auto.project_enabled), '项目自动绑定已更新')}>
-            {auto.project_enabled ? '禁用自动绑定' : '启用自动绑定'}
+            {auto.project_enabled ? '禁用' : '启用'}
           </button>
         </span>
+
+        {sep}
+
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <select value={selected} onChange={(e) => setSelected(e.target.value)} disabled={busy}
+            title={selectedOption?.description || ''}
+            style={{ maxWidth: 210, height: 22, fontSize: 12 }}>
+            {options.map((o: any) => (
+              <option key={o.model_id} value={o.model_id} disabled={Boolean(o.disabled)}>
+                {o.label}{o.kind === 'base' ? '' : ` · ${o.status} · ${(o.classes ?? []).join('/') || '—'} · ${o.kind === 'shared' ? '共享' : '本项目'}`}
+                {o.disabled ? `（${o.disabled_reason}）` : ''}
+              </option>
+            ))}
+          </select>
+          <button disabled={busy || !selected} className="btn-ghost tiny" onClick={() => void switchModel()}>切换</button>
+          <button disabled={busy} className="btn-ghost tiny"
+            onClick={() => void run(() => api.rollbackModel(projectId, '*', '手动回退基座'), '已回滚基座')}>
+            回滚基座
+          </button>
+          <button className="btn-ghost tiny" onClick={() => setShowDetails((v) => !v)}>
+            {showDetails ? '收起' : '详情'}
+          </button>
+        </span>
+
+        {msg && <span className="muted" title={msg}>{msg.length > 40 ? `${msg.slice(0, 40)}…` : msg}</span>}
       </div>
-      <div style={{ marginTop: 4 }}>
-        <strong>手动切换：</strong>
-        <select value={selected} onChange={(e) => setSelected(e.target.value)} disabled={busy}
-          style={{ marginLeft: 4, maxWidth: 520 }}>
-          {options.map((o: any) => (
-            <option key={o.model_id} value={o.model_id} disabled={Boolean(o.disabled)}>
-              {o.label} · {o.kind === 'base' ? '未微调' : `${o.status} · ${(o.classes ?? []).join('/') || '—'} · ${o.kind === 'shared' ? '共享' : '本项目'}`}
-              {o.disabled ? `（${o.disabled_reason}）` : ''}
-            </option>
-          ))}
-        </select>
-        <button disabled={busy || !selected} className="btn-ghost tiny" style={{ marginLeft: 4 }}
-          onClick={() => void switchModel()}>切换</button>
-        {selectedOption?.description && (
-          <span className="muted" style={{ marginLeft: 6 }} title={selectedOption.description}>
-            {selectedOption.description}
-          </span>
-        )}
-        <button disabled={busy} className="btn-ghost tiny" style={{ marginLeft: 8 }}
-          onClick={() => void run(() => api.rollbackModel(projectId, '*', '手动回退基座'), '已回滚基座')}>
-          回滚基座
-        </button>
-      </div>
-      <div style={{ marginTop: 4 }} className="muted">
-        <strong>模型训练：</strong>{trainLabel}
-        {trainStatus === 'ready' && training.reason ? `（${training.reason}）` : ''}
-        {trainDetail ? ` · ${trainDetail}` : ''}
-        {trainingRun && (
-          <> · 最近 #{trainingRun.id} {trainingRun.state}
-            {trainingRun.state === 'done' && (trainingRun.gate_passed ? ' 有类别通过闸门' : ' 闸门未通过')}
-            {trainingRun.model_id ? ` ${trainingRun.model_id}` : ''}
-          </>
-        )}
-        <button disabled={busy || trainBusy || !training.can_manual} className="btn-ghost tiny"
-          style={{ marginLeft: 6 }} title={training.manual_reason || ''}
-          onClick={() => setShowTrainConfirm(true)}>
-          {trainBusy ? '训练排队/进行中' : '手动训练'}
-        </button>
-        {!training.can_manual && training.manual_reason && trainStatus !== 'not_ready' && (
-          <span className="muted" style={{ marginLeft: 6 }}>{training.manual_reason}</span>
-        )}
-      </div>
-      {msg && <span className="muted" style={{ marginLeft: 8 }}>{msg}</span>}
+
+      {showDetails && (
+        <div style={{ marginTop: 2, padding: '2px 8px 4px', borderLeft: '2px solid var(--border)', color: 'var(--muted, #888)' }}>
+          <div>模型：{cur?.model_id ?? '未绑定'}{model.description ? ` · ${model.description}` : ''}</div>
+          {state.latest_run?.result_json?.recommended_model_id && (
+            <div>推荐：{state.latest_run.result_json.recommended_model_id}（{state.latest_run.result_json.recommended_decision}）</div>
+          )}
+          <div>
+            训练：{trainLabel}
+            {training.reason ? `（${training.reason}）` : ''}
+            {trainDetail ? ` · ${trainDetail}` : ''}
+            {training.manual_reason && !training.can_manual ? ` · ${training.manual_reason}` : ''}
+          </div>
+          {trainingRun && (
+            <div>
+              最近训练 #{trainingRun.id} {trainingRun.state}
+              {trainingRun.state === 'done' && (trainingRun.gate_passed ? ' · 有类别通过闸门' : ' · 闸门未通过')}
+              {trainingRun.model_id ? ` · ${trainingRun.model_id}` : ''}
+              {trainingRun.error ? ` · ${trainingRun.error}` : ''}
+            </div>
+          )}
+          {selectedOption?.description && <div>候选项：{selectedOption.description}</div>}
+        </div>
+      )}
+
       {showTrainConfirm && (
         <div className="modal-backdrop" onClick={() => setShowTrainConfirm(false)}>
           <div className="modal" style={{ maxWidth: 520, padding: 16 }} onClick={(e) => e.stopPropagation()}>
