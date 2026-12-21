@@ -16,6 +16,8 @@ Worker 侧另有 GPU 加速的编码实现，直接复用 sam3-main 的
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 
@@ -73,6 +75,31 @@ def decode(rle: dict) -> np.ndarray:
         value = not value
 
     return flat.reshape((h, w), order="F")
+
+
+def downsample(rle: dict, max_side: int) -> dict:
+    """按中心采样降采样 RLE，使最长边不超过 max_side。
+
+    采样网格与前端播放叠层 ``decodeMaskPixelsScaled`` 一致：
+    ``step = ceil(max(w, h) / max_side)``，在 x/y 方向分别从
+    ``step // 2`` 起每隔 step 取一个中心像素，输出尺寸为
+    ``ceil(w / step) × ceil(h / step)``。播放时前端本来就会降采样到
+    320 长边再绘制，后端先降采样可显著减小 /overlay 传输体积。
+    """
+    h = int(rle["size"][0])
+    w = int(rle["size"][1])
+    if h <= 0 or w <= 0 or max_side <= 0 or max(w, h) <= max_side:
+        return rle
+    step = math.ceil(max(w, h) / float(max_side))
+    out_h = math.ceil(h / step)
+    out_w = math.ceil(w / step)
+    ox = min(step >> 1, w - 1)
+    oy = min(step >> 1, h - 1)
+    mask = decode(rle)
+    out = np.zeros((out_h, out_w), dtype=bool)
+    sampled = mask[oy::step, ox::step]
+    out[:sampled.shape[0], :sampled.shape[1]] = sampled
+    return encode(out)
 
 
 def area(rle: dict) -> float:

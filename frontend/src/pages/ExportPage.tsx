@@ -11,8 +11,9 @@ import type {
 } from '../api/types'
 import { formatBytes, formatTime } from '../utils/format'
 import { DEFAULT_EXPORT_SPEC, EXPORT_FORMAT_LABEL } from '../utils/exportSpec'
+import VideoExportPanel from '../components/VideoExportPanel'
 
-export default function ExportPage() {
+function ImageExportPage() {
   const { projectId = '' } = useParams()
   const [project, setProject] = useState<Project | null>(null)
   const [classes, setClasses] = useState<ClassLabel[]>([])
@@ -437,4 +438,54 @@ export default function ExportPage() {
       </div>
     </div>
   )
+}
+
+/** 导出页入口：按项目媒体类型分流到图片导出或视频导出。 */
+export default function ExportPage() {
+  const { projectId = '' } = useParams()
+  const [project, setProject] = useState<Project | null>(null)
+  const [classes, setClasses] = useState<ClassLabel[]>([])
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        const data = await api.getProject(projectId)
+        if (cancelled) return
+        setProject(data.project)
+        setClasses(data.project.classes ?? [])
+        try {
+          const cls = await api.listClasses(projectId)
+          if (!cancelled) setClasses(cls.classes)
+        } catch {
+          /* 项目详情里通常已经带 classes */
+        }
+      } catch (e) {
+        if (!cancelled) setError(errorText(e))
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [projectId])
+
+  if (error) {
+    return (
+      <div className="page">
+        <div className="err">{error}</div>
+      </div>
+    )
+  }
+  if (!project) {
+    return (
+      <div className="page">
+        <div className="empty-hint">加载中…</div>
+      </div>
+    )
+  }
+  if (project.media_type === 'video') {
+    return <VideoExportPanel projectId={projectId} project={project} classes={classes} />
+  }
+  return <ImageExportPage />
 }

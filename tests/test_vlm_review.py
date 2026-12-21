@@ -188,4 +188,6 @@ def test_tool_schemas_include_vlm_review():
     assert "vlm_review_task" in names
     assert "probe_variants" in names
     assert "list_exports" in names
-    assert len(names) == 27
+    for track_tool in ("list_tracks", "verify_tracks", "change_track_class", "delete_tracks", "restore_tracks"):
+        assert track_tool in names
+    assert len(names) == 32

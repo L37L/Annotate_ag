@@ -34,6 +34,18 @@ from .llm import tool_schema
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class _FrameRef:
+    """视频抽样分析帧的轻量引用，供探测逻辑复用图片探测内核。"""
+
+    abs_path: str
+    rel_path: str
+    width: int
+    height: int
+    frame_index: int = 0
+    timestamp: float = 0.0
+
+
 class ToolError(RuntimeError):
     """工具执行失败。错误信息会回灌给 LLM，所以要写得可操作。"""
 
@@ -113,6 +125,11 @@ _TOOL_ORDER = (
     "vlm_review_task",
     "list_annotations",
     "list_zero_detection_images",
+    "list_tracks",
+    "verify_tracks",
+    "change_track_class",
+    "delete_tracks",
+    "restore_tracks",
     "list_tasks",
     "get_task_status",
     "list_imports",
@@ -134,22 +151,24 @@ def tool_schemas() -> list[dict[str, Any]]:
     return [
         tool_schema(
             "folder_stats",
-            "统计一个文件夹里有多少张图片、尺寸分布、总大小。"
-            "只读元信息，不解码像素，几万张图也能秒回。",
+            "统计一个文件夹里有多少张图片、尺寸分布、总大小（图片项目）。"
+            "视频项目无需 path：返回本项目唯一视频的时长/分辨率/分析帧网格/代理与标注统计。"
+            "只读元信息，不解码像素。",
             {
-                "path": {"type": "string", "description": "文件夹绝对路径"},
+                "path": {"type": "string", "description": "图片文件夹绝对路径（视频项目可省略）"},
                 "recursive": {"type": "boolean", "description": "是否递归子目录，默认 true"},
             },
-            required=["path"],
+            required=[],
         ),
         tool_schema(
             "list_images_sample",
-            "列出文件夹里若干张图片的相对路径，用于确认目录选对了没有。",
+            "列出文件夹里若干张图片的相对路径，用于确认目录选对了没有（图片项目）。"
+            "视频项目无需 path：返回抽样分析帧索引/时间戳。",
             {
-                "path": {"type": "string", "description": "文件夹绝对路径"},
+                "path": {"type": "string", "description": "图片文件夹绝对路径（视频项目可省略）"},
                 "n": {"type": "integer", "description": "抽样张数，默认 8"},
             },
-            required=["path"],
+            required=[],
         ),
         tool_schema(
             "read_annotation_file",
@@ -168,10 +187,11 @@ def tool_schemas() -> list[dict[str, Any]]:
             "probe_prompt",
             "【关键】抽样试跑：用指定提示词在若干张图上跑一次 SAM3，"
             "返回每张图的检出数、分数分布、框尺寸分布等**统计数字**，"
-            "并生成一张拼图供人查看。用于判断提示词是否有效、阈值是否合适。"
+            "并生成一张拼图供人查看。视频项目自动抽样本项目的规范分析帧（复用图片"
+            "探测的统计与拼图逻辑，仅作抽样帧预览；视频项目不支持分块）。"
             "成本与图片总量无关，只与抽样数有关。"
             "传 thresholds 时只推理一次（按最低阈值），再按分数分档统计各阈值的"
-            "检出数/零检出率；分块与全图的分数分布不同，必须分别探测。",
+            "检出数/零检出率；图片项目分块与全图的分数分布不同，必须分别探测。",
             {
                 "prompt": {"type": "string", "description": "英文提示词，如 ship / person"},
                 "n": {"type": "integer", "description": "抽样张数，默认 12"},
@@ -386,6 +406,80 @@ def tool_schemas() -> list[dict[str, Any]]:
             },
         ),
         tool_schema(
+            "list_tracks",
+            "【视频项目】查询当前项目视频的轨道：按类别/确认状态/来源/分数/帧范围"
+            "筛选和排序，返回 track_id、起止帧、帧数、分数、source、是否已删除。"
+            "用于复核和清理；total 符合条件总数不受 limit 影响。",
+            {
+                "class_name": {"type": "string", "description": "只看某个类别（中/英文均可）"},
+                "status": {
+                    "type": "string",
+                    "enum": ["all", "verified", "unverified", "deleted"],
+                    "description": "确认状态过滤，默认 all（不含已删除）",
+                },
+                "source": {
+                    "type": "string",
+                    "enum": ["auto", "manual", "edited", "verified", "imported"],
+                    "description": "按来源过滤（可选）",
+                },
+                "min_score": {"type": "number", "description": "最低分（含）"},
+                "max_score": {"type": "number", "description": "最高分（含）"},
+                "start_frame": {"type": "integer", "description": "轨道起始帧 >= 该值（可选）"},
+                "end_frame": {"type": "integer", "description": "轨道结束帧 <= 该值（可选）"},
+                "include_deleted": {"type": "boolean", "description": "是否包含已软删除轨道"},
+                "order_by": {
+                    "type": "string",
+                    "enum": ["score_asc", "score_desc", "start_frame", "frame_count_desc", "id"],
+                    "description": "排序方式，默认 score_asc",
+                },
+                "limit": {"type": "integer", "description": "返回条数，默认 20，最多 200"},
+                "offset": {"type": "integer", "description": "跳过前多少条"},
+            },
+            required=[],
+        ),
+        tool_schema(
+            "verify_tracks",
+            "【视频项目】确认或取消确认若干轨道（可恢复，非破坏性）。"
+            "track_ids 来自 list_tracks。",
+            {
+                "track_ids": {"type": "array", "items": {"type": "integer"},
+                              "description": "要确认/取消确认的轨道 id"},
+                "verified": {"type": "boolean", "description": "true=确认，false=取消确认，默认 true"},
+            },
+            required=["track_ids"],
+        ),
+        tool_schema(
+            "change_track_class",
+            "【视频项目】修改若干轨道的类别。track_ids 来自 list_tracks，"
+            "class_name 可用项目类别中文名/英文名。",
+            {
+                "track_ids": {"type": "array", "items": {"type": "integer"},
+                              "description": "要改类别的轨道 id"},
+                "class_name": {"type": "string", "description": "目标类别名（中/英文均可）"},
+            },
+            required=["track_ids", "class_name"],
+        ),
+        tool_schema(
+            "delete_tracks",
+            "【视频项目】软删除指定轨道（可恢复）。**不会立即执行**：会生成确认卡片，"
+            "用户确认后才真正删除。",
+            {
+                "track_ids": {"type": "array", "items": {"type": "integer"},
+                              "description": "要删除的轨道 id（最多 200 条）"},
+                "reason": {"type": "string", "description": "为什么删（显示在确认卡片上）"},
+            },
+            required=["track_ids"],
+        ),
+        tool_schema(
+            "restore_tracks",
+            "【视频项目】恢复已软删除的轨道。",
+            {
+                "track_ids": {"type": "array", "items": {"type": "integer"},
+                              "description": "要恢复的轨道 id"},
+            },
+            required=["track_ids"],
+        ),
+        tool_schema(
             "list_tasks",
             "列出本项目已有的标注任务及其进度。",
             {"limit": {"type": "integer", "description": "最多返回几条，默认 10"}},
@@ -503,15 +597,32 @@ def tool_schemas() -> list[dict[str, Any]]:
         tool_schema(
             "create_task",
             "生成一张「标注计划卡片」等用户确认。**不会立刻开工**——用户在前端点头后"
-            "任务才真正创建。**必须先对同一个提示词调用过 probe_prompt**；开启分块还"
-            "必须先 compare_tiling 且建议为 enabled=true，否则工具会拒绝。"
+            "任务才真正创建。**必须先对同一个提示词调用过 probe_prompt**；"
+            "图片项目开启分块还必须先 compare_tiling 且建议为 enabled=true，否则拒绝。"
             "单类别用 prompt+class_name；多类别用 classes，且**每个类别的 prompt 都要先"
-            "probe**，开分块时每个类别都要有 compare_tiling 对照。"
+            "probe**。视频项目（唯一视频）使用 prompt_frame/confidence/"
+            "min_track_frames/propagation_direction/replace_auto 等视频方法参数，忽略"
+            "tiling/precision/limit/image_ids。"
             "confidence/tiling 留空时自动采用 probe 推荐值。"
-            "多类别时每个类别可以使用各自的 confidence / NMS；留空时 confidence 用"
-            "该类 probe 建议、NMS 继承任务级。若各类最终阈值不同，汇报时要逐类说明。"
-            "调用后请把「要处理多少张图、哪些类别、什么阈值」清楚地告诉用户。",
+            "调用后请把处理范围、类别、阈值（及视频提示帧）清楚地告诉用户。",
             {
+                "prompt_frame": {
+                    "type": "integer",
+                    "description": "【视频项目】做文本检测的规范分析帧索引，默认 0",
+                },
+                "min_track_frames": {
+                    "type": "integer",
+                    "description": "【视频项目】轨道最少保留帧数，默认 3",
+                },
+                "propagation_direction": {
+                    "type": "string",
+                    "enum": ["auto", "both", "forward", "backward"],
+                    "description": "【视频项目】从提示帧传播方向，默认 auto",
+                },
+                "replace_auto": {
+                    "type": "boolean",
+                    "description": "【视频项目】重跑时是否替换旧的未确认自动轨道，默认 true",
+                },
                 "prompt": {
                     "type": "string",
                     "description": "英文提示词（单类别时用；多类别请用 classes）",
@@ -648,17 +759,57 @@ def tool_schemas() -> list[dict[str, Any]]:
         ),
         tool_schema(
             "export_dataset",
-            "生成当前项目的数据集导出确认卡片：只计算预览（数量、划分、类别分布、"
-            "警告、输出目录），不写盘；用户确认卡片后才会真正导出。与导出页参数对齐："
-            "format、split_mode、ratios、seed、stratified、image_mode、only_verified、"
-            "include_empty、output_name、class_names 全部可选；用户已经说出的设置直接"
-            "填入对应参数，未提到的留空使用默认值（yolo-detect、单文件夹、symlink、"
-            "包含空图），用户还能在卡片上修改并实时预览。",
+            "生成当前项目的数据集导出确认卡片：只计算预览（数量、类别分布、"
+            "警告、输出目录），不写盘；用户确认卡片后才会真正导出。图片项目与导出页"
+            "参数对齐：format、split_mode、ratios、seed、stratified、image_mode、"
+            "only_verified、include_empty、output_name、class_names。"
+            "视频项目（一视频一项目、不划分）支持 kind（coco-video / frame-dataset / "
+            "overlay-mp4）及对应帧/轨道/分辨率选项；不要传 split_mode/ratios。"
+            "用户已说出的设置直接填入，未提到的留空使用默认值，用户还能在卡片上修改并实时预览。",
             {
+                "kind": {
+                    "type": "string",
+                    "enum": ["coco-video", "frame-dataset", "overlay-mp4"],
+                    "description": "【视频项目】导出产物，默认 coco-video",
+                },
                 "format": {
                     "type": "string",
                     "enum": ["yolo-detect", "yolo-segment", "coco", "voc", "labelme"],
-                    "description": "导出格式/方法，默认 yolo-detect",
+                    "description": "导出格式/方法，默认 yolo-detect（视频 frame-dataset 使用）",
+                },
+                "frame_start": {"type": "integer", "description": "【视频项目】起始分析帧索引，默认 0"},
+                "frame_end": {"type": "integer", "description": "【视频项目】结束分析帧索引（可选）"},
+                "frame_stride": {"type": "integer", "description": "【视频项目】帧步长，默认 1"},
+                "only_annotated_frames": {
+                    "type": "boolean",
+                    "description": "【视频项目】是否只导出有轨道的帧，默认 true",
+                },
+                "video_mode": {
+                    "type": "string",
+                    "enum": ["symlink", "copy", "none"],
+                    "description": "【视频项目】视频文件/帧图像处理方式，默认 symlink（帧数据集常用 copy/none）",
+                },
+                "segmentation_format": {
+                    "type": "string",
+                    "enum": ["rle", "polygon"],
+                    "description": "【视频项目】COCO-Video 分割格式，默认 rle",
+                },
+                "frame_size": {
+                    "type": "string",
+                    "enum": ["original", "analysis", "max_side"],
+                    "description": "【视频项目】导出帧分辨率，默认 original",
+                },
+                "frame_max_side": {"type": "integer", "description": "【视频项目】自定义长边像素"},
+                "image_format": {
+                    "type": "string",
+                    "enum": ["jpg", "png"],
+                    "description": "【视频项目】抽取帧图片格式，默认 jpg",
+                },
+                "overlay_fps": {"type": "number", "description": "【视频项目】叠加预览帧率，0=按分析帧率"},
+                "burn_score": {"type": "boolean", "description": "【视频项目】叠加标签是否显示分数"},
+                "materialize_frames": {
+                    "type": "boolean",
+                    "description": "【视频项目】COCO-Video 是否同时落盘帧图像，默认 true",
                 },
                 "split_mode": {
                     "type": "string",
@@ -740,6 +891,8 @@ class ToolRegistry:
 
     def __init__(self, ctx: ToolContext):
         self.ctx = ctx
+        project = repo.get_project(ctx.project_id) if ctx.project_id else None
+        self.media_type = str((project or {}).get("media_type") or "image")
         self._impl = {
             "folder_stats": self._folder_stats,
             "list_images_sample": self._list_images_sample,
@@ -755,6 +908,11 @@ class ToolRegistry:
             "vlm_review_task": self._vlm_review_task,
             "list_annotations": self._list_annotations,
             "list_zero_detection_images": self._list_zero_detection_images,
+            "list_tracks": self._list_tracks,
+            "verify_tracks": self._verify_tracks,
+            "change_track_class": self._change_track_class,
+            "delete_tracks": self._delete_tracks,
+            "restore_tracks": self._restore_tracks,
             "list_tasks": self._list_tasks,
             "get_task_status": self._get_task_status,
             "list_imports": self._list_imports,
@@ -769,6 +927,22 @@ class ToolRegistry:
             "list_exports": self._list_exports,
             "ask_human": self._ask_human,
         }
+        self._image_only = {
+            "read_annotation_file", "compare_tiling", "probe_variants",
+            "recommend_params", "name_crop", "inspect_image", "score_crop",
+            "verify_annotation", "vlm_review_task", "list_annotations",
+            "list_zero_detection_images", "list_imports", "analyze_annotations",
+            "dedupe_annotations", "list_review_queue", "flag_for_review",
+            "delete_annotations", "create_comparison",
+        }
+        self._video_only = {
+            "list_tracks", "verify_tracks", "change_track_class",
+            "delete_tracks", "restore_tracks",
+        }
+
+    @property
+    def is_video(self) -> bool:
+        return self.media_type == "video"
 
     def schemas(self) -> list[dict[str, Any]]:
         return tool_schemas()
@@ -779,6 +953,13 @@ class ToolRegistry:
         if impl is None:
             return {"ok": False, "error": f"未知工具 {name!r}",
                     "available": sorted(self._impl)}
+        if self.is_video and name in self._image_only:
+            return {"ok": False, "error": f"视频项目不支持工具 {name!r}",
+                    "hint": "视频项目请使用探针/计划卡/任务/轨道工具/导出工具；"
+                            "交互拉框和加点新增轨道由用户在前端画面完成。"}
+        if not self.is_video and name in self._video_only:
+            return {"ok": False, "error": f"工具 {name!r} 仅用于视频项目",
+                    "hint": "图片项目请使用 list_annotations / delete_annotations 等图片工具。"}
         # 每次工具调用都有自己的整体 deadline；长任务在内部循环里主动检查。
         try:
             limit = float(get_config().get("agent.tool_deadline_seconds", 900) or 0)
@@ -808,7 +989,63 @@ class ToolRegistry:
     # 查询类
     # ------------------------------------------------------------------ #
 
-    def _folder_stats(self, path: str, recursive: bool = True) -> dict[str, Any]:
+    def _project_video(self) -> dict[str, Any]:
+        from ..services import media, video_store
+
+        video = media.project_video(self.ctx.project_id)
+        if video is None:
+            raise ToolError("项目里还没有视频，请先导入唯一视频")
+        video["track_counts"] = video_store.video_track_counts(int(video["id"]))
+        return video
+
+    def _folder_stats(self, path: str = "", recursive: bool = True) -> dict[str, Any]:
+        if self.is_video:
+            from ..services import video_media, video_store, video_tasks
+
+            video = self._project_video()
+            video["browser_playable"] = video_media.browser_playable(video)
+            tasks = video_store.list_tasks(self.ctx.project_id, limit=5)
+            for t in tasks:
+                if t.get("media_type") == "video":
+                    t["progress"] = video_tasks.task_progress(t["id"])
+            return {
+                "ok": True,
+                "media_type": "video",
+                "video_id": int(video["id"]),
+                "name": Path(str(video.get("rel_path") or "video")).name,
+                "rel_path": video.get("rel_path") or "",
+                "width": int(video.get("width") or 0),
+                "height": int(video.get("height") or 0),
+                "fps": float(video.get("fps") or 0),
+                "duration": float(video.get("duration") or 0),
+                "frame_count": int(video.get("frame_count") or 0),
+                "codec": video.get("codec") or "",
+                "container": video.get("container") or "",
+                "analysis_fps": float(video.get("analysis_fps") or 0),
+                "analysis_width": int(video.get("analysis_width") or 0),
+                "analysis_height": int(video.get("analysis_height") or 0),
+                "analysis_frame_count": int(video.get("analysis_frame_count") or 0),
+                "start_sec": float(video.get("start_sec") or 0),
+                "end_sec": video.get("end_sec"),
+                "browser_playable": bool(video.get("browser_playable")),
+                "proxy_state": video.get("proxy_state") or "",
+                "proxy_error": video.get("proxy_error") or "",
+                "status": video.get("status") or "",
+                "track_counts": video.get("track_counts") or {},
+                "classes": [
+                    {"id": int(c["id"]), "name": c["name"], "name_en": c.get("name_en") or ""}
+                    for c in repo.list_classes(self.ctx.project_id)
+                ],
+                "recent_tasks": [
+                    {"id": t["id"], "name": t.get("name") or "",
+                     "state": t.get("state") or "", "progress": t.get("progress")}
+                    for t in tasks
+                ],
+                "note": "项目只有一个视频；请用 probe_prompt 抽样分析帧探测，"
+                        "再通过 create_task 计划卡片确认创建视频跟踪任务。",
+            }
+        if not str(path or "").strip():
+            raise ToolError("图片项目需要提供文件夹绝对路径 path")
         try:
             resolved = storage.resolve_dir(path)
         except storage.PathNotAllowed as exc:
@@ -824,7 +1061,31 @@ class ToolRegistry:
         self._remember_folder(str(resolved))
         return summary
 
-    def _list_images_sample(self, path: str, n: int = 8) -> dict[str, Any]:
+    def _list_images_sample(self, path: str = "", n: int = 8) -> dict[str, Any]:
+        if self.is_video:
+            from ..services import video_media
+
+            video = self._project_video()
+            total = int(video.get("analysis_frame_count") or 0)
+            if total <= 0:
+                raise ToolError("视频没有可用的规范分析帧")
+            picked = _sample_frame_indices(total, n)
+            return {
+                "ok": True,
+                "media_type": "video",
+                "video_id": int(video["id"]),
+                "count": total,
+                "sample": [{
+                    "frame_index": idx,
+                    "timestamp": round(video_media.frame_timestamp(video, idx), 3),
+                    "rel_path": f"frame_{idx:06d}.jpg",
+                    "width": int(video.get("analysis_width") or video.get("width") or 0),
+                    "height": int(video.get("analysis_height") or video.get("height") or 0),
+                } for idx in picked],
+                "note": "视频以规范分析帧网格抽样；具体探测请用 probe_prompt。",
+            }
+        if not str(path or "").strip():
+            raise ToolError("图片项目需要提供文件夹绝对路径 path")
         try:
             resolved = storage.resolve_dir(path)
         except (storage.PathNotAllowed, storage.PathNotFound) as exc:
@@ -914,13 +1175,23 @@ class ToolRegistry:
         }
 
     def _list_tasks(self, limit: int = 10) -> dict[str, Any]:
-        return {"tasks": repo.list_tasks(self.ctx.project_id, limit=int(limit))}
+        from ..services import video_tasks
+
+        tasks = repo.list_tasks(self.ctx.project_id, limit=int(limit))
+        for t in tasks:
+            if str(t.get("media_type") or "image") == "video":
+                t["progress"] = video_tasks.task_progress(t["id"])
+        return {"tasks": tasks}
 
     def _get_task_status(self, task_id: str) -> dict[str, Any]:
+        from ..services import media
+
         try:
-            return task_service.summarize(task_id)
-        except task_service.TaskError as exc:
-            raise ToolError(str(exc)) from exc
+            return media.summarize_task(task_id)
+        except Exception as exc:  # noqa: BLE001 - TaskError/VideoTaskError 均为 ValueError
+            if isinstance(exc, ValueError):
+                raise ToolError(str(exc)) from exc
+            raise
 
     def _list_imports(self, limit: int = 10) -> dict[str, Any]:
         """列出导入批次及每个批次覆盖的类别，供对比任务选类别。"""
@@ -1154,6 +1425,257 @@ class ToolRegistry:
         }
 
     # ------------------------------------------------------------------ #
+    # 视频轨道复核/清理
+    # ------------------------------------------------------------------ #
+
+    def _project_track(self, track_id: int) -> dict[str, Any] | None:
+        from ..services import video_store
+
+        track = video_store.get_track(int(track_id))
+        if track is None:
+            return None
+        video = video_store.get_video(int(track["video_id"]))
+        if video is None or str(video.get("project_id")) != self.ctx.project_id:
+            return None
+        if not track.get("class_name"):
+            cls = repo.get_class(int(track.get("class_id") or 0))
+            if cls is not None and str(cls.get("project_id")) == self.ctx.project_id:
+                track["class_name"] = str(cls.get("name") or "")
+        return track
+
+    def _resolve_project_class(self, class_name: str) -> dict[str, Any]:
+        wanted = str(class_name or "").strip().casefold()
+        if not wanted:
+            raise ToolError("class_name 不能为空")
+        classes = repo.list_classes(self.ctx.project_id)
+        for c in classes:
+            names = [c.get("name"), c.get("name_en"), *(c.get("synonyms_json") or [])]
+            if any(str(n or "").strip().casefold() == wanted for n in names):
+                return c
+        available = "、".join(f"{c['name']}({c.get('name_en') or ''})" for c in classes)
+        raise ToolError(
+            f"类别 {class_name!r} 不在当前项目中；可用类别：{available or '（无）'}"
+        )
+
+    @staticmethod
+    def _track_summary(t: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "track_id": int(t["id"]),
+            "class_id": int(t["class_id"]),
+            "class_name": t.get("class_name") or "",
+            "source": t.get("source") or "auto",
+            "verified": (t.get("source") == "verified"),
+            "score": round(float(t.get("score") or 0), 3),
+            "start_frame": int(t.get("start_frame") or 0),
+            "end_frame": int(t.get("end_frame") or 0),
+            "frame_count": int(t.get("frame_count") or 0),
+            "prompt": t.get("prompt") or "",
+            "deleted": bool(t.get("deleted_at")),
+        }
+
+    def _list_tracks(
+        self,
+        class_name: str = "",
+        status: str = "all",
+        source: str = "",
+        min_score: float | None = None,
+        max_score: float | None = None,
+        start_frame: int | None = None,
+        end_frame: int | None = None,
+        include_deleted: bool = False,
+        order_by: str = "score_asc",
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        from ..services import video_store
+
+        video = self._project_video()
+        class_id: int | None = None
+        if str(class_name or "").strip():
+            class_id = int(self._resolve_project_class(class_name)["id"])
+        need_deleted = bool(include_deleted) or status == "deleted"
+        rows = video_store.list_tracks(
+            int(video["id"]), class_id=class_id, include_deleted=need_deleted,
+        )
+        if status and status not in ("all",):
+            if status == "deleted":
+                rows = [t for t in rows if t.get("deleted_at")]
+            elif status == "verified":
+                rows = [t for t in rows if not t.get("deleted_at") and t.get("source") == "verified"]
+            elif status == "unverified":
+                rows = [t for t in rows if not t.get("deleted_at") and t.get("source") != "verified"]
+            else:
+                raise ToolError("status 只能是 all/verified/unverified/deleted")
+        elif not include_deleted:
+            rows = [t for t in rows if not t.get("deleted_at")]
+        if source:
+            rows = [t for t in rows if str(t.get("source") or "auto") == source]
+        if min_score is not None:
+            rows = [t for t in rows if float(t.get("score") or 0) >= float(min_score)]
+        if max_score is not None:
+            rows = [t for t in rows if float(t.get("score") or 0) <= float(max_score)]
+        if start_frame is not None:
+            rows = [t for t in rows if int(t.get("start_frame") or 0) >= int(start_frame)]
+        if end_frame is not None:
+            rows = [t for t in rows if int(t.get("end_frame") or 0) <= int(end_frame)]
+
+        key_funcs = {
+            "score_asc": lambda t: (float(t.get("score") or 0), int(t["id"])),
+            "score_desc": lambda t: (-float(t.get("score") or 0), int(t["id"])),
+            "start_frame": lambda t: (int(t.get("start_frame") or 0), int(t["id"])),
+            "frame_count_desc": lambda t: (-int(t.get("frame_count") or 0), int(t["id"])),
+            "id": lambda t: int(t["id"]),
+        }
+        if order_by not in key_funcs:
+            raise ToolError("order_by 只能是 score_asc/score_desc/start_frame/frame_count_desc/id")
+        rows = sorted(rows, key=key_funcs[order_by])
+        total = len(rows)
+        off = max(0, int(offset))
+        lim = max(1, min(int(limit), 200))
+        page = rows[off:off + lim]
+        return {
+            "ok": True,
+            "media_type": "video",
+            "video_id": int(video["id"]),
+            "total": total,
+            "returned": len(page),
+            "tracks": [self._track_summary(t) for t in page],
+            "counts": video_store.video_track_counts(int(video["id"])),
+        }
+
+    def _verify_tracks(self, track_ids: list[int], verified: bool = True) -> dict[str, Any]:
+        from .. import db
+        from ..services import video_store
+
+        ids = [int(i) for i in dict.fromkeys(track_ids or [])][:200]
+        if not ids:
+            raise ToolError("track_ids 不能为空")
+        updated: list[int] = []
+        skipped: list[int] = []
+        for tid in ids:
+            if self._project_track(tid) is None:
+                skipped.append(tid)
+                continue
+            video_store.verify_track(tid, bool(verified))
+            updated.append(tid)
+        if not updated:
+            raise ToolError("这些轨道不存在或不属于当前项目")
+        for tid in updated:
+            tr = video_store.get_track(tid)
+            if tr:
+                db.emit_event("video_track_updated", {
+                    "video_id": int(tr["video_id"]), "track_id": int(tid),
+                })
+        return {
+            "ok": True,
+            "verified": bool(verified),
+            "updated": len(updated),
+            "track_ids": updated,
+            "skipped": skipped,
+        }
+
+    def _change_track_class(self, track_ids: list[int], class_name: str) -> dict[str, Any]:
+        from .. import db
+        from ..services import video_store
+
+        ids = [int(i) for i in dict.fromkeys(track_ids or [])][:200]
+        if not ids:
+            raise ToolError("track_ids 不能为空")
+        cls = self._resolve_project_class(class_name)
+        updated: list[int] = []
+        skipped: list[int] = []
+        for tid in ids:
+            track = self._project_track(tid)
+            if track is None:
+                skipped.append(tid)
+                continue
+            if int(track["class_id"]) != int(cls["id"]):
+                source = str(track.get("source") or "auto")
+                if source == "auto":
+                    source = "edited"
+                video_store.update_track(tid, class_id=int(cls["id"]), source=source)
+            updated.append(tid)
+            db.emit_event("video_track_updated", {
+                "video_id": int(track["video_id"]), "track_id": int(tid),
+            })
+        if not updated:
+            raise ToolError("这些轨道不存在或不属于当前项目")
+        return {
+            "ok": True,
+            "class_id": int(cls["id"]),
+            "class_name": cls["name"],
+            "updated": len(updated),
+            "track_ids": updated,
+            "skipped": skipped,
+        }
+
+    def _delete_tracks(self, track_ids: list[int], reason: str = "") -> dict[str, Any]:
+        ids = [int(i) for i in dict.fromkeys(track_ids or [])][:200]
+        if not ids:
+            raise ToolError("track_ids 不能为空")
+        valid: list[int] = []
+        preview: list[dict[str, Any]] = []
+        for tid in ids:
+            track = self._project_track(tid)
+            if track is None or track.get("deleted_at"):
+                continue
+            valid.append(tid)
+            preview.append(self._track_summary(track))
+        if not valid:
+            raise ToolError("这些轨道不存在、已删除或不属于当前项目")
+        return {
+            "needs_confirmation": True,
+            "action": "delete_tracks",
+            "media_type": "video",
+            "track_ids": valid,
+            "tracks": preview,
+            "count": len(valid),
+            "reason": reason,
+            "note": "已生成删除确认卡片，等待用户确认。**不要**在回复里声称已经删除；"
+                    "用户点头后才会软删除。",
+        }
+
+    def apply_delete_tracks(self, track_ids: list[int]) -> dict[str, Any]:
+        from ..services import video_store
+
+        deleted: list[int] = []
+        for tid in track_ids:
+            if self._project_track(int(tid)) is None:
+                continue
+            if video_store.soft_delete_track(int(tid)):
+                deleted.append(int(tid))
+        return {
+            "ok": True,
+            "deleted": len(deleted),
+            "track_ids": deleted,
+            "note": "已软删除（可恢复），可用 list_tracks(include_deleted=true) 查看。",
+        }
+
+    def _restore_tracks(self, track_ids: list[int]) -> dict[str, Any]:
+        from ..services import video_store
+
+        ids = [int(i) for i in dict.fromkeys(track_ids or [])][:200]
+        if not ids:
+            raise ToolError("track_ids 不能为空")
+        restored: list[int] = []
+        skipped: list[int] = []
+        for tid in ids:
+            track = self._project_track(tid)
+            if track is None or not track.get("deleted_at"):
+                skipped.append(tid)
+                continue
+            if video_store.restore_track(tid):
+                restored.append(tid)
+        if not restored:
+            raise ToolError("这些轨道不存在或没有处于已删除状态")
+        return {
+            "ok": True,
+            "restored": len(restored),
+            "track_ids": restored,
+            "skipped": skipped,
+        }
+
+    # ------------------------------------------------------------------ #
     # 探测（最关键的一步）
     # ------------------------------------------------------------------ #
 
@@ -1173,23 +1695,73 @@ class ToolRegistry:
         接口没有负向输入，所以负词不改变检出，只改变「这条检出有多像目标
         而不是背景里常见的东西」这一证据。
         """
-        source = (self.ctx.draft_spec.get("images") or {}).get("source")
-        if not source:
-            raise ToolError("还不知道要标注哪个文件夹。请先用 folder_stats 确认路径，"
-                            "或调用 ask_human 问用户。")
+        is_video = self.is_video
+        video: dict[str, Any] | None = None
+        frame_meta: list[dict[str, Any]] = []
+        if is_video:
+            if tiling:
+                raise ToolError(
+                    "视频项目不支持分块（tiling）；请用 tiling=false 调用 probe_prompt。"
+                )
+            from ..services import video_media
 
-        try:
-            resolved_source = storage.resolve_dir(source)
-        except (storage.PathNotAllowed, storage.PathNotFound) as exc:
-            raise ToolError(str(exc)) from exc
-        refs = _cached_refs(resolved_source)
-        if not refs:
-            raise ToolError(f"文件夹里没有图片：{source}")
+            video = self._project_video()
+            total_frames = int(video.get("analysis_frame_count") or 0)
+            if total_frames <= 0:
+                raise ToolError("视频没有可用的规范分析帧，无法探测")
+            n = max(1, min(int(n), 8))
+            indices = _sample_frame_indices(total_frames, n)
+            cache_dir = storage.video_dir(int(video["id"])) / "probe_frames"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            aw = int(video.get("analysis_width") or video.get("width") or 0)
+            ah = int(video.get("analysis_height") or video.get("height") or 0)
+            refs: list[Any] = []
+            for idx in indices:
+                dst = cache_dir / f"frame_{idx:06d}.jpg"
+                if not (dst.is_file() and dst.stat().st_size > 0):
+                    ts = video_media.frame_timestamp(video, idx)
+                    ok = video_media.extract_frame_jpeg(
+                        video["abs_path"], ts, dst, width=aw, height=ah,
+                    )
+                    if not ok:
+                        continue
+                ts = video_media.frame_timestamp(video, idx)
+                ref = _FrameRef(
+                    abs_path=str(dst.resolve()),
+                    rel_path=f"frame_{idx:06d}.jpg",
+                    width=aw or int(video.get("width") or 0),
+                    height=ah or int(video.get("height") or 0),
+                    frame_index=idx,
+                    timestamp=ts,
+                )
+                refs.append(ref)
+                frame_meta.append({
+                    "frame_index": idx,
+                    "timestamp": round(ts, 3),
+                    "file": ref.rel_path,
+                })
+            if not refs:
+                raise ToolError("无法从视频抽取分析帧用于探测，请检查视频文件是否可读")
+            sampled = refs
+            n = len(sampled)
+        else:
+            source = (self.ctx.draft_spec.get("images") or {}).get("source")
+            if not source:
+                raise ToolError("还不知道要标注哪个文件夹。请先用 folder_stats 确认路径，"
+                                "或调用 ask_human 问用户。")
 
-        n = max(1, min(int(n), 32))
-        # 按图幅分层抽样：纯随机在“小图占多数”的文件夹里抽不到大图，
-        # 而 probe 的零检出率/目标相对尺寸恰恰对图幅敏感。
-        sampled = storage.sample_refs_stratified(refs, n, seed=0)
+            try:
+                resolved_source = storage.resolve_dir(source)
+            except (storage.PathNotAllowed, storage.PathNotFound) as exc:
+                raise ToolError(str(exc)) from exc
+            refs = _cached_refs(resolved_source)
+            if not refs:
+                raise ToolError(f"文件夹里没有图片：{source}")
+
+            n = max(1, min(int(n), 32))
+            # 按图幅分层抽样：纯随机在“小图占多数”的文件夹里抽不到大图，
+            # 而 probe 的零检出率/目标相对尺寸恰恰对图幅敏感。
+            sampled = storage.sample_refs_stratified(refs, n, seed=0)
         scan_thresholds = _normalize_thresholds(thresholds)
         scan_min = min([float(confidence), *scan_thresholds]) if scan_thresholds \
             else float(confidence)
@@ -1379,11 +1951,12 @@ class ToolRegistry:
         stats = {
             "prompt": prompt,
             "confidence": confidence,
-            "tiling": tiling,
+            "tiling": False if is_video else tiling,
+            "media_type": "video" if is_video else "image",
             "sampled": len(per_image),
             "sample_summary": {
                 "n": len(sampled),
-                "strata": max(1, min(3, n, len(refs))),
+                "strata": 1 if is_video else max(1, min(3, n, len(refs))),
                 "short_side_min": sampled_sides[0] if sampled_sides else None,
                 "short_side_median": (
                     sampled_sides[len(sampled_sides) // 2] if sampled_sides else None
@@ -1428,6 +2001,15 @@ class ToolRegistry:
                 sorted(short_sides)[len(short_sides) // 2] if short_sides else None
             ),
         }
+        if is_video and video is not None:
+            stats["video_id"] = int(video["id"])
+            stats["video_name"] = Path(str(video.get("rel_path") or "video")).name
+            stats["analysis_frame_count"] = int(video.get("analysis_frame_count") or 0)
+            stats["analysis_fps"] = float(video.get("analysis_fps") or 0)
+            stats["sampled_frames"] = frame_meta
+            stats["frames_with_zero_detection"] = zero
+            stats["mean_per_frame"] = stats.get("mean_per_image")
+            stats["probe_mode"] = "sampled_analysis_frames"
         if scan_thresholds:
             stats["threshold_scan"] = _threshold_scan(scores_by_image, scan_thresholds)
             stats["scan_min_confidence"] = round(float(scan_min), 3)
@@ -1446,17 +2028,21 @@ class ToolRegistry:
                 # 浏览器缓存到旧拼图。
                 digest = hashlib.sha1(
                     f"{prompt}|{confidence}|{int(bool(tiling))}|{n}|"
-                    f"{'|'.join(neg_texts)}".encode("utf-8"),
+                    f"{'|'.join(neg_texts)}|{self.media_type}|"
+                    f"{video['id'] if is_video and video else ''}".encode("utf-8"),
                 ).hexdigest()[:8]
-                mode = "tile" if tiling else "full"
+                mode = "video" if is_video else ("tile" if tiling else "full")
                 name = (
                     f"probe_{self.ctx.project_id}_{safe}_{mode}_{digest}_"
                     f"{len(sheet_items)}.jpg"
                 )
                 out = storage.sheet_path(name)
+                title_mode = "视频抽样分析帧" if is_video else (
+                    "分块" if tiling else "全图"
+                )
                 imageio.make_contact_sheet(
                     sheet_items, out, tile=320, cols=4,
-                    title=f"探测：{prompt}（{'分块' if tiling else '全图'}，"
+                    title=f"探测：{prompt}（{title_mode}，"
                           f"{len(sheet_items)} 张抽样，阈值 {confidence}）",
                 )
                 sheet_url = f"/api/sheets/{name}"
@@ -1466,6 +2052,10 @@ class ToolRegistry:
 
         stats["contact_sheet_url"] = sheet_url
         stats["note"] = (
+            "这是视频项目的抽样分析帧检测预览，拼图仅供**人**查看；"
+            "真正跨帧跟踪由后续视频任务执行。若 zero_rate 高且 mean_per_frame 很低，"
+            "通常说明提示词不对；视频任务不支持分块。"
+            if is_video else
             "拼图仅供**人**查看（当前文本模型无视觉能力）。"
             "若 zero_rate 高且 mean_per_image 很低，通常说明提示词不对或目标太小"
             "（后者可试 tiling=true）。"
@@ -1476,7 +2066,7 @@ class ToolRegistry:
         # 字符），threshold_scan / contact_sheet_url / note 必须排在它前面，
         # 否则小模型只能看到前几张图的明细，看不到阈值对照和拼图地址。
         stats["per_image"] = per_image
-        self.ctx.probe_cache[(prompt, bool(tiling))] = dict(stats)
+        self.ctx.probe_cache[(prompt, False if is_video else bool(tiling))] = dict(stats)
         return stats
 
     def _compare_tiling(self, prompt: str, n: int = 12, confidence: float = 0.35,
@@ -1560,7 +2150,13 @@ class ToolRegistry:
                 f"probe_prompt(prompt={prompt!r}, thresholds=[0.35, 0.45, 0.5])"
             )
         policy = _plan_policy()
-        if off is not None and on is not None:
+        if self.is_video:
+            advice = {
+                "enabled": False,
+                "reason": "视频项目使用抽样分析帧探测，任务不支持分块",
+                "metrics": {},
+            }
+        elif off is not None and on is not None:
             advice = _tiling_advice(off, on, policy)
         else:
             advice = {
@@ -1952,6 +2548,10 @@ class ToolRegistry:
                      nms_iou: float | None = None,
                      nms_containment: float | None = None,
                      nms_seam_containment: float | None = None,
+                     prompt_frame: int = 0,
+                     min_track_frames: int = 3,
+                     propagation_direction: str = "auto",
+                     replace_auto: bool = True,
                      ) -> dict[str, Any]:
         """**不直接建任务**，而是生成一张「计划确认卡片」等用户点头。
 
@@ -1972,7 +2572,17 @@ class ToolRegistry:
         每个类别的 probe 校准单独写入 ``classes[].review``。
 
         ``image_ids`` 用于「只补跑漏标的那几张」，避免为了 1 张图重跑全量。
+        视频项目按抽样分析帧 probe 协议生成 VideoTaskSpec，走视频参数分支。
         """
+        if self.is_video:
+            return self._create_video_task(
+                prompt=prompt, class_name=class_name, confidence=confidence,
+                name_en=name_en, synonyms=synonyms, negatives=negatives,
+                classes=classes, prompt_frame=prompt_frame,
+                min_track_frames=min_track_frames,
+                propagation_direction=propagation_direction,
+                replace_auto=replace_auto,
+            )
         from ..schemas import MethodSpec, TaskSpec
 
         source = (self.ctx.draft_spec.get("images") or {}).get("source")
@@ -2261,6 +2871,233 @@ class ToolRegistry:
                     "并提醒他查看探测拼图。",
         }
 
+    def _create_video_task(
+        self,
+        *,
+        prompt: str = "",
+        class_name: str = "",
+        confidence: float | None = None,
+        name_en: str = "",
+        synonyms: list[str] | None = None,
+        negatives: list[str] | None = None,
+        classes: list[dict[str, Any]] | None = None,
+        prompt_frame: int = 0,
+        min_track_frames: int = 3,
+        propagation_direction: str = "auto",
+        replace_auto: bool = True,
+    ) -> dict[str, Any]:
+        """视频项目计划卡片：复用图片的 probe 协议和类别解析。"""
+        from ..schemas import ClassSpec
+        from ..video_schemas import VideoMethodSpec, VideoTaskSpec
+
+        video = self._project_video()
+        n_frames = int(video.get("analysis_frame_count") or 0)
+        if n_frames <= 0:
+            raise ToolError("视频没有可用的规范分析帧，无法创建任务")
+        try:
+            prompt_frame = int(prompt_frame or 0)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("prompt_frame 必须是整数") from exc
+        if prompt_frame < 0 or prompt_frame >= n_frames:
+            raise ToolError(
+                f"prompt_frame 超出范围：应在 0..{n_frames - 1}（当前 {prompt_frame}）"
+            )
+        try:
+            min_track_frames = int(min_track_frames or 3)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("min_track_frames 必须是整数") from exc
+        if min_track_frames < 1:
+            raise ToolError("min_track_frames 必须 >= 1")
+        if propagation_direction not in ("auto", "both", "forward", "backward"):
+            raise ToolError("propagation_direction 只能是 auto/both/forward/backward")
+
+        def _terms(values: Any) -> list[str]:
+            if isinstance(values, str):
+                values = [values]
+            return [str(s).strip() for s in (values or []) if str(s).strip()]
+
+        def _opt_float(value: Any, field: str, idx: int) -> float | None:
+            if value is None or value == "":
+                return None
+            try:
+                return float(value)
+            except (TypeError, ValueError) as exc:
+                raise ToolError(f"classes[{idx}].{field} 必须是数字") from exc
+
+        plans: list[dict[str, Any]] = []
+        if classes:
+            for idx, raw in enumerate(classes):
+                if not isinstance(raw, dict):
+                    raise ToolError(f"classes[{idx}] 必须是对象")
+                name = str(raw.get("name") or "").strip()
+                cls_prompt = str(raw.get("prompt") or raw.get("name_en") or "").strip()
+                if not name or not cls_prompt:
+                    raise ToolError(f"classes[{idx}] 需要非空的 name 和 prompt")
+                plans.append({
+                    "name": name,
+                    "prompt": cls_prompt,
+                    "synonyms": _terms(raw.get("synonyms") or raw.get("synonyms_en")),
+                    "negatives": _terms(raw.get("negatives") or raw.get("negative_en")),
+                    "confidence": _opt_float(raw.get("confidence"), "confidence", idx),
+                })
+        else:
+            if not str(prompt).strip() or not str(class_name).strip():
+                raise ToolError("单类别需要 prompt 和 class_name；多类别改用 classes 数组")
+            plans.append({
+                "name": str(class_name).strip(),
+                "prompt": str(prompt).strip(),
+                "synonyms": _terms(synonyms),
+                "negatives": _terms(negatives),
+                "confidence": None,
+            })
+        seen_names: set[str] = set()
+        for plan in plans:
+            key = plan["name"].casefold()
+            if key in seen_names:
+                raise ToolError(f"类别名重复：{plan['name']!r}")
+            seen_names.add(key)
+
+        warnings: list[str] = []
+        probes: list[dict[str, Any]] = []
+        recs: list[dict[str, Any]] = []
+        recs_by_prompt: dict[str, dict[str, Any]] = {}
+        for plan in plans:
+            probe = self.ctx.probe_cache.get((plan["prompt"], False))
+            if probe is None or probe.get("media_type") != "video":
+                raise ToolError(
+                    f"视频任务必须先对 prompt={plan['prompt']!r} 调用 probe_prompt 抽样分析帧探测，"
+                    "再调用 create_task。"
+                )
+            if plan["prompt"] not in recs_by_prompt:
+                recs_by_prompt[plan["prompt"]] = self._recommend_for(plan["prompt"])
+            rec = recs_by_prompt[plan["prompt"]]
+            if plan["confidence"] is None:
+                plan["confidence"] = (
+                    float(confidence) if confidence is not None else float(rec["confidence"])
+                )
+            delta = float(plan["confidence"]) - float(rec["confidence"])
+            if abs(delta) >= 0.05:
+                warnings.append(
+                    f"类别 {plan['name']!r} 置信度 {float(plan['confidence']):.2f}"
+                    f"与探测建议 {float(rec['confidence']):.2f} 相差 {delta:+.2f}"
+                )
+            probes.append(probe)
+            recs.append(rec)
+        method_confidence = min(float(p["confidence"]) for p in plans)
+
+        spec_classes: list[dict[str, Any]] = []
+        for plan in plans:
+            spec_classes.append({
+                "name": plan["name"],
+                "name_en": plan["prompt"],
+                "synonyms_en": plan["synonyms"],
+                "negative_en": plan["negatives"],
+                "confidence": float(plan["confidence"]),
+            })
+        primary_prompt = plans[0]["prompt"]
+        method: dict[str, Any] = {
+            "prompt": primary_prompt,  # 供计划卡/拼图匹配与汇报使用（模型内部字段）
+            "prompt_frame": prompt_frame,
+            "confidence": method_confidence,
+            "min_track_frames": min_track_frames,
+            "propagation_direction": propagation_direction,
+            "replace_auto": bool(replace_auto),
+        }
+        # 校验 VideoMethodSpec / ClassSpec
+        try:
+            VideoMethodSpec.model_validate(
+                {k: v for k, v in method.items() if k != "prompt"}
+            )
+            for c in spec_classes:
+                ClassSpec.model_validate(c)
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(f"视频任务参数不合法：{exc}") from exc
+        spec = {
+            "intent": "annotate",
+            "project_id": self.ctx.project_id,
+            "video_ids": [int(video["id"])],
+            "classes": spec_classes,
+            "method": method,
+        }
+        try:
+            VideoTaskSpec.model_validate(spec)
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(f"视频任务参数不合法：{exc}") from exc
+
+        preview = {
+            "media_type": "video",
+            "video_id": int(video["id"]),
+            "video_name": Path(str(video.get("rel_path") or "video")).name,
+            "duration": float(video.get("duration") or 0),
+            "analysis_fps": float(video.get("analysis_fps") or 0),
+            "analysis_frame_count": n_frames,
+            "prompt_frame": prompt_frame,
+            "class_count": len(plans),
+        }
+
+        def _card_probe(stats: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "prompt": stats.get("prompt") or "",
+                "media_type": "video",
+                "sampled": stats.get("sampled"),
+                "total_detections": stats.get("total_detections"),
+                "images_with_zero_detection": stats.get("images_with_zero_detection"),
+                "zero_rate": stats.get("zero_rate"),
+                "mean_per_image": stats.get("mean_per_image"),
+                "mean_per_frame": stats.get("mean_per_frame"),
+                "contact_sheet_url": stats.get("contact_sheet_url"),
+                "sampled_frames": stats.get("sampled_frames") or [],
+            }
+
+        probe_map = {
+            plan["prompt"]: _card_probe(probe)
+            for plan, probe in zip(plans, probes)
+        }
+        sheet_map = {
+            prompt: str(stats["contact_sheet_url"])
+            for prompt, stats in probe_map.items()
+            if stats.get("contact_sheet_url")
+        }
+        recommendation_map = {
+            plan["prompt"]: {
+                "confidence": float(rec["confidence"]),
+                "tiling": False,
+                "reason": rec["reason"],
+            }
+            for plan, rec in zip(plans, recs)
+        }
+        first_probe = probes[0]
+        first_rec = recs[0]
+        return {
+            "needs_confirmation": True,
+            "action": "create_task",
+            "media_type": "video",
+            "spec": spec,
+            "preview": preview,
+            "recommendation": {
+                "confidence": float(first_rec["confidence"]),
+                "tiling": False,
+                "reason": first_rec["reason"],
+                "prompt_frame": prompt_frame,
+                "min_track_frames": min_track_frames,
+            },
+            "recommendations": recommendation_map,
+            "probe": {
+                "media_type": "video",
+                "sampled": first_probe.get("sampled"),
+                "zero_rate": first_probe.get("zero_rate"),
+                "mean_per_image": first_probe.get("mean_per_image"),
+                "mean_per_frame": first_probe.get("mean_per_frame"),
+                "confidence": first_probe.get("confidence"),
+                "tiling": False,
+            },
+            "probes": probe_map,
+            "probe_sheets": sheet_map,
+            "warnings": warnings,
+            "note": "已生成视频标注计划，等待用户确认。请把视频名、类别、提示帧、"
+                    "置信度、最小轨道帧数和传播方向清楚地告诉用户，并提醒查看抽样帧拼图。",
+        }
+
     def _create_comparison(
         self,
         class_names: list[str],
@@ -2389,21 +3226,9 @@ class ToolRegistry:
                     "「采用新 / 保留原 / 两者都留」；没有独立的对比页面。",
         }
 
-    def _export_dataset(self, format: str = "yolo-detect",
-                        split_mode: str = "none",
-                        ratios: list[float] | None = None,
-                        seed: int = 42,
-                        stratified: bool = True,
-                        image_mode: str = "symlink",
-                        only_verified: bool = False,
-                        include_empty: bool = True,
-                        output_name: str = "",
-                        class_names: dict[str, str] | None = None) -> dict[str, Any]:
-        """只生成确认卡片与预览，不写盘；真正导出在用户确认后由 loop 执行。"""
-        self.ctx.check_deadline()
-        from ..api.exports import ExportIn, build_export_preview
-        from ..schemas import ExportSpec
-
+    def _resolve_export_class_overrides(
+        self, class_names: dict[str, str] | None,
+    ) -> dict[int, str]:
         project_classes = repo.list_classes(self.ctx.project_id)
         valid_ids = {int(c["id"]): c for c in project_classes}
         by_name: dict[str, int] = {}
@@ -2449,6 +3274,161 @@ class ToolRegistry:
                 name = str(raw_name or "").strip()
                 if name:
                     overrides[cid] = name
+        return overrides
+
+    def _export_video_dataset(
+        self,
+        *,
+        kind: str,
+        format: str,
+        only_verified: bool,
+        include_empty: bool,
+        output_name: str,
+        class_names: dict[str, str] | None,
+        frame_start: int,
+        frame_end: int | None,
+        frame_stride: int,
+        only_annotated_frames: bool,
+        video_mode: str,
+        segmentation_format: str,
+        frame_size: str,
+        frame_max_side: int,
+        image_format: str,
+        overlay_fps: float,
+        burn_score: bool,
+        materialize_frames: bool,
+    ) -> dict[str, Any]:
+        from ..services import video_export
+        from ..video_schemas import VideoExportIn, VideoExportSpec
+
+        kind = kind or "coco-video"
+        if kind not in ("coco-video", "frame-dataset", "overlay-mp4"):
+            raise ToolError("kind 只能是 coco-video / frame-dataset / overlay-mp4")
+        video = self._project_video()
+        if not video_mode:
+            video_mode = "copy" if kind == "frame-dataset" else (
+                "none" if kind == "overlay-mp4" else "symlink"
+            )
+        overrides = self._resolve_export_class_overrides(class_names)
+        try:
+            spec = VideoExportSpec(
+                kind=kind,
+                format=format,
+                only_verified=bool(only_verified),
+                include_empty=bool(include_empty),
+                frame_start=int(frame_start or 0),
+                frame_end=None if frame_end in (None, "") else int(frame_end),
+                frame_stride=int(frame_stride or 1),
+                only_annotated_frames=bool(only_annotated_frames),
+                video_mode=video_mode,
+                segmentation_format=segmentation_format,
+                frame_size=frame_size,
+                frame_max_side=int(frame_max_side if frame_max_side is not None else 1280),
+                image_format=image_format,
+                overlay_fps=float(overlay_fps or 0),
+                burn_score=bool(burn_score),
+                materialize_frames=bool(materialize_frames),
+            )
+            body = VideoExportIn(
+                export=spec,
+                output_name=str(output_name or ""),
+                video_ids=[int(video["id"])],
+                class_names=overrides,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(f"视频导出参数不合法：{exc}") from exc
+        try:
+            preview = video_export.build_video_export_preview(self.ctx.project_id, body)
+        except Exception as exc:  # noqa: BLE001
+            detail = getattr(exc, "detail", None) or str(exc)
+            raise ToolError(f"无法生成视频导出预览：{detail}") from exc
+        counts = preview.get("counts") or {}
+        if int(counts.get("frames") or 0) <= 0 or int(counts.get("videos") or 0) <= 0:
+            raise ToolError(
+                "没有可导出的视频帧/轨道。请检查「只导出已确认轨道」「包含无标注」"
+                "和帧范围/步长设置。"
+            )
+        all_names = {str(c["id"]): str(c["name"]) for c in preview.get("classes", [])}
+        resolved_name = str(preview.get("output_name") or "")
+        return {
+            "needs_confirmation": True,
+            "action": "export_dataset",
+            "media_type": "video",
+            "export_kind": kind,
+            "spec": {
+                "export": preview["options"],
+                "output_name": resolved_name,
+                "video_ids": [int(video["id"])],
+                "class_names": all_names,
+            },
+            "export_preview": preview,
+            "output_name": resolved_name,
+            "output_dir": str(preview.get("out_dir") or ""),
+            "class_labels": [{
+                "id": int(c["id"]),
+                "name": str(c["name"]),
+                "name_en": str(c.get("name_en") or ""),
+            } for c in repo.list_classes(self.ctx.project_id)],
+            "warnings": list(preview.get("warnings") or []),
+            "note": "已生成视频导出确认卡片，等待用户确认后才执行导出；"
+                    "确认前不会写入任何文件。一视频一项目固定不划分 train/val/test。",
+        }
+
+    def _export_dataset(self, format: str = "yolo-detect",
+                        split_mode: str = "none",
+                        ratios: list[float] | None = None,
+                        seed: int = 42,
+                        stratified: bool = True,
+                        image_mode: str = "symlink",
+                        only_verified: bool = False,
+                        include_empty: bool = True,
+                        output_name: str = "",
+                        class_names: dict[str, str] | None = None,
+                        kind: str = "",
+                        frame_start: int = 0,
+                        frame_end: int | None = None,
+                        frame_stride: int = 1,
+                        only_annotated_frames: bool = True,
+                        video_mode: str = "",
+                        segmentation_format: str = "rle",
+                        frame_size: str = "original",
+                        frame_max_side: int = 1280,
+                        image_format: str = "jpg",
+                        overlay_fps: float = 0.0,
+                        burn_score: bool = False,
+                        materialize_frames: bool = True) -> dict[str, Any]:
+        """只生成确认卡片与预览，不写盘；真正导出在用户确认后由 loop 执行。"""
+        self.ctx.check_deadline()
+        if self.is_video:
+            if split_mode not in ("none", ""):
+                raise ToolError("视频项目一视频一项目，不支持划分 split_mode；请使用 none")
+            if ratios:
+                raise ToolError("视频项目不支持 ratios 划分，请留空 ratios")
+            return self._export_video_dataset(
+                kind=kind or "coco-video",
+                format=format,
+                only_verified=bool(only_verified),
+                include_empty=bool(include_empty),
+                output_name=output_name,
+                class_names=class_names,
+                frame_start=frame_start,
+                frame_end=frame_end,
+                frame_stride=frame_stride,
+                only_annotated_frames=only_annotated_frames,
+                video_mode=video_mode,
+                segmentation_format=segmentation_format,
+                frame_size=frame_size,
+                frame_max_side=frame_max_side,
+                image_format=image_format,
+                overlay_fps=overlay_fps,
+                burn_score=burn_score,
+                materialize_frames=materialize_frames,
+            )
+        from ..api.exports import ExportIn, build_export_preview
+        from ..schemas import ExportSpec
+
+        project_classes = repo.list_classes(self.ctx.project_id)
+        overrides = self._resolve_export_class_overrides(class_names)
 
         try:
             ratio_values = tuple(float(r) for r in (ratios or (0.8, 0.1, 0.1)))
@@ -2526,6 +3506,8 @@ class ToolRegistry:
             "out_dir": r.get("path") or "",
             "output_name": r.get("output_name") or r.get("name") or "",
             "format": r.get("format") or "",
+            "media_type": r.get("media_type") or "image",
+            "export_kind": r.get("export_kind") or "",
             "counts": r.get("counts") or {},
             "warnings": r.get("warnings") or [],
             "exported_at": r.get("exported_at"),
@@ -2561,6 +3543,23 @@ class ToolRegistry:
 # --------------------------------------------------------------------------- #
 # 辅助
 # --------------------------------------------------------------------------- #
+
+def _sample_frame_indices(total_frames: int, n: int) -> list[int]:
+    """在 0..total_frames-1 均匀抽取最多 n 个不同帧索引（含首尾）。"""
+    total = int(total_frames or 0)
+    if total <= 0:
+        return []
+    count = max(1, min(int(n or 1), total))
+    if count == 1:
+        return [0]
+    raw = [round(i * (total - 1) / (count - 1)) for i in range(count)]
+    out: list[int] = []
+    for idx in raw:
+        v = max(0, min(total - 1, int(idx)))
+        if v not in out:
+            out.append(v)
+    return sorted(out)
+
 
 def _estimate_minutes(n_images: int, seconds_per_image: float = 3.5,
                       *, classes: int = 1, tiling: bool = False) -> float:

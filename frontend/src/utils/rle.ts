@@ -154,6 +154,100 @@ export function pixelsToCanvas(px: MaskPixels): MaskCanvas {
 }
 
 /**
+ * 播放叠层用的降采样 mask 解码：按步长采样中心像素，只生成低分辨率网格。
+ *
+ * 后段视频可能有大面积噪点 mask（例如 1280×720 内数千段 RLE），播放中每帧
+ * 全分辨率解码会阻塞主线程几十毫秒；这里按最长边限制网格尺寸并把输出裁剪到
+ * 有像素的外接框，保持逐帧叠加的同时显著降低 CPU 与内存开销。
+ */
+export function decodeMaskPixelsScaled(
+  rle: Rle,
+  color: string,
+  alpha = 0.38,
+  maxSide = 320,
+): (MaskPixels & { gridWidth: number; gridHeight: number }) | null {
+  const [height, width] = rle.size
+  if (!(width > 0) || !(height > 0)) return null
+  const step = Math.max(1, Math.ceil(Math.max(width, height) / Math.max(1, maxSide)))
+  const outW = Math.ceil(width / step)
+  const outH = Math.ceil(height / step)
+  const ox = Math.min(step >> 1, width - 1)
+  const oy = Math.min(step >> 1, height - 1)
+  const px = new Uint8ClampedArray(outW * outH * 4)
+  const rgb = hexToRgb(color)
+  const a = Math.round(alpha * 255)
+  const total = width * height
+  const stride = outW * 4
+  let pos = 0
+  let value = 0
+  let touched = false
+  let minSx = outW
+  let maxSx = -1
+  let minSy = outH
+  let maxSy = -1
+
+  for (const run of rle.counts) {
+    if (pos >= total) break
+    const len = Math.max(0, Math.min(run, total - pos))
+    if (value === 1 && len > 0) {
+      const end = pos + len
+      let cur = pos
+      while (cur < end) {
+        const x = Math.floor(cur / height)
+        const segY0 = cur - x * height
+        const segY1 = Math.min(end - x * height, height)
+        if (x % step === ox) {
+          const sx = (x - ox) / step
+          let k0 = Math.ceil((segY0 - oy) / step)
+          let k1 = Math.floor((segY1 - 1 - oy) / step)
+          if (k0 < 0) k0 = 0
+          if (k1 >= outH) k1 = outH - 1
+          if (k1 >= k0) {
+            touched = true
+            if (sx < minSx) minSx = sx
+            if (sx > maxSx) maxSx = sx
+            if (k0 < minSy) minSy = k0
+            if (k1 > maxSy) maxSy = k1
+            let o = k0 * stride + sx * 4
+            for (let k = k0; k <= k1; k++) {
+              px[o] = rgb[0]
+              px[o + 1] = rgb[1]
+              px[o + 2] = rgb[2]
+              px[o + 3] = a
+              o += stride
+            }
+          }
+        }
+        cur = x * height + segY1
+      }
+    }
+    pos += len
+    value ^= 1
+  }
+
+  if (!touched || maxSx < minSx || maxSy < minSy) return null
+  const cropW = maxSx - minSx + 1
+  const cropH = maxSy - minSy + 1
+  let data = px
+  if (cropW !== outW || cropH !== outH || minSx !== 0 || minSy !== 0) {
+    data = new Uint8ClampedArray(cropW * cropH * 4)
+    for (let yy = 0; yy < cropH; yy++) {
+      const start = ((minSy + yy) * outW + minSx) * 4
+      data.set(px.subarray(start, start + cropW * 4), yy * cropW * 4)
+    }
+  }
+  return {
+    x: minSx,
+    y: minSy,
+    width: cropW,
+    height: cropH,
+    data,
+    gridWidth: outW,
+    gridHeight: outH,
+  }
+}
+
+/**
  * 同步解码并画到离屏 canvas（不支持 Worker 时的兜底；也已保留给单元/小结果）。
  */
 export function maskToCanvas(

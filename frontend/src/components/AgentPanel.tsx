@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  forwardRef,
+  memo,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useNavigate } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -13,13 +23,17 @@ import type {
   PlanProbeSummary,
   ProbeStats,
   Task,
+  TaskResultStats,
   TaskSummary,
+  TaskVideoResultStats,
 } from '../api/types'
 import { formatTime } from '../utils/format'
 import ExportCard from './ExportCard'
 
 export interface AgentPanelProps {
   projectId: string
+  /** 当前工作台媒体类型：视频项目复用同一套 Agent 面板，卡片按媒体分派 */
+  mediaType?: 'image' | 'video'
   /** 任务创建后通知外层刷新任务列表 */
   onTaskCreated?: (taskId: string) => void
   /** 在中央图片区打开拼图（不跳新页面） */
@@ -125,6 +139,151 @@ function restoreSession(projectId: string): Promise<RestoredSession> {
   return task
 }
 
+export interface AgentStreamDraftHandle {
+  reset: () => void
+  append: (text: string) => void
+  waitRevealed: (timeoutMs?: number) => Promise<void>
+}
+
+/**
+ * 流式回复草稿独立组件：rAF 逐字推进只更新本组件的 text state，
+ * 不会重渲染 AgentPanel 的历史消息/任务卡/导出卡；绘制节流到约 20fps，
+ * 比原 60fps 更省 CPU，视觉上仍是平滑逐字出现。
+ */
+const AgentStreamDraft = forwardRef<
+  AgentStreamDraftHandle,
+  { onPaint?: () => void }
+>(function AgentStreamDraft({ onPaint }, ref) {
+  const [text, setText] = useState('')
+  const targetRef = useRef('')
+  const shownRef = useRef(0)
+  const rafRef = useRef<number | null>(null)
+  const startedRef = useRef(0)
+  const lastTsRef = useRef(0)
+  const budgetRef = useRef(0)
+  const lastPaintRef = useRef(0)
+  const waitersRef = useRef<Array<() => void>>([])
+  const onPaintRef = useRef(onPaint)
+  onPaintRef.current = onPaint
+
+  const resolveWaiters = useCallback(() => {
+    const waiters = waitersRef.current
+    waitersRef.current = []
+    for (const fn of waiters) fn()
+  }, [])
+
+  const pump = useCallback(() => {
+    rafRef.current = null
+    const target = targetRef.current
+    const total = target.length
+    let shown = shownRef.current
+    if (shown >= total) {
+      resolveWaiters()
+      return
+    }
+    const now = performance.now()
+    if (!startedRef.current) startedRef.current = now
+    if (!lastTsRef.current) lastTsRef.current = now
+    const dt = Math.max(8, Math.min(80, now - lastTsRef.current))
+    lastTsRef.current = now
+    const remaining = total - shown
+    const minMs = Math.min(1600, Math.max(420, total * 14 + 300))
+    const elapsed = now - startedRef.current
+
+    // 字符/毫秒：积压越多越快；前段按回答长度保证最短展示时间
+    let rate = remaining > 160 ? 0.36 : remaining > 48 ? 0.16 : 0.07
+    if (elapsed < minMs) {
+      rate = Math.min(rate, Math.min(0.36, total / minMs))
+    }
+    budgetRef.current += dt * rate
+    const take = Math.floor(budgetRef.current)
+    if (take > 0) {
+      budgetRef.current -= take
+      shown = Math.min(total, shown + take)
+      shownRef.current = shown
+    }
+    const finished = shown >= total
+    if (take > 0 && (finished || now - lastPaintRef.current >= 45)) {
+      lastPaintRef.current = now
+      setText(target.slice(0, shown))
+    }
+    if (finished) {
+      if (take === 0) setText(target.slice(0, shown))
+      resolveWaiters()
+      return
+    }
+    rafRef.current = window.requestAnimationFrame(pump)
+  }, [resolveWaiters])
+
+  const append = useCallback((chunk: string) => {
+    targetRef.current += chunk
+    if (rafRef.current != null) return
+    lastTsRef.current = performance.now()
+    rafRef.current = window.requestAnimationFrame(pump)
+  }, [pump])
+
+  const reset = useCallback(() => {
+    targetRef.current = ''
+    shownRef.current = 0
+    startedRef.current = 0
+    lastTsRef.current = 0
+    budgetRef.current = 0
+    lastPaintRef.current = 0
+    if (rafRef.current != null) {
+      window.cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    resolveWaiters()
+    setText('')
+  }, [resolveWaiters])
+
+  const waitRevealed = useCallback((timeoutMs = 6000) => {
+    return new Promise<void>((resolve) => {
+      if (shownRef.current >= targetRef.current.length) {
+        resolve()
+        return
+      }
+      let settled = false
+      let timer: number | undefined
+      const done = () => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) window.clearTimeout(timer)
+        resolve()
+      }
+      timer = window.setTimeout(done, timeoutMs)
+      waitersRef.current.push(done)
+    })
+  }, [])
+
+  useImperativeHandle(ref, () => ({ reset, append, waitRevealed }), [
+    reset, append, waitRevealed,
+  ])
+
+  useEffect(() => () => {
+    if (rafRef.current != null) {
+      window.cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    resolveWaiters()
+  }, [resolveWaiters])
+
+  // DOM 更新后再滚动到底部，避免每个 token 父组件 setState/重渲染
+  useLayoutEffect(() => {
+    onPaintRef.current?.()
+  }, [text])
+
+  if (!text) return null
+  return (
+    <div className="chat-bubble assistant streaming">
+      <div className="chat-stream-text">
+        {cleanSheetUrls(text)}
+        <span className="chat-stream-cursor">▍</span>
+      </div>
+    </div>
+  )
+})
+
 /**
  * Agent 对话面板。
  *
@@ -135,8 +294,9 @@ function restoreSession(projectId: string): Promise<RestoredSession> {
  * 两者互补，缺一不可——只给模型数字会漏掉「框错了但分数很高」这类错误，
  * 只给人图则模型无法自动调参。
  */
-export default function AgentPanel({
+function AgentPanel({
   projectId,
+  mediaType,
   onTaskCreated,
   onOpenSheet,
   onDataChanged,
@@ -151,6 +311,8 @@ export default function AgentPanel({
   const [error, setError] = useState('')
   const [available, setAvailable] = useState<boolean | null>(null)
   const [healthNote, setHealthNote] = useState('')
+  // 后端重启/模型服务恢复后自动重试初始化，避免停留在不可用或未建会话状态
+  const [initNonce, setInitNonce] = useState(0)
   const [elapsed, setElapsed] = useState(0)
   // 当前会话关联的任务：用于在小批量任务完成后展示结果与下一步选项
   const [taskId, setTaskId] = useState<string | null>(null)
@@ -163,16 +325,10 @@ export default function AgentPanel({
   const [taskDismissed, setTaskDismissed] = useState(false)
   // 导出结果/历史卡片来自落库 tool 消息，刷新会话后仍可恢复；关闭只影响当前会话视图
   const [dismissedExportCardKey, setDismissedExportCardKey] = useState<string | null>(null)
-  // SSE 流式草稿：模型增量文本按平滑节奏逐字显示，完成后与落库消息原子切换
-  const [streamText, setStreamText] = useState('')
+  // SSE 流式草稿：逐字展示放在独立子组件内部，流式 token 只重渲染气泡本身，
+  // 不重渲染整个 Agent 面板/历史消息，避免播放视频时抢主线程导致卡顿。
   const [streamStep, setStreamStep] = useState('')
-  const streamTargetRef = useRef('')
-  const streamShownRef = useRef(0)
-  const streamRafRef = useRef<number | null>(null)
-  const streamStartedRef = useRef(0)
-  const streamLastTsRef = useRef(0)
-  const streamBudgetRef = useRef(0)
-  const streamWaitersRef = useRef<Array<() => void>>([])
+  const streamDraftRef = useRef<AgentStreamDraftHandle | null>(null)
   const streamRoundRef = useRef(0)
   const streamActiveRef = useRef(false)
 
@@ -252,6 +408,7 @@ export default function AgentPanel({
         setMessages(restored.messages)
         applyPending(restored.pending)
         setTaskId(restored.session.task_id ?? null)
+        setError('')
       } catch (e) {
         if (!cancelled) setError(errorText(e))
       }
@@ -259,7 +416,15 @@ export default function AgentPanel({
     return () => {
       cancelled = true
     }
-  }, [applyPending, projectId])
+  }, [applyPending, projectId, initNonce])
+
+  // Agent 不可用或会话还没建立时，每 4 秒自动重试（同时保留手动重试按钮）
+  useEffect(() => {
+    const needsRetry = available === false || (available === true && !session)
+    if (!needsRetry) return
+    const timer = window.setTimeout(() => setInitNonce((n) => n + 1), 4000)
+    return () => window.clearTimeout(timer)
+  }, [available, session, initNonce])
 
   // ---- 处理中计时：让“正在处理”看起来是活的，而不是卡死 ----
   useEffect(() => {
@@ -382,105 +547,17 @@ export default function AgentPanel({
     return data
   }, [applySessionData, session])
 
-  const resolveStreamWaiters = useCallback(() => {
-    const waiters = streamWaitersRef.current
-    streamWaitersRef.current = []
-    for (const fn of waiters) fn()
-  }, [])
-
   const resetStream = useCallback(() => {
     streamRoundRef.current += 1
-    streamTargetRef.current = ''
-    streamShownRef.current = 0
-    streamStartedRef.current = 0
-    streamLastTsRef.current = 0
-    streamBudgetRef.current = 0
-    if (streamRafRef.current != null) {
-      window.cancelAnimationFrame(streamRafRef.current)
-      streamRafRef.current = null
-    }
-    resolveStreamWaiters()
-    setStreamText('')
-  }, [resolveStreamWaiters])
-
-  /** 等待当前草稿按节奏全部显示（或超时），用于和落库消息做无闪烁切换。 */
-  const waitStreamRevealed = useCallback((timeoutMs = 6000) => {
-    return new Promise<void>((resolve) => {
-      if (streamShownRef.current >= streamTargetRef.current.length) {
-        resolve()
-        return
-      }
-      let settled = false
-      let timer: number | undefined
-      const done = () => {
-        if (settled) return
-        settled = true
-        if (timer !== undefined) window.clearTimeout(timer)
-        resolve()
-      }
-      timer = window.setTimeout(done, timeoutMs)
-      streamWaitersRef.current.push(done)
-    })
+    streamDraftRef.current?.reset()
   }, [])
 
-  /**
-   * 逐字推进草稿。短回答也能看到平滑出现（最短约 0.3~0.9s），
-   * 模型输出很急/积压很多时加速追平，避免变成整段突然弹出。
-   * 用字符预算（累加 dt × 速率，保留小数）而不是整帧取整，
-   * 慢速时不会卡顿、快速变换时也不会一帧跳一大段。
-   */
-  const pumpStream = useCallback(() => {
-    streamRafRef.current = null
-    const target = streamTargetRef.current
-    const total = target.length
-    let shown = streamShownRef.current
-    if (shown >= total) {
-      resolveStreamWaiters()
-      return
-    }
-    const now = performance.now()
-    if (!streamStartedRef.current) streamStartedRef.current = now
-    if (!streamLastTsRef.current) streamLastTsRef.current = now
-    const dt = Math.max(8, Math.min(80, now - streamLastTsRef.current))
-    streamLastTsRef.current = now
-    const remaining = total - shown
-    const minMs = Math.min(1600, Math.max(420, total * 14 + 300))
-    const elapsed = now - streamStartedRef.current
-
-    // 字符/毫秒：积压越多越快；前段按回答长度保证最短展示时间
-    let rate = remaining > 160 ? 0.36 : remaining > 48 ? 0.16 : 0.07
-    if (elapsed < minMs) {
-      rate = Math.min(rate, Math.min(0.36, total / minMs))
-    }
-    streamBudgetRef.current += dt * rate
-    const take = Math.floor(streamBudgetRef.current)
-    if (take > 0) {
-      streamBudgetRef.current -= take
-      shown = Math.min(total, shown + take)
-      streamShownRef.current = shown
-      setStreamText(target.slice(0, shown))
-    }
-    if (shown >= total) {
-      resolveStreamWaiters()
-      return
-    }
-    streamRafRef.current = window.requestAnimationFrame(pumpStream)
-  }, [resolveStreamWaiters])
-
-  const appendStreamDelta = useCallback((text: string) => {
-    streamTargetRef.current += text
-    if (streamRafRef.current != null) return
-    streamLastTsRef.current = performance.now()
-    streamRafRef.current = window.requestAnimationFrame(pumpStream)
-  }, [pumpStream])
-
-  useEffect(() => () => {
-    if (streamRafRef.current != null) {
-      window.cancelAnimationFrame(streamRafRef.current)
-      streamRafRef.current = null
-    }
-    resolveStreamWaiters()
-  }, [resolveStreamWaiters])
+  /** 等待当前草稿按节奏全部显示（或超时），用于和落库消息做无闪烁切换。 */
+  const waitStreamRevealed = useCallback(
+    (timeoutMs = 6000) =>
+      streamDraftRef.current?.waitRevealed(timeoutMs) ?? Promise.resolve(),
+    [],
+  )
 
   /** 工具调用轮结束后：先让草稿显示完，再用落库消息替换（避免文字骤消）。 */
   const syncAfterReveal = useCallback((round: number) => {
@@ -509,7 +586,7 @@ export default function AgentPanel({
     }
     if (event === 'delta') {
       const text = typeof obj.text === 'string' ? obj.text : ''
-      if (text) appendStreamDelta(text)
+      if (text) streamDraftRef.current?.append(text)
       return
     }
     if (event === 'assistant_done') {
@@ -549,13 +626,18 @@ export default function AgentPanel({
       setError(msg)
       void refresh().catch(() => undefined)
     }
-  }, [appendStreamDelta, applyPending, refresh, resetStream, syncAfterReveal])
+  }, [applyPending, refresh, resetStream, syncAfterReveal])
+
+  const scrollDraftToBottom = useCallback(() => {
+    const el = listRef.current
+    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight
+  }, [])
 
   useEffect(() => {
     const el = listRef.current
     // 用户往上翻看历史时，不要被每 2 秒的进度轮询强行拽回底部。
     if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight
-  }, [messages, pending, streamText])
+  }, [messages, pending])
 
   const onChatScroll = () => {
     const el = listRef.current
@@ -597,6 +679,7 @@ export default function AgentPanel({
       await waitStreamRevealed(6000)
       const data = await api.getSession(session.id)
       applySessionData(data)
+      if (mediaType === 'video') onDataChangedRef.current?.()
     } catch (e) {
       // 请求没送达时旧选项仍然有效，放回来方便重试
       unmarkAnswered(previousPending)
@@ -653,6 +736,13 @@ export default function AgentPanel({
       if (tid) {
         setTaskId(tid)
         onTaskCreated?.(tid)
+      }
+      if (
+        mediaType === 'video' ||
+        previous?.action === 'delete_annotations' ||
+        previous?.action === 'delete_tracks'
+      ) {
+        onDataChangedRef.current?.()
       }
     } catch (e) {
       setError(errorText(e))
@@ -776,8 +866,15 @@ export default function AgentPanel({
           <strong>Agent 不可用</strong>
           <p>{offlineHint}</p>
           <p className="muted small">
-            纯人工标注流程不受影响。
+            纯人工标注流程不受影响，服务恢复后会自动重新连接。
           </p>
+          <button
+            type="button"
+            className="btn-ghost tiny"
+            onClick={() => setInitNonce((n) => n + 1)}
+          >
+            重新检查
+          </button>
         </div>
       </div>
     )
@@ -796,24 +893,26 @@ export default function AgentPanel({
         {visible.length === 0 && (
           <div className="chat-hint">
             <p>可以直接说：</p>
-            <ul>
-              <li>「把 /path/imgs 里的船只标出来」</li>
-              <li>「用这张示例图的标注，把其余图片标出同类物体」</li>
-              <li>「先看看这个文件夹里有什么」</li>
-            </ul>
+            {mediaType === 'video' ? (
+              <ul>
+                <li>「先看看这个视频的基本信息和当前轨道统计」</li>
+                <li>「抽样探测一下船只，给我标注计划」</li>
+                <li>「列出低置信度轨道并帮我确认或清理」</li>
+                <li>「按当前轨道导出 COCO-Video」</li>
+              </ul>
+            ) : (
+              <ul>
+                <li>「把 /path/imgs 里的船只标出来」</li>
+                <li>「用这张示例图的标注，把其余图片标出同类物体」</li>
+                <li>「先看看这个文件夹里有什么」</li>
+              </ul>
+            )}
           </div>
         )}
         {visible.map((m) => (
           <ChatBubble key={m.id} message={m} onOpenSheet={onOpenSheet} />
         ))}
-        {busy && streamText && (
-          <div className="chat-bubble assistant streaming">
-            <div className="chat-stream-text">
-              {cleanSheetUrls(streamText)}
-              <span className="chat-stream-cursor">▍</span>
-            </div>
-          </div>
-        )}
+        <AgentStreamDraft ref={streamDraftRef} onPaint={scrollDraftToBottom} />
         {busy && (
           <div className="chat-busy">
             <div className="chat-busy-head">
@@ -852,6 +951,7 @@ export default function AgentPanel({
           {pending && !busy && (
             <PendingCard
               projectId={projectId}
+              mediaType={mediaType}
               pending={pending}
               busy={busy}
               collapsed={pendingCollapsed}
@@ -879,6 +979,7 @@ export default function AgentPanel({
 
           {taskInfo && !taskDismissed && (
             <TaskResultCard
+              mediaType={mediaType}
               task={taskInfo}
               summary={taskSummary}
               busy={busy}
@@ -917,8 +1018,10 @@ export default function AgentPanel({
               onFeedback={() => {
                 setTaskCollapsed(true)
                 void send(
-                  '我已手动调整了部分标注。请对比当前结果与自动结果，' +
-                    '并检查有没有重复标注或边缘问题，给出优化建议。',
+                  mediaType === 'video'
+                    ? '请列出当前视频的轨道，检查是否有低置信度、过短或可能重复的轨道，并给出确认/清理建议。'
+                    : '我已手动调整了部分标注。请对比当前结果与自动结果，' +
+                        '并检查有没有重复标注或边缘问题，给出优化建议。',
                 )
               }}
               onRefresh={() => void refreshTaskSummary()}
@@ -934,6 +1037,19 @@ export default function AgentPanel({
       )}
 
       {error && <div className="err small pad">{error}</div>}
+
+      {available && !session && (
+        <div className="muted small pad">
+          正在初始化会话…
+          <button
+            type="button"
+            className="btn-ghost tiny"
+            onClick={() => setInitNonce((n) => n + 1)}
+          >
+            重试
+          </button>
+        </div>
+      )}
 
       <div className="chat-input">
         <textarea
@@ -956,6 +1072,8 @@ export default function AgentPanel({
     </div>
   )
 }
+
+export default memo(AgentPanel)
 
 // --------------------------------------------------------------------------- //
 
@@ -1064,7 +1182,7 @@ function collectChatSheets(data: Record<string, unknown> | null): ChatSheetEntry
   return out
 }
 
-function ChatBubble({
+const ChatBubble = memo(function ChatBubble({
   message,
   onOpenSheet,
 }: {
@@ -1141,7 +1259,7 @@ function ChatBubble({
       )}
     </div>
   )
-}
+})
 
 /** 探测拼图 + 关键数字。ask_human / PlanCard / 工具结果共用。 */
 function ProbeSheet({
@@ -1155,6 +1273,11 @@ function ProbeSheet({
   title?: string
   onOpen?: (url: string) => void
 }) {
+  // 后端重启/代理瞬时失败时图片可能加载失败：自动带新查询参数重试两次，
+  // 仍失败则提供手动重试入口，避免变成永久裂图。
+  const [attempt, setAttempt] = useState(0)
+  const [failed, setFailed] = useState(false)
+  const src = attempt > 0 ? `${url}${url.includes('?') ? '&' : '?'}r=${attempt}` : url
   return (
     <div className="probe-sheet">
       <div className="stats-title">{title ?? '探测拼图'}</div>
@@ -1162,10 +1285,36 @@ function ProbeSheet({
         type="button"
         className="probe-sheet-open"
         title="在中央图片区查看"
+        disabled={failed}
         onClick={() => onOpen?.(url)}
       >
-        <img src={url} alt="探测拼图" />
+        {failed ? (
+          <span className="probe-sheet-failed">拼图加载失败</span>
+        ) : (
+          <img
+            key={attempt}
+            src={src}
+            alt="探测拼图"
+            decoding="async"
+            onError={() => {
+              if (attempt < 2) setAttempt((a) => a + 1)
+              else setFailed(true)
+            }}
+          />
+        )}
       </button>
+      {failed && (
+        <button
+          type="button"
+          className="btn-ghost tiny"
+          onClick={() => {
+            setFailed(false)
+            setAttempt((a) => a + 1)
+          }}
+        >
+          重新加载拼图
+        </button>
+      )}
       {stats && (
         <div className="probe-numbers small muted">
           抽样 {stats.sampled} 张 · 检出 {stats.total_detections} · 零检出{' '}
@@ -1273,6 +1422,8 @@ function ExportResultCard({
   const samples = Array.isArray(data.sample_files)
     ? data.sample_files.map(String)
     : []
+  const isVideo = data.media_type === 'video' || counts.videos != null
+  const kind = typeof data.export_kind === 'string' ? data.export_kind : ''
 
   return (
     <div className="task-result-card export-result-card">
@@ -1298,10 +1449,13 @@ function ExportResultCard({
             输出目录：<code>{outDir || '—'}</code>
           </div>
           <div className="muted small">
-            格式：{format || '—'} · 实际写入：{counts.images ?? 0} 张图片 /{' '}
-            {counts.annotations ?? 0} 条标注
+            格式：{format || '—'}
+            {isVideo && kind ? ` · 类型：${kind}` : ''} · 实际写入：
+            {isVideo
+              ? `${counts.videos ?? 0} 个视频 / ${counts.frames ?? 0} 帧 / ${counts.tracks ?? 0} 条轨道 / ${counts.annotations ?? 0} 帧级标注`
+              : `${counts.images ?? 0} 张图片 / ${counts.annotations ?? 0} 条标注`}
           </div>
-          {Object.keys(countsBySplit).length > 0 && (
+          {!isVideo && Object.keys(countsBySplit).length > 0 && (
             <div className="muted small">
               按 split：
               {Object.entries(countsBySplit)
@@ -1346,6 +1500,8 @@ function ExportHistoryCard({
     path?: string
     output_name?: string
     format?: string | null
+    media_type?: 'image' | 'video'
+    export_kind?: string
     counts?: Record<string, unknown>
     warnings?: unknown[]
     exported_at?: string | null
@@ -1383,14 +1539,18 @@ function ExportHistoryCard({
                     {row.output_name || row.name || '导出'}
                   </strong>
                   <span className="muted small">
-                    {row.format || '—'} · {_historyTime(row)}
+                    {row.format || '—'}
+                    {row.media_type === 'video' ? ` · ${row.export_kind || 'video'}` : ''} ·{' '}
+                    {_historyTime(row)}
                   </span>
                 </div>
                 <div className="muted small ellipsis" title={row.out_dir || row.path || ''}>
                   {row.out_dir || row.path || '—'}
                 </div>
                 <div className="muted small">
-                  图片 {counts.images ?? 0} · 标注 {counts.annotations ?? 0}
+                  {row.media_type === 'video' || counts.videos != null
+                    ? `视频 ${counts.videos ?? 0} · 帧 ${counts.frames ?? 0} · 轨道 ${counts.tracks ?? 0} · 帧级标注 ${counts.annotations ?? 0}`
+                    : `图片 ${counts.images ?? 0} · 标注 ${counts.annotations ?? 0}`}
                   {warnings.length > 0 ? ` · ⚠️ ${warnings.length} 条警告` : ''}
                 </div>
               </div>
@@ -1415,6 +1575,7 @@ function ExportHistoryCard({
  * 不需要用户再想怎么措辞。标题按任务类型显示，避免全量任务被叫成「小批量」。
  */
 function TaskResultCard({
+  mediaType,
   task,
   summary,
   busy,
@@ -1431,6 +1592,7 @@ function TaskResultCard({
   onFeedback,
   onRefresh,
 }: {
+  mediaType?: 'image' | 'video'
   task: Task
   summary: TaskSummary | null
   busy: boolean
@@ -1462,6 +1624,18 @@ function TaskResultCard({
   const isComparison = Boolean(
     comparison || task.comparison_id || task.name.startsWith('对比：'),
   )
+  const isVideo = Boolean(
+    mediaType === 'video' ||
+      summary?.task_kind === 'video' ||
+      summary?.media_type === 'video' ||
+      task.media_type === 'video',
+  )
+  const videoResults: TaskVideoResultStats | null =
+    results && 'task_kind' in results && results.task_kind === 'video'
+      ? results
+      : null
+  const imageResults: TaskResultStats | null =
+    results && !videoResults ? (results as TaskResultStats) : null
 
   // 任务类型：完成时以 summary 为准（后端按「实际张数 < 项目总图数」判断）；
   // 运行中优先看后端生成的任务名（新建任务会写「全量/小批量」），
@@ -1486,7 +1660,7 @@ function TaskResultCard({
     <div className="task-result-card">
       <div className="pending-head">
         <span>
-          {isComparison ? '对比任务' : isBatch ? '小批量任务' : '标注任务'}：
+          {isComparison ? '对比任务' : isVideo ? '视频标注任务' : isBatch ? '小批量任务' : '标注任务'}：
           {TASK_STATE_TEXT[task.state]}
           <span className="muted small">
             {' '}
@@ -1544,29 +1718,66 @@ function TaskResultCard({
                 采用新 / 保留原 / 两者都留。
               </div>
             </>
-          ) : (
+          ) : isVideo && videoResults ? (
             <>
               <div className="task-result-stats">
                 <span>
-                  检出 <strong>{results.detections}</strong>
+                  视频 <strong>{videoResults.videos}</strong>
                 </span>
                 <span>
-                  有检出 <strong>{results.images_with_detections}</strong> 张
+                  轨道 <strong>{videoResults.tracks}</strong>
                 </span>
                 <span>
-                  零检出 <strong>{results.images_empty}</strong> 张
+                  帧级标注 <strong>{videoResults.frames}</strong>
                 </span>
                 <span>
-                  待复核 <strong>{results.review_pending}</strong>
+                  已确认 <strong>{videoResults.verified_tracks}</strong>
+                </span>
+                <span>
+                  待复核 <strong>{videoResults.review_pending}</strong>
+                </span>
+                {progress.failed > 0 && (
+                  <span className="err-inline">失败 {progress.failed}</span>
+                )}
+              </div>
+              {videoResults.sample.length > 0 && (
+                <div className="video-task-sample">
+                  <div className="muted small">轨道样例（可到工作台左侧轨道面板复核/清理）</div>
+                  <ul className="small">
+                    {videoResults.sample.map((t) => (
+                      <li key={t.track_id}>
+                        #{t.track_id} · {t.class_name} · {t.source} · 帧{' '}
+                        {t.start_frame}–{t.end_frame}（{t.frame_count} 帧）· 分数{' '}
+                        {Number(t.score ?? 0).toFixed(3)}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          ) : imageResults ? (
+            <>
+              <div className="task-result-stats">
+                <span>
+                  检出 <strong>{imageResults.detections}</strong>
+                </span>
+                <span>
+                  有检出 <strong>{imageResults.images_with_detections}</strong> 张
+                </span>
+                <span>
+                  零检出 <strong>{imageResults.images_empty}</strong> 张
+                </span>
+                <span>
+                  待复核 <strong>{imageResults.review_pending}</strong>
                 </span>
                 {progress.failed > 0 && (
                   <span className="err-inline">失败 {progress.failed}</span>
                 )}
               </div>
 
-              {results.sample.length > 0 && (
+              {imageResults.sample.length > 0 && (
                 <div className="result-thumbs">
-                  {results.sample.map((s) => (
+                  {imageResults.sample.map((s) => (
                     <button
                       type="button"
                       key={s.image_id}
@@ -1580,6 +1791,8 @@ function TaskResultCard({
                 </div>
               )}
             </>
+          ) : (
+            <div className="muted small">任务已结束，但结果统计不可用（可能任务未产生轨道）。</div>
           )}
 
           <div className="result-actions">
@@ -1606,7 +1819,7 @@ function TaskResultCard({
                 去导出数据集
               </button>
             )}
-            {!isComparison && (
+            {!isComparison && !isVideo && (
               <>
                 <button
                   type="button"
@@ -1624,11 +1837,21 @@ function TaskResultCard({
                 </button>
               </>
             )}
+            {!isComparison && isVideo && (
+              <>
+                <button type="button" className="btn-ghost" disabled={busy} onClick={onOpenBatch}>
+                  在工作台查看轨道
+                </button>
+                <button type="button" className="btn-ghost" disabled={busy} onClick={onFeedback}>
+                  让 Agent 检查/清理轨道
+                </button>
+              </>
+            )}
           </div>
           {/* 复核队列是最后检查手段，不在小批量结果卡片里引导；
               用户需要时从顶栏进入。 */}
 
-          {retryAsk && (
+          {retryAsk && !isVideo && (
             <div className="retry-choice">
               <div className="small">
                 换方案前，这批自动标注要保留吗？人工修改过的标注不会被丢弃。
@@ -1668,7 +1891,7 @@ function TaskResultCard({
             </div>
           )}
 
-          {Object.keys(results.source_counts).length > 0 && (
+          {results && Object.keys(results.source_counts).length > 0 && (
             <div className="muted small">
               当前标注来源：
               {Object.entries(results.source_counts)
@@ -1780,6 +2003,7 @@ function AskHumanCard({
 
 function PendingCard({
   projectId,
+  mediaType,
   pending,
   busy,
   collapsed,
@@ -1788,6 +2012,7 @@ function PendingCard({
   onOpenSheet,
 }: {
   projectId: string
+  mediaType?: 'image' | 'video'
   pending: AgentPending
   busy: boolean
   collapsed: boolean
@@ -1800,6 +2025,7 @@ function PendingCard({
       <ExportCard
         key={pending.tool_call_id || 'export'}
         projectId={projectId}
+        mediaType={mediaType}
         pending={pending}
         busy={busy}
         collapsed={collapsed}
@@ -1823,6 +2049,19 @@ function PendingCard({
   }
 
   if (pending.action === 'create_task') {
+    if (mediaType === 'video' || pending.media_type === 'video') {
+      return (
+        <VideoPlanCard
+          key={pending.tool_call_id || 'video-plan'}
+          pending={pending}
+          busy={busy}
+          collapsed={collapsed}
+          onToggle={onToggle}
+          onConfirm={onConfirm}
+          onOpenSheet={onOpenSheet}
+        />
+      )
+    }
     return (
       <PlanCard
         key={pending.tool_call_id || 'plan'}
@@ -1836,7 +2075,7 @@ function PendingCard({
     )
   }
 
-  if (pending.action === 'delete_annotations') {
+  if (pending.action === 'delete_annotations' || pending.action === 'delete_tracks') {
     return (
       <DeleteCard
         pending={pending}
@@ -1891,12 +2130,16 @@ function DeleteCard({
 }) {
   const [showOther, setShowOther] = useState(false)
   useEffect(() => setShowOther(false), [pending.tool_call_id])
+  const isTracks = pending.action === 'delete_tracks'
   const items = pending.annotations ?? []
-  const total = pending.count ?? items.length
+  const trackItems = pending.tracks ?? []
+  const total = pending.count ?? (isTracks ? trackItems.length : items.length)
   return (
     <div className="pending-card">
       <div className="pending-head">
-        <span>Agent 想删除 {total} 条标注</span>
+        <span>
+          Agent 想删除 {total} 条{isTracks ? '轨道' : '标注'}
+        </span>
         <CollapseButton collapsed={collapsed} onToggle={onToggle} />
       </div>
       {!collapsed && (
@@ -1904,16 +2147,26 @@ function DeleteCard({
           {pending.reason && <p className="pending-q">{pending.reason}</p>}
           <div className="pending-list">
             <ul className="small" style={{ margin: '6px 0', paddingLeft: 18 }}>
-              {items.slice(0, 20).map((it) => (
-                <li key={it.annotation_id}>
-                  #{it.annotation_id} · {it.image} · {it.class_name} · 分数{' '}
-                  {it.score.toFixed(3)} · 面积 {Math.round(it.area)}
-                </li>
-              ))}
+              {isTracks
+                ? trackItems.slice(0, 20).map((it) => (
+                    <li key={it.track_id}>
+                      #{it.track_id} · {it.class_name} · {it.source} · 分数{' '}
+                      {Number(it.score ?? 0).toFixed(3)} · 帧 {it.start_frame}–{it.end_frame}（
+                      {it.frame_count} 帧）{it.verified ? ' · 已确认' : ''}
+                    </li>
+                  ))
+                : items.slice(0, 20).map((it) => (
+                    <li key={it.annotation_id}>
+                      #{it.annotation_id} · {it.image} · {it.class_name} · 分数{' '}
+                      {it.score.toFixed(3)} · 面积 {Math.round(it.area)}
+                    </li>
+                  ))}
             </ul>
           </div>
-          {items.length > 20 && (
-            <p className="small">另有 {items.length - 20} 条未展开。</p>
+          {((isTracks ? trackItems.length : items.length) > 20) && (
+            <p className="small">
+              另有 {(isTracks ? trackItems.length : items.length) - 20} 条未展开。
+            </p>
           )}
           <div className="option-row">
             <button
@@ -1950,7 +2203,9 @@ function DeleteCard({
             />
           )}
           <p className="small">
-            软删除（可恢复）。请先确认这些标注确实不是目标——视觉判断可能出错。
+            {isTracks
+              ? '软删除轨道（可在对话中让 Agent 恢复）。删除后该轨道的全部帧标注会从工作台隐藏。'
+              : '软删除（可恢复）。请先确认这些标注确实不是目标——视觉判断可能出错。'}
           </p>
         </>
       )}
@@ -2615,6 +2870,523 @@ function PlanCard({
           onSubmit={(a) => onConfirm({ approved: false, spec: buildSpec(), answer: a })}
         />
       )}
+        </>
+      )}
+    </div>
+  )
+}
+
+/** 视频计划卡片里的一行类别（与图片 PlanCard 共享界面语言，字段按 VideoTaskSpec 收敛）。 */
+interface VideoPlanClassRow {
+  name: string
+  prompt: string
+  synonyms: string
+  negatives: string
+  /** '' = 继承任务级默认置信度 */
+  confidence: number | ''
+}
+
+const VIDEO_PROPAGATION_LABEL: Record<string, string> = {
+  auto: '自动（从提示帧向两边传播）',
+  both: '双向传播',
+  forward: '仅向后传播',
+  backward: '仅向前传播',
+}
+
+/**
+ * 视频标注计划确认卡片。
+ *
+ * 复用图片计划卡的交互结构（类别可编辑 / 探测统计 / 抽样分析帧拼图 / 警告），
+ * 但不提供图片专属的分块、精确边缘、NMS、处理张数；改为视频的提示帧、
+ * 最小轨道帧数、传播方向与替换自动轨道开关。
+ */
+function VideoPlanCard({
+  pending,
+  busy,
+  collapsed,
+  onToggle,
+  onConfirm,
+  onOpenSheet,
+}: {
+  pending: AgentPending
+  busy: boolean
+  collapsed: boolean
+  onToggle: () => void
+  onConfirm: (body: { approved?: boolean; spec?: Record<string, unknown>; answer?: string }) => void
+  onOpenSheet?: (url: string) => void
+}) {
+  const [showOther, setShowOther] = useState(false)
+  useEffect(() => setShowOther(false), [pending.tool_call_id])
+  const spec = (pending.spec ?? {}) as {
+    project_id?: string
+    intent?: string
+    video_ids?: number[]
+    classes?: {
+      name?: string
+      name_en?: string
+      synonyms_en?: string[]
+      negative_en?: string[]
+      confidence?: number | null
+    }[]
+    method?: {
+      prompt?: string
+      prompt_frame?: number
+      confidence?: number
+      min_track_frames?: number
+      propagation_direction?: string
+      replace_auto?: boolean
+    }
+  }
+  const preview = (pending.preview ?? {}) as {
+    media_type?: string
+    video_id?: number
+    video_name?: string
+    duration?: number
+    analysis_fps?: number
+    analysis_frame_count?: number
+    prompt_frame?: number
+    class_count?: number
+  }
+  const frameCount = Number(preview.analysis_frame_count || 0)
+  const [promptFrame, setPromptFrame] = useState<number>(
+    Number.isFinite(Number(spec.method?.prompt_frame))
+      ? Math.max(0, Math.trunc(Number(spec.method?.prompt_frame)))
+      : 0,
+  )
+  const [confidence, setConfidence] = useState<number>(
+    typeof spec.method?.confidence === 'number' ? spec.method.confidence : 0.35,
+  )
+  const [minTrackFrames, setMinTrackFrames] = useState<number>(
+    typeof spec.method?.min_track_frames === 'number' ? spec.method.min_track_frames : 3,
+  )
+  const [direction, setDirection] = useState<string>(
+    typeof spec.method?.propagation_direction === 'string'
+      ? spec.method.propagation_direction
+      : 'auto',
+  )
+  const [replaceAuto, setReplaceAuto] = useState<boolean>(
+    typeof spec.method?.replace_auto === 'boolean' ? spec.method.replace_auto : true,
+  )
+  const [classRows, setClassRows] = useState<VideoPlanClassRow[]>(() => {
+    const rows = (spec.classes ?? []).map((c): VideoPlanClassRow => ({
+      name: c.name ?? '',
+      prompt: c.name_en ?? '',
+      synonyms: (c.synonyms_en ?? []).join(', '),
+      negatives: (c.negative_en ?? []).join(', '),
+      confidence: typeof c.confidence === 'number' ? c.confidence : '',
+    }))
+    return rows.length > 0
+      ? rows
+      : [{ name: '', prompt: '', synonyms: '', negatives: '', confidence: '' }]
+  })
+  const probes = (pending.probes ?? {}) as Record<string, PlanProbeSummary>
+  const probeSheets = pending.probe_sheets ?? {}
+  const legacyProbe = (pending.probe ?? null) as Record<string, unknown> | null
+  const isMultiClass = classRows.length > 1
+  const splitTerms = (value: string) => value
+    .split(/[,，;；]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const updateRow = (index: number, patch: Partial<VideoPlanClassRow>) => {
+    setClassRows((rows) => rows.map((row, i) => (i === index ? { ...row, ...patch } : row)))
+  }
+  const addRow = () => setClassRows((rows) => [
+    ...rows,
+    { name: '', prompt: '', synonyms: '', negatives: '', confidence: '' },
+  ])
+  const removeRow = (index: number) => setClassRows((rows) => (
+    rows.length > 1 ? rows.filter((_, i) => i !== index) : rows
+  ))
+  const numInRange = (v: number | '', lo: number, hi: number) =>
+    v === '' || (Number.isFinite(v) && v >= lo && v <= hi)
+  const frameValid = Number.isFinite(promptFrame) && Number.isInteger(promptFrame) &&
+    promptFrame >= 0 && (frameCount <= 0 || promptFrame < frameCount)
+  const trackFramesValid = Number.isFinite(minTrackFrames) && Number.isInteger(minTrackFrames) &&
+    minTrackFrames >= 1
+  const rowsValid = classRows.length > 0 && classRows.every((r) =>
+    !!r.name.trim() && !!r.prompt.trim() && numInRange(r.confidence, 0.01, 1),
+  )
+  const classesValid = rowsValid && frameValid && trackFramesValid
+
+  const summaryFor = (row: VideoPlanClassRow): PlanProbeSummary | undefined => {
+    const key = row.prompt.trim()
+    const found = probes[key]
+    if (found) return found
+    if (classRows.length === 1 && legacyProbe) {
+      return {
+        prompt: key,
+        media_type: 'video',
+        sampled: (legacyProbe.sampled as number | null) ?? null,
+        total_detections: (legacyProbe.total_detections as number | null) ?? null,
+        images_with_zero_detection:
+          (legacyProbe.images_with_zero_detection as number | null) ?? null,
+        zero_rate: (legacyProbe.zero_rate as number | null) ?? null,
+        mean_per_image: (legacyProbe.mean_per_image as number | null) ?? null,
+        mean_per_frame: (legacyProbe.mean_per_frame as number | null) ?? null,
+        contact_sheet_url: pending.probe_sheet_url ?? null,
+      }
+    }
+    return undefined
+  }
+  const sheetFor = (row: VideoPlanClassRow): string | null => {
+    const key = row.prompt.trim()
+    return probeSheets[key] ??
+      (classRows.length === 1 ? (pending.probe_sheet_url ?? null) : null)
+  }
+  const adviceFor = (row: VideoPlanClassRow) => {
+    const key = row.prompt.trim()
+    return pending.recommendations?.[key] ??
+      (!isMultiClass ? pending.recommendation ?? undefined : undefined)
+  }
+
+  const buildSpec = () => {
+    const classSpecs = classRows.map((row) => {
+      const cls: Record<string, unknown> = {
+        name: row.name.trim(),
+        name_en: row.prompt.trim(),
+        synonyms_en: splitTerms(row.synonyms),
+        negative_en: splitTerms(row.negatives),
+      }
+      if (row.confidence !== '') cls.confidence = Number(row.confidence)
+      return cls
+    })
+    const method = {
+      ...(spec.method ?? {}),
+      prompt: classRows[0]?.prompt.trim() ?? '',
+      prompt_frame: Number(promptFrame),
+      confidence,
+      min_track_frames: Number(minTrackFrames),
+      propagation_direction: direction,
+      replace_auto: replaceAuto,
+    }
+    const videoIds = spec.video_ids?.length
+      ? spec.video_ids
+      : preview.video_id != null
+        ? [Number(preview.video_id)]
+        : undefined
+    return {
+      ...spec,
+      ...(videoIds ? { video_ids: videoIds } : {}),
+      classes: classSpecs,
+      method,
+    }
+  }
+
+  return (
+    <div className="pending-card plan-card video-plan-card">
+      <div className="pending-head">
+        <span>视频标注计划已生成，确认后开始 SAM3 视频跟踪</span>
+        <CollapseButton collapsed={collapsed} onToggle={onToggle} />
+      </div>
+
+      {!collapsed && (
+        <>
+          <div className="plan-fields">
+            <div className="plan-classes">
+              {classRows.map((row, index) => {
+                const summary = summaryFor(row)
+                const sheet = sheetFor(row)
+                const advice = adviceFor(row)
+                return (
+                  <div className="plan-class-row" key={index}>
+                    <label>
+                      类别名
+                      <input
+                        value={row.name}
+                        onChange={(e) => updateRow(index, { name: e.target.value })}
+                      />
+                    </label>
+                    <label>
+                      英文提示词
+                      <input
+                        value={row.prompt}
+                        onChange={(e) => updateRow(index, { prompt: e.target.value })}
+                      />
+                    </label>
+                    <label>
+                      置信度（留空继承 {confidence.toFixed(2)}）
+                      <input
+                        type="number"
+                        min={0.01}
+                        max={1}
+                        step={0.01}
+                        value={row.confidence}
+                        placeholder={confidence.toFixed(2)}
+                        onChange={(e) => updateRow(index, {
+                          confidence: e.target.value === '' ? '' : Number(e.target.value),
+                        })}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      disabled={classRows.length <= 1}
+                      onClick={() => removeRow(index)}
+                    >
+                      删除
+                    </button>
+                    <div className="plan-class-meta">
+                      {summary ? (
+                        <>
+                          <span>
+                            抽样 {summary.sampled ?? '—'} 个分析帧 · 零检出{' '}
+                            {summary.zero_rate != null
+                              ? `${(summary.zero_rate * 100).toFixed(0)}%`
+                              : '—'}{' '}
+                            · 均 {summary.mean_per_frame ?? summary.mean_per_image ?? '—'} 个/帧
+                          </span>
+                          {sheet && (
+                            <button
+                              type="button"
+                              className="link-btn"
+                              onClick={() => onOpenSheet?.(sheet)}
+                            >
+                              查看拼图
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <span className="warn">
+                          该提示词没有视频抽样探测数据，建议先让 Agent 探测
+                        </span>
+                      )}
+                      {advice && (
+                        <>
+                          <span className="muted">建议阈值 {advice.confidence.toFixed(2)}</span>
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => updateRow(index, {
+                              confidence:
+                                Math.abs(advice.confidence - confidence) < 1e-9
+                                  ? ''
+                                  : advice.confidence,
+                            })}
+                          >
+                            用建议 {advice.confidence.toFixed(2)}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                    <label>
+                      同义词（逗号分隔）
+                      <input
+                        value={row.synonyms}
+                        placeholder="boat, vessel"
+                        onChange={(e) => updateRow(index, { synonyms: e.target.value })}
+                      />
+                    </label>
+                    <label>
+                      负向词（只影响 CLIP 复核分）
+                      <input
+                        value={row.negatives}
+                        placeholder="road, sidewalk"
+                        onChange={(e) => updateRow(index, { negatives: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                )
+              })}
+              <div>
+                <button type="button" className="link-btn" onClick={addRow}>
+                  + 添加类别
+                </button>
+              </div>
+            </div>
+
+            <label>
+              {isMultiClass ? '默认置信度（未单独设置的类别）' : '置信度阈值'}{' '}
+              <span className="muted">{confidence.toFixed(2)}</span>
+              <input
+                type="range"
+                min={0.05}
+                max={0.95}
+                step={0.01}
+                value={confidence}
+                onChange={(e) => setConfidence(Number(e.target.value))}
+              />
+            </label>
+            <label>
+              提示帧（规范分析帧下标，0–{frameCount > 0 ? frameCount - 1 : '?'}）
+              <input
+                type="number"
+                min={0}
+                max={frameCount > 0 ? frameCount - 1 : undefined}
+                step={1}
+                value={promptFrame}
+                onChange={(e) => setPromptFrame(Number(e.target.value))}
+              />
+            </label>
+            <label>
+              最小轨道帧数（短于该值的自动轨道会被丢弃）
+              <input
+                type="number"
+                min={1}
+                step={1}
+                value={minTrackFrames}
+                onChange={(e) => setMinTrackFrames(Number(e.target.value))}
+              />
+            </label>
+            <label>
+              传播方向
+              <select value={direction} onChange={(e) => setDirection(e.target.value)}>
+                {Object.entries(VIDEO_PROPAGATION_LABEL).map(([value, label]) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={replaceAuto}
+                onChange={(e) => setReplaceAuto(e.target.checked)}
+              />
+              替换已有自动轨道（人工确认/修改/新增的轨道保留）
+            </label>
+          </div>
+
+          {(pending.warnings?.length || pending.recommendation) && (
+            <div className="plan-advice">
+              {pending.recommendation && !isMultiClass && (
+                <div className="muted small">
+                  探测建议：阈值{' '}
+                  <strong>{pending.recommendation.confidence.toFixed(2)}</strong>
+                  {pending.recommendation.reason && (
+                    <div className="muted small">{pending.recommendation.reason}</div>
+                  )}
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => setConfidence(pending.recommendation!.confidence)}
+                  >
+                    按建议重置阈值
+                  </button>
+                </div>
+              )}
+              {(pending.warnings ?? []).map((w) => (
+                <div key={w} className="warn small">⚠ {w}</div>
+              ))}
+            </div>
+          )}
+
+          <div className="plan-meta">
+            <div>
+              视频：<strong>{preview.video_name || '—'}</strong>
+              {preview.duration != null && (
+                <> · 时长 <strong>{Number(preview.duration).toFixed(2)}s</strong></>
+              )}
+              {preview.analysis_fps != null && (
+                <> · 分析帧率 <strong>{Number(preview.analysis_fps).toFixed(2)}</strong> fps</>
+              )}
+            </div>
+            <div>
+              规范分析帧：<strong>{frameCount || '?'}</strong> 帧，提示帧{' '}
+              <strong>{promptFrame}</strong>
+            </div>
+            <div className="muted small">
+              探测只抽取少量规范分析帧用于预览提示词效果；确认后由 SAM3 视频 worker
+              对全部规范分析帧做跨帧跟踪。
+            </div>
+          </div>
+
+          {!isMultiClass && classRows[0] && summaryFor(classRows[0]) && (
+            <div className="plan-stats">
+              {(() => {
+                const s = summaryFor(classRows[0])!
+                return (
+                  <>
+                    <div className="stats-title">
+                      抽样帧探测（{s.sampled ?? '—'} 个分析帧）
+                    </div>
+                    <ul>
+                      <li>
+                        检出总数 <strong>{s.total_detections ?? 0}</strong>，平均每帧{' '}
+                        <strong>{s.mean_per_frame ?? s.mean_per_image ?? '—'}</strong> 个
+                      </li>
+                      <li>
+                        零检出 <strong>{s.images_with_zero_detection ?? 0}</strong> 帧
+                        {s.zero_rate != null && <>（{(s.zero_rate * 100).toFixed(0)}%）</>}
+                      </li>
+                    </ul>
+                    {s.zero_rate != null && s.zero_rate > 0.3 && (
+                      <div className="warn small">
+                        零检出比例偏高，提示词可能不对或目标在该视频中出现较晚；可调整提示词或提示帧。
+                      </div>
+                    )}
+                  </>
+                )
+              })()}
+            </div>
+          )}
+
+          {isMultiClass ? (
+            <div className="muted small">
+              多类别计划的探测拼图见每个类别下方的「查看拼图」；请逐个确认抽样帧上框住的是目标物体。
+            </div>
+          ) : classRows[0] && sheetFor(classRows[0]) ? (
+            <div className="probe-sheet">
+              <div className="stats-title">抽样帧探测拼图（请确认框住的是目标物体）</div>
+              <button
+                type="button"
+                className="probe-sheet-open"
+                title="在中央区域查看"
+                onClick={() => onOpenSheet?.(sheetFor(classRows[0])!)}
+              >
+                <img src={sheetFor(classRows[0])!} alt="抽样帧探测拼图" />
+              </button>
+            </div>
+          ) : (
+            <div className="warn small">
+              这次没有生成抽样帧拼图——建议先让 Agent 探测一次，人眼确认提示词是否有效再开始跟踪。
+            </div>
+          )}
+
+          {!frameValid && (
+            <div className="warn small">
+              提示帧必须是 0 到 {Math.max(0, frameCount - 1)} 之间的整数。
+            </div>
+          )}
+          {!trackFramesValid && (
+            <div className="warn small">最小轨道帧数必须是大于等于 1 的整数。</div>
+          )}
+          {!rowsValid && (
+            <div className="warn small">每个类别都需要填写类别名和英文提示词，置信度需在 0.01–1。</div>
+          )}
+
+          <div className="plan-actions">
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={busy || !classesValid}
+              onClick={() => onConfirm({ approved: true, spec: buildSpec() })}
+            >
+              确认并开始视频跟踪
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={busy}
+              onClick={() => onConfirm({ approved: false })}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn-ghost option-other"
+              disabled={busy}
+              onClick={() => setShowOther((v) => !v)}
+            >
+              {showOther ? '收起其他意见' : '其他（自己填写）'}
+            </button>
+          </div>
+          {showOther && (
+            <FeedbackInput
+              disabled={busy}
+              placeholder="先不开始任务，告诉 Agent 要改什么（提示词、提示帧、置信度、传播方向…）"
+              submitLabel="提交意见"
+              onSubmit={(a) => onConfirm({ approved: false, spec: buildSpec(), answer: a })}
+            />
+          )}
         </>
       )}
     </div>

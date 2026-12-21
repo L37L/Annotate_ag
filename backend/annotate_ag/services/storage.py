@@ -498,6 +498,182 @@ def write_json_atomic(path: Path, payload) -> None:
     os.replace(tmp, path)
 
 
+# --------------------------------------------------------------------------- #
+# 视频派生文件路径
+# --------------------------------------------------------------------------- #
+
+def video_dir(video_id: int, cfg: Config | None = None) -> Path:
+    """视频派生文件根目录（不创建；调用方需要时 mkdir）。"""
+    cfg = cfg or get_config()
+    return Path(cfg.data_root) / "videos" / str(int(video_id))
+
+
+def video_thumb_path(video_id: int, cfg: Config | None = None) -> Path:
+    cfg = cfg or get_config()
+    return video_dir(video_id, cfg) / "thumb.webp"
+
+
+def video_proxy_path(video_id: int, cfg: Config | None = None) -> Path:
+    cfg = cfg or get_config()
+    return video_dir(video_id, cfg) / "proxy.mp4"
+
+
+def video_analysis_dir(video_id: int, profile_key: str = "",
+                       cfg: Config | None = None) -> Path:
+    cfg = cfg or get_config()
+    base = video_dir(video_id, cfg) / "analysis"
+    return base / profile_key if profile_key else base
+
+
+def video_analysis_manifest(video_id: int, profile_key: str = "",
+                            cfg: Config | None = None) -> Path:
+    return video_analysis_dir(video_id, profile_key, cfg) / "manifest.json"
+
+
+@dataclass
+class VideoRef:
+    """索引阶段得到的一条视频元数据。"""
+
+    abs_path: Path
+    rel_path: str
+    width: int
+    height: int
+    fps: float
+    duration: float
+    frame_count: int
+    rotation: int
+    codec: str
+    container: str
+    size_bytes: int
+    mtime: float
+
+
+def video_extensions(cfg: Config | None = None) -> set[str]:
+    cfg = cfg or get_config()
+    raw = cfg.get("indexing.video_extensions")
+    if raw is None:
+        raw = [".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"]
+    return {str(e).lower() for e in raw}
+
+
+def count_videos_in_dir(path: str | Path, *, cfg: Config | None = None) -> int:
+    """快速统计目录直接包含的视频数（只 readdir，不探测元数据）。"""
+    cfg = cfg or get_config()
+    exts = video_extensions(cfg)
+    n = 0
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                if os.path.splitext(entry.name)[1].lower() not in exts:
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                n += 1
+    except (PermissionError, OSError):
+        return 0
+    return n
+
+
+def collect_video_paths(paths: Iterable[str | Path], *,
+                        recursive: bool = True,
+                        cfg: Config | None = None,
+                        limit: int | None = None,
+                        max_videos: int | None = None) -> tuple[list[Path], Path]:
+    """收集白名单内的视频文件；paths 可为目录或单个视频文件。"""
+    cfg = cfg or get_config()
+    exts = video_extensions(cfg)
+    ignore = set(cfg.get("indexing.ignore_dirs", []))
+    resolved_paths: list[Path] = []
+    for raw in paths:
+        p = resolve_under_roots(raw, cfg=cfg)
+        if not p.exists():
+            raise PathNotFound(f"路径不存在：{p}")
+        resolved_paths.append(p)
+    if not resolved_paths:
+        raise PathNotFound("未提供视频文件或目录")
+
+    # 多来源时 rel_root 取第一个目录的父级或首个文件所在目录；调用方可按需覆盖
+    first = resolved_paths[0]
+    rel_base = first if first.is_dir() else first.parent
+
+    files: list[Path] = []
+    for p in resolved_paths:
+        if p.is_file():
+            if p.suffix.lower() not in exts:
+                raise ValueError(f"不是支持的视频文件：{p}")
+            files.append(p)
+            continue
+        for dirpath, dirnames, filenames in os.walk(p):
+            dirnames[:] = [d for d in dirnames if d not in ignore and not d.startswith(".")]
+            if not recursive:
+                dirnames.clear()
+            for name in sorted(filenames):
+                if Path(name).suffix.lower() not in exts:
+                    continue
+                files.append(Path(dirpath) / name)
+                if limit is not None and len(files) >= limit:
+                    break
+                if max_videos is not None and len(files) > max_videos:
+                    raise IndexLimitError(
+                        f"目录内视频超过索引上限 {max_videos} 个。请选择更具体的子目录，"
+                        "或调大 configs/default.yaml 的 indexing.max_videos。"
+                    )
+            if limit is not None and len(files) >= limit:
+                break
+        if limit is not None and len(files) >= limit:
+            break
+    # 去重（同文件被目录+文件重复指定）
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for f in files:
+        key = str(f.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(f)
+    return unique, rel_base
+
+
+def index_videos(paths: Iterable[str | Path], *,
+                 recursive: bool = True,
+                 limit: int | None = None,
+                 max_videos: int | None = None,
+                 rel_root: str | Path | None = None,
+                 cfg: Config | None = None) -> list[VideoRef]:
+    """遍历视频并读取元数据（ffprobe / OpenCV 回退）。无法识别的文件跳过。"""
+    from . import video_media
+
+    cfg = cfg or get_config()
+    files, default_base = collect_video_paths(
+        paths, recursive=recursive, cfg=cfg, limit=limit, max_videos=max_videos,
+    )
+    base = Path(rel_root).resolve() if rel_root else default_base
+    refs: list[VideoRef] = []
+    for full in files:
+        try:
+            rel = str(full.resolve().relative_to(base))
+        except ValueError:
+            rel = full.name
+        meta = video_media.probe_video(full)
+        if meta is None:
+            logger.warning("跳过无法读取的视频 %s", full)
+            continue
+        st = full.stat()
+        refs.append(VideoRef(
+            abs_path=full.resolve(), rel_path=rel,
+            width=int(meta.get("width", 0)), height=int(meta.get("height", 0)),
+            fps=float(meta.get("fps", 0.0)), duration=float(meta.get("duration", 0.0)),
+            frame_count=int(meta.get("frame_count", 0)),
+            rotation=int(meta.get("rotation", 0)),
+            codec=str(meta.get("codec", "")), container=str(meta.get("container", "")),
+            size_bytes=int(st.st_size), mtime=float(st.st_mtime),
+        ))
+    return refs
+
+
 def exports_root(cfg: Config | None = None) -> Path:
     """导出根目录路径（只计算，不创建目录）。"""
     cfg = cfg or get_config()

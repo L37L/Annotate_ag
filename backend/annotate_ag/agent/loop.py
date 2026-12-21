@@ -128,6 +128,18 @@ def system_prompt() -> str:
     return _SYSTEM_PROMPT_CACHE
 
 
+_VIDEO_SYSTEM_PROMPT_PATH = Path(__file__).parent / "prompts" / "video.md"
+_VIDEO_SYSTEM_PROMPT_CACHE: str | None = None
+
+
+def video_system_prompt() -> str:
+    """读取并缓存视频项目系统提示词。"""
+    global _VIDEO_SYSTEM_PROMPT_CACHE
+    if _VIDEO_SYSTEM_PROMPT_CACHE is None:
+        _VIDEO_SYSTEM_PROMPT_CACHE = _VIDEO_SYSTEM_PROMPT_PATH.read_text(encoding="utf-8")
+    return _VIDEO_SYSTEM_PROMPT_CACHE
+
+
 @dataclass
 class LoopResult:
     """一次 Agent 交互的结果。"""
@@ -256,6 +268,8 @@ class AgentLoop:
             )
         elif action == "delete_annotations":
             result = self._resolve_delete_annotations(approved, pending)
+        elif action == "delete_tracks":
+            result = self._resolve_delete_tracks(approved, pending)
         elif action == "export_dataset":
             result = self._resolve_export_dataset(approved, spec or {}, pending)
         elif action == "ask_human":
@@ -649,42 +663,68 @@ class AgentLoop:
         from ..schemas import TaskSpec
         from ..services import tasks as task_service
 
+        project = repo.get_project(self.project_id) or {}
+        is_video = str(project.get("media_type") or "image") == "video"
         comparison_args = (pending or {}).get("comparison") or None
         try:
-            validated = TaskSpec.model_validate({**spec, "project_id": self.project_id})
-            if comparison_args:
-                from ..services import comparison as comparison_service
+            if is_video:
+                if comparison_args:
+                    raise ValueError("视频项目不支持标签对比任务")
+                from ..services import media as media_service
+                from ..video_schemas import VideoTaskSpec
 
-                comp = comparison_service.create_comparison(
-                    self.project_id,
-                    import_id=comparison_args.get("import_id"),
-                    name=str(comparison_args.get("name") or ""),
-                    scope=str(comparison_args.get("scope") or "baseline"),
-                    class_ids=[int(c) for c in comparison_args.get("class_ids") or []],
-                    spec=validated,
-                    match_iou=float(comparison_args.get("match_iou", 0.5)),
-                    unchanged_iou=float(comparison_args.get("unchanged_iou", 0.8)),
-                )
-                task_id = str(comp.get("task_id") or "")
-                total = int(db.query_scalar(
-                    "SELECT COUNT(*) FROM job WHERE task_id = ?", (task_id,), default=0,
-                ))
-                comparison_id = comp.get("id")
-            else:
-                task = task_service.create_annotation_task(
-                    self.project_id, validated, name="Agent 创建的任务"
+                payload = {**spec, "project_id": self.project_id}
+                if not payload.get("video_ids"):
+                    video = media_service.project_video(self.project_id)
+                    if video is None:
+                        raise ValueError("项目里还没有视频")
+                    payload["video_ids"] = [int(video["id"])]
+                validated_video = VideoTaskSpec.model_validate(payload)
+                task = media_service.create_task_for_project(
+                    self.project_id, validated_video, name="Agent 创建的任务",
                 )
                 task_id = task["id"]
-                total = int(task["total"])
+                total = int(task.get("total") or 1)
                 comparison_id = None
+            else:
+                validated = TaskSpec.model_validate({**spec, "project_id": self.project_id})
+                if comparison_args:
+                    from ..services import comparison as comparison_service
+
+                    comp = comparison_service.create_comparison(
+                        self.project_id,
+                        import_id=comparison_args.get("import_id"),
+                        name=str(comparison_args.get("name") or ""),
+                        scope=str(comparison_args.get("scope") or "baseline"),
+                        class_ids=[int(c) for c in comparison_args.get("class_ids") or []],
+                        spec=validated,
+                        match_iou=float(comparison_args.get("match_iou", 0.5)),
+                        unchanged_iou=float(comparison_args.get("unchanged_iou", 0.8)),
+                    )
+                    task_id = str(comp.get("task_id") or "")
+                    total = int(db.query_scalar(
+                        "SELECT COUNT(*) FROM job WHERE task_id = ?", (task_id,), default=0,
+                    ))
+                    comparison_id = comp.get("id")
+                else:
+                    task = task_service.create_annotation_task(
+                        self.project_id, validated, name="Agent 创建的任务"
+                    )
+                    task_id = task["id"]
+                    total = int(task["total"])
+                    comparison_id = None
         except Exception as exc:  # noqa: BLE001
             logger.exception("确认后建任务失败")
             return {"ok": False, "error": f"创建任务失败：{exc}"}
 
         # 记住已确认的 spec，后续工具（导出等）要用到
         repo.update_session(self.session_id, spec=spec, task_id=task_id)
-        db.emit_event("task_created", {"task_id": task_id, "total": total},
-                      task_id=task_id, session_id=self.session_id)
+        db.emit_event(
+            "task_created",
+            {"task_id": task_id, "total": total,
+             "media_type": "video" if is_video else "image"},
+            task_id=task_id, session_id=self.session_id,
+        )
 
         if comparison_id:
             return {
@@ -695,6 +735,15 @@ class AgentLoop:
                 "note": "对比任务已创建，worker 会自动认领。结果只写候选，不覆盖原标注；"
                         "跑完后请让用户打开**复核队列**逐实例处理差异。"
                         "没有独立的“对比复核”入口。",
+            }
+        if is_video:
+            return {
+                "ok": True,
+                "media_type": "video",
+                "task_id": task_id,
+                "total": total,
+                "note": "视频任务已创建，视频 worker 会自动认领执行。"
+                        "用 get_task_status 查看进度；跑完后可汇报轨道/帧统计或清理轨道。",
             }
         return {
             "ok": True,
@@ -709,6 +758,9 @@ class AgentLoop:
         if not approved:
             return {"ok": True, "cancelled": True, "exported": False,
                     "note": "用户取消了这次导出。不要声称已经导出。"}
+        project = repo.get_project(self.project_id) or {}
+        if str(project.get("media_type") or "image") == "video":
+            return self._resolve_video_export_dataset(approved, spec, pending)
 
         from ..api.exports import ExportIn, execute_export
         from ..schemas import ExportSpec
@@ -792,6 +844,137 @@ class AgentLoop:
             session_id=self.session_id,
         )
         return result
+
+    def _resolve_video_export_dataset(self, approved: bool, spec: dict,
+                                      pending: dict[str, Any]) -> dict[str, Any]:
+        """视频导出确认后的执行；复用视频导出服务，固定单视频不划分。"""
+        from ..services import media as media_service
+        from ..services import video_export
+        from ..video_schemas import VideoExportIn, VideoExportSpec
+
+        source: dict[str, Any] = {}
+        pending_spec = pending.get("spec")
+        if isinstance(pending_spec, dict):
+            source.update(pending_spec)
+        if isinstance(spec, dict):
+            for key in ("export", "output_name", "class_names", "video_ids"):
+                if key in spec:
+                    source[key] = spec[key]
+        export_raw = source.get("export")
+        if not isinstance(export_raw, dict):
+            return {"ok": False, "exported": False,
+                    "error": "导出确认卡片缺少导出的 export 配置"}
+        try:
+            export_spec = VideoExportSpec.model_validate(export_raw)
+            raw_names = source.get("class_names") or {}
+            if not isinstance(raw_names, dict):
+                raise ValueError("class_names 必须是 {class_id: 导出名}")
+            known_ids = {int(c["id"]) for c in repo.list_classes(self.project_id)}
+            class_names: dict[int, str] = {}
+            for raw_id, raw_name in raw_names.items():
+                cid = int(raw_id)
+                if cid not in known_ids:
+                    raise ValueError(f"类别 id {cid} 不在当前项目里")
+                name = str(raw_name or "").strip()
+                if name:
+                    class_names[cid] = name
+            video_ids = source.get("video_ids")
+            if isinstance(video_ids, list) and video_ids:
+                video_ids = [int(v) for v in video_ids][:1]
+            else:
+                video = media_service.project_video(self.project_id)
+                if video is None:
+                    raise ValueError("项目里还没有视频")
+                video_ids = [int(video["id"])]
+            body = VideoExportIn(
+                export=export_spec,
+                output_name=str(source.get("output_name") or ""),
+                video_ids=video_ids,
+                class_names=class_names,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "exported": False,
+                    "error": f"视频导出参数不合法：{exc}"}
+
+        cancel = _cancel_event(self.session_id)
+        if cancel.is_set():
+            return {"ok": True, "cancelled": True, "exported": False,
+                    "note": "用户已停止本次操作，没有执行导出。"}
+
+        def stop_check() -> None:
+            if cancel.is_set():
+                raise RuntimeError("用户已停止本次导出")
+
+        try:
+            payload = video_export.execute_video_export(
+                self.project_id, body, should_stop=stop_check,
+            )
+        except Exception as exc:  # noqa: BLE001
+            detail = getattr(exc, "detail", None) or str(exc)
+            if cancel.is_set():
+                return {
+                    "ok": True, "cancelled": True, "exported": False,
+                    "note": "用户已停止本次导出；已写入的部分文件可能保留在导出目录中，"
+                            "请用 list_exports 确认。",
+                }
+            logger.exception("确认后视频导出失败")
+            return {"ok": False, "exported": False,
+                    "error": f"视频导出失败：{detail}",
+                    "note": "导出未完成；请检查输出目录与参数后再试。"}
+
+        result = dict(payload)
+        result.update({
+            "ok": True,
+            "exported": True,
+            "media_type": "video",
+            "export_kind": export_spec.kind,
+            "project_id": self.project_id,
+            "out_dir": payload.get("out_dir") or "",
+            "output_name": payload.get("output_name") or body.output_name,
+            "note": "视频导出完成。产物在 data/exports 下。",
+        })
+        db.emit_event(
+            "export_completed",
+            {"out_dir": result.get("out_dir"), "format": result.get("format"),
+             "media_type": "video", "export_kind": export_spec.kind,
+             "counts": result.get("counts") or {}},
+            session_id=self.session_id,
+        )
+        return result
+
+    def _resolve_delete_tracks(self, approved: bool,
+                               pending: dict[str, Any]) -> dict[str, Any]:
+        """用户确认后软删除当前项目内视频轨道。"""
+        if not approved:
+            return {"ok": True, "cancelled": True,
+                    "note": "用户取消了这次轨道删除。不要声称已经删除。"}
+        from ..services import video_store
+
+        ids = [int(i) for i in (pending.get("track_ids") or [])]
+        if not ids:
+            return {"ok": False, "error": "待删除轨道列表为空"}
+        project = repo.get_project(self.project_id) or {}
+        if str(project.get("media_type") or "image") != "video":
+            return {"ok": False, "error": "当前项目不是视频项目"}
+        deleted: list[int] = []
+        for tid in ids:
+            track = video_store.get_track(tid)
+            if track is None:
+                continue
+            video = video_store.get_video(int(track["video_id"]))
+            if video is None or str(video.get("project_id")) != self.project_id:
+                continue
+            if video_store.soft_delete_track(tid):
+                deleted.append(tid)
+                db.emit_event("video_track_deleted", {
+                    "video_id": int(video["id"]), "track_id": tid,
+                })
+        return {
+            "ok": True,
+            "deleted": len(deleted),
+            "track_ids": deleted,
+            "note": "已软删除（可恢复）。建议用 list_tracks 重新统计并汇报剩余数量。",
+        }
 
     def _resolve_delete_annotations(self, approved: bool,
                                     pending: dict[str, Any]) -> dict[str, Any]:
@@ -1016,24 +1199,62 @@ class AgentLoop:
         上下文放在系统提示词的**末尾**：它对同一个会话是常量，所以前缀依然稳定；
         但把项目状态（已索引多少张、有哪些类别）告诉模型，能显著减少无谓的探查调用。
         """
-        parts = [system_prompt()]
+        project = repo.get_project(self.project_id) if self.project_id else None
+        media_type = str((project or {}).get("media_type") or "image")
+        parts = [video_system_prompt() if media_type == "video" else system_prompt()]
         try:
-            project = repo.get_project(self.project_id) if self.project_id else None
             if project:
-                counts = repo.image_status_counts(self.project_id)
                 classes = repo.list_classes(self.project_id)
-                ctx_lines = [
-                    "",
-                    "# 当前项目",
-                    f"- 项目名：{project['name']}",
-                    f"- 图片目录：{project.get('root_dir') or '（未设置，可让用户指定）'}",
-                    f"- 已索引图片：{sum(counts.values())} 张（{counts}）",
-                    "- 已有类别：" + (
-                        "、".join(f"{c['name']}({c.get('name_en') or ''})" for c in classes)
-                        if classes else "（无）"
-                    ),
-                ]
-                parts.append("\n".join(ctx_lines))
+                class_text = (
+                    "、".join(f"{c['name']}({c.get('name_en') or ''})" for c in classes)
+                    if classes else "（无）"
+                )
+                if media_type == "video":
+                    from ..services import media as media_service
+                    from ..services import video_media, video_store
+
+                    video = media_service.project_video(self.project_id)
+                    if video is not None:
+                        vname = Path(str(video.get("rel_path") or "video")).name
+                        tc = video_store.video_track_counts(int(video["id"]))
+                        recent = video_store.list_tasks(self.project_id, limit=3)
+                        task_text = "；".join(
+                            f"{t.get('name') or t['id']}[{t.get('state') or ''}]"
+                            for t in recent
+                        ) or "（无）"
+                        ctx_lines = [
+                            "",
+                            "# 当前项目（视频）",
+                            f"- 项目名：{project['name']}",
+                            f"- 唯一视频：{vname}（id={video['id']}）",
+                            f"- 时长 {float(video.get('duration') or 0):.2f}s，"
+                            f"分辨率 {video.get('width')}×{video.get('height')}，"
+                            f"源帧率 {float(video.get('fps') or 0):.2f}",
+                            f"- 规范分析帧：{video.get('analysis_frame_count')} 帧 @ "
+                            f"{float(video.get('analysis_fps') or 0):.2f}fps，"
+                            f"{video.get('analysis_width')}×{video.get('analysis_height')}",
+                            f"- 编码：{video.get('codec') or '未知'}；"
+                            f"浏览器可播：{video_media.browser_playable(video)}；"
+                            f"代理状态：{video.get('proxy_state') or '未生成'}",
+                            f"- 已有类别：{class_text}",
+                            f"- 轨道：{tc.get('total', 0)} 条"
+                            f"（已确认 {tc.get('verified', 0)}，人工 {tc.get('manual', 0)}）",
+                            f"- 最近任务：{task_text}",
+                        ]
+                        parts.append("\n".join(ctx_lines))
+                    else:
+                        parts.append("\n# 当前项目（视频）\n- 项目还没有导入视频")
+                else:
+                    counts = repo.image_status_counts(self.project_id)
+                    ctx_lines = [
+                        "",
+                        "# 当前项目",
+                        f"- 项目名：{project['name']}",
+                        f"- 图片目录：{project.get('root_dir') or '（未设置，可让用户指定）'}",
+                        f"- 已索引图片：{sum(counts.values())} 张（{counts}）",
+                        f"- 已有类别：{class_text}",
+                    ]
+                    parts.append("\n".join(ctx_lines))
         except Exception as exc:  # noqa: BLE001 - 上下文取不到不该让对话失败
             logger.debug("组装项目上下文失败：%s", exc)
 
@@ -1069,6 +1290,7 @@ def _interrupted_tool_result(name: str) -> dict[str, Any]:
     hints = {
         "create_task": "建任务必须先经用户确认；先查询任务列表，再决定是否重新生成确认卡片。",
         "delete_annotations": "删除必须先经用户确认；先查询这些标注是否还在。",
+        "delete_tracks": "删除轨道必须先经用户确认；先用 list_tracks 查看轨道是否还在。",
         "export_dataset": "导出必须先经用户确认；先调用 list_exports 查看是否已有产物，再决定是否重新生成确认卡片。",
         "probe_prompt": "探测结果没有记录，需要时重新探测。",
         "compare_tiling": "对照探测结果没有记录，需要时重新执行。",

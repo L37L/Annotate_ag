@@ -46,6 +46,7 @@ logger = logging.getLogger("worker.server")
 runtime: Runtime | None = None
 _cfg: Config | None = None
 _puller: Any = None            # JobPuller，见 _startup()
+_video_runner: Any = None      # VideoJobRunner
 _started_at = time.time()
 
 
@@ -182,6 +183,20 @@ def _startup() -> None:
         )
         _puller.start()
         logger.info("任务拉取线程已启动，API=%s", _cfg.get("worker.api_base"))
+        if bool(_cfg.get("worker.video.enabled", True)):
+            global _video_runner
+            from worker.video_pull import VideoJobRunner
+
+            _video_runner = VideoJobRunner(
+                runtime,
+                api_base=str(_cfg.get("worker.api_base", "http://127.0.0.1:8010")),
+                worker_id=runtime.worker_id,
+                idle_poll_interval=float(_cfg.get("worker.video.idle_poll_interval", 5.0)),
+                lease_seconds=int(_cfg.get("worker.video.job_lease_seconds")
+                                  or _cfg.get("tasks.job_lease_seconds", 900)),
+            )
+            _video_runner.start()
+            logger.info("视频作业拉取线程已启动")
     else:
         logger.info("任务拉取已禁用（worker.pull_enabled=false），仅提供直连接口")
 
@@ -209,8 +224,30 @@ def _register_adapters(rt: Runtime, cfg: Config) -> None:
 
     rt.register("sam3", make_sam3)
 
+    if bool(cfg.get("worker.video.enabled", True)):
+        from worker.adapters.sam3_video_adapter import Sam3VideoAdapter
+
+        def make_sam3_video() -> Sam3VideoAdapter:
+            return Sam3VideoAdapter(
+                repo_path=cfg.path("paths.sam3_repo"),
+                checkpoint=cfg.path("paths.sam3_checkpoint"),
+                bpe_path=cfg.get("paths.sam3_bpe"),
+                device=rt.device,
+                dtype=rt.dtype,
+                gpus_to_use=[int(rt.gpu.index)],
+                vram_gb=float(cfg.get("worker.video.vram_estimate_gb", 12.0)),
+            )
+
+        rt.register("sam3_video", make_sam3_video)
+
 
 def _shutdown() -> None:
+    if _video_runner is not None:
+        try:
+            _video_runner.stop()
+            _video_runner.join(timeout=5.0)
+        except Exception:  # noqa: BLE001
+            logger.exception("停止视频作业拉取线程失败")
     if _puller is not None:
         _puller.stop()
         # 给拉取线程时间收尾当前结果并排空上报队列（避免 daemon 线程被直接杀）

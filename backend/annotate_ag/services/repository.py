@@ -68,12 +68,14 @@ def locked_image(project_id: str, image_id: int):
 # --------------------------------------------------------------------------- #
 
 def create_project(name: str, root_dir: str, description: str = "",
-                   settings: dict | None = None) -> dict[str, Any]:
+                   settings: dict | None = None,
+                   media_type: str = "image") -> dict[str, Any]:
     pid = uuid.uuid4().hex[:12]
     ts = db.now()
     db.insert("project", {
         "id": pid, "name": name, "root_dir": str(root_dir),
         "description": description,
+        "media_type": media_type if media_type in ("image", "video") else "image",
         "settings_json": json.dumps(settings or {}, ensure_ascii=False),
         "created_at": ts, "updated_at": ts,
     })
@@ -95,7 +97,7 @@ def list_projects() -> list[dict[str, Any]]:
 
 
 def update_project(project_id: str, **fields: Any) -> bool:
-    allowed = {"name", "root_dir", "description"}
+    allowed = {"name", "root_dir", "description", "media_type"}
     values = {k: v for k, v in fields.items() if k in allowed}
     if "settings" in fields:
         values["settings_json"] = json.dumps(fields["settings"], ensure_ascii=False)
@@ -1136,13 +1138,18 @@ def update_task(task_id: str, **fields: Any) -> None:
 
 
 def task_progress(task_id: str) -> dict[str, int]:
+    """任务进度；视频任务统计 video_job，图片任务保持原 job 表口径。"""
+    media = db.query_scalar(
+        "SELECT media_type FROM task WHERE id = ?", (task_id,), default="image"
+    )
+    table = "video_job" if str(media or "image") == "video" else "job"
     row = db.query_one(
-        """
+        f"""
         SELECT COUNT(*) AS total,
                SUM(CASE WHEN state = 'done'   THEN 1 ELSE 0 END) AS done,
                SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END) AS failed,
                SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END) AS running
-        FROM job WHERE task_id = ?
+        FROM {table} WHERE task_id = ?
         """,
         (task_id,),
     )

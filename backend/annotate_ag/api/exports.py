@@ -11,7 +11,9 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from ..schemas import ExportSpec
+from ..video_schemas import VideoExportIn
 from ..services import idempotency
+from ..services import video_export
 from ..services import repository as repo
 from ..services import storage
 from ..services.exporters import (
@@ -104,10 +106,26 @@ def _build_snapshot(project_id: str, image_ids: list[int] | None = None,
     return images, classes
 
 
+def _is_video_project(project_id: str) -> bool:
+    project = repo.get_project(project_id)
+    return bool(project and str(project.get("media_type") or "image") == "video")
+
+
 @router.post("/projects/{project_id}/export/preview")
-def preview_export(project_id: str, body: ExportIn) -> dict:
-    """不落盘的导出预览（路由入口，逻辑见 `build_export_preview`）。"""
-    return build_export_preview(project_id, body)
+def preview_export(project_id: str, body: dict) -> dict:
+    """不落盘的导出预览：图片项目走 `build_export_preview`，视频项目走视频预览。"""
+    if _is_video_project(project_id):
+        try:
+            vb = body if isinstance(body, VideoExportIn) else VideoExportIn.model_validate(body)
+            return video_export.build_video_export_preview(project_id, vb)
+        except video_export.VideoExportError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(status_code=400, detail=f"视频导出预览失败：{exc}") from exc
+    eb = body if isinstance(body, ExportIn) else ExportIn.model_validate(body)
+    return build_export_preview(project_id, eb)
 
 
 def _resolve_target(project: dict, output_name: str, fmt: str) -> tuple[str, Path, bool]:
@@ -218,7 +236,7 @@ def _preview_tree(spec: ExportSpec, splits: list[str]) -> list[str]:
 @router.post("/projects/{project_id}/export")
 def run_export(
     project_id: str,
-    body: ExportIn,
+    body: dict,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
     """执行导出。
@@ -227,9 +245,23 @@ def run_export(
     清理/写入同一个目录会互相踩。带 `Idempotency-Key` 时，完成后重试直接
     返回第一次的结果，执行中重试返回 409。
     """
+    is_video = _is_video_project(project_id)
+    vb = None
+    if is_video:
+        try:
+            vb = body if isinstance(body, VideoExportIn) else VideoExportIn.model_validate(body)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"视频导出参数无效：{exc}") from exc
+    else:
+        if not isinstance(body, ExportIn):
+            try:
+                body = ExportIn.model_validate(body)
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=400, detail=f"导出参数无效：{exc}") from exc
     raw = (idempotency_key or "").strip()
+    dry_run = bool(vb.dry_run) if vb is not None else bool(body.dry_run)
     # 预览不落盘，不需要幂等记录；避免同键先预览、后真正导出时拿到预览结果。
-    key = f"export:{project_id}:{raw}" if raw and not body.dry_run else ""
+    key = f"export:{project_id}:{raw}" if raw and not dry_run else ""
     owned = False
     if key:
         status, stored = idempotency.begin(key, "export")
@@ -241,7 +273,13 @@ def run_export(
             )
         owned = True
     try:
-        payload = _run_export(project_id, body)
+        if vb is not None:
+            try:
+                payload = video_export.execute_video_export(project_id, vb)
+            except video_export.VideoExportError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            payload = _run_export(project_id, body)
     except Exception:
         if owned:
             idempotency.abort(key)
@@ -367,6 +405,8 @@ def list_export_records(project_id: str | None = None, limit: int = 50) -> list[
         }
         if stats:
             item["format"] = stats.get("format")
+            item["media_type"] = stats.get("media_type") or "image"
+            item["export_kind"] = stats.get("export_kind") or ""
             item["project_id"] = pid or None
             item["project_name"] = stats.get("project_name") or ""
             item["output_name"] = stats.get("output_name") or child.name

@@ -10,7 +10,7 @@ __pycache__/
 .pytest_cache/
 
 # 前端
-frontend/node_modules/
+frontend/node_modules
 frontend/dist/
 frontend/vite.config.ts.timestamp-*
 *.tsbuildinfo
@@ -20,6 +20,7 @@ data/
 # 文档：只有 docs/spec 纳入版本管理；docs/ops 等本地文档不提交
 docs/*
 *.md
+!backend/annotate_ag/agent/prompts/*.md
 # 数据集与下载产物
 dataset/
 *.filepart
@@ -27,6 +28,13 @@ dataset/
 # 日志与本地缓存
 *.log
 logs/
+# 调试/进程临时文件
+*.pid
+*.tmp
+*.bak
+*.orig
+*.rej
+*~
 frontend/.vite/
 .mypy_cache/
 .ruff_cache/

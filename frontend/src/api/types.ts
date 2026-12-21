@@ -23,19 +23,184 @@ export interface ClassLabel {
   order_index: number
 }
 
+export interface VideoImportOptions {
+  recursive: boolean
+  analysis_fps: number | 'source'
+  max_side: number
+  start_sec: number
+  end_sec: number | null
+  max_frames: number
+  proxy_mode: 'auto' | 'always' | 'never'
+  proxy_max_side: number
+}
+
+export const DEFAULT_VIDEO_IMPORT_OPTIONS: VideoImportOptions = {
+  recursive: true,
+  analysis_fps: 'source',
+  max_side: 1280,
+  start_sec: 0,
+  end_sec: null,
+  max_frames: 0,
+  proxy_mode: 'auto',
+  proxy_max_side: 1280,
+}
+
 export interface Project {
   id: string
   name: string
   root_dir: string
   description: string
+  media_type?: 'image' | 'video'
   settings_json: Record<string, unknown>
   created_at: number
   updated_at: number
   classes?: ClassLabel[]
   image_counts?: Record<string, number>
+  video_counts?: Record<string, number>
+  /** 视频项目唯一视频摘要 */
+  video?: VideoRow | null
   /** 项目进度：total / processed（非 unlabeled）/ annotated（至少一条有效标注） */
   coverage?: { total: number; processed: number; annotated: number }
   review_counts?: Record<string, number>
+  indexed?: number
+  index_error?: string
+}
+
+export interface VideoRow {
+  id: number
+  project_id: string
+  rel_path: string
+  abs_path: string
+  width: number
+  height: number
+  fps: number
+  duration: number
+  frame_count: number
+  rotation: number
+  codec: string
+  container: string
+  size_bytes: number
+  mtime: number
+  analysis_fps: number
+  analysis_width: number
+  analysis_height: number
+  analysis_frame_count: number
+  start_sec: number
+  end_sec: number | null
+  max_frames: number
+  proxy_path: string
+  proxy_state: string
+  proxy_error: string
+  thumb_path: string
+  browser_playable?: boolean
+  playable_source?: 'proxy' | 'source' | ''
+  stream_version?: string
+  updated_at?: number
+  status: string
+  split: string
+  error: string
+  track_counts?: { total: number; verified: number; manual: number; edited: number; auto: number }
+  has_thumbnail?: boolean
+}
+
+export interface VideoPlaybackTiming {
+  video_id?: number
+  source: 'proxy' | 'source' | string
+  fps: number
+  frame_count: number
+  analysis_frame_count: number
+  /** 分析帧 i 对应播放帧的起始 PTS（用于 mediaTime -> 帧号） */
+  start_times: number[]
+  /** 分析帧 i 对应播放帧的中心时间（用于 seek，避免帧边界歧义） */
+  seek_times: number[]
+}
+
+export interface VideoTrack {
+  id: number
+  video_id: number
+  class_id: number
+  track_key: string
+  task_id: string | null
+  source: string
+  prompt: string
+  model: string
+  prompt_frame: number
+  score: number
+  start_frame: number
+  end_frame: number
+  frame_count: number
+  area_avg: number
+  version: number
+  deleted_at?: number | null
+  meta_json?: Record<string, unknown>
+  class_name?: string
+  class_color?: string
+}
+
+export interface VideoFrameAnnotation {
+  track_id: number
+  frame_index: number
+  orig_frame_index: number
+  timestamp: number
+  bbox: [number, number, number, number]
+  bbox_x1: number
+  bbox_y1: number
+  bbox_x2: number
+  bbox_y2: number
+  area: number
+  score: number
+  polygon_json: number[][]
+  mask_width: number
+  mask_height: number
+  class_id: number
+  class_name?: string
+  class_color?: string
+  source: string
+  track_key: string
+  has_mask: boolean
+}
+
+export interface VideoOverlayAnnotation {
+  track_id: number
+  frame_index: number
+  class_id: number
+  class_name?: string
+  class_color?: string
+  source?: string
+  score?: number
+  bbox: [number, number, number, number]
+  mask_width: number
+  mask_height: number
+  has_mask: boolean
+  rle?: Rle | null
+}
+
+export interface VideoOperation {
+  id: number
+  task_id?: string | null
+  video_id: number
+  kind: string
+  state: string
+  stage?: string
+  progress?: number
+  progress_json?: Record<string, unknown>
+  spec_json?: Record<string, unknown>
+  result_json?: Record<string, unknown>
+  error?: string
+}
+
+export interface VideoJob {
+  id: number
+  task_id: string | null
+  video_id: number
+  kind: string
+  state: string
+  stage?: string
+  progress?: number
+  progress_json?: Record<string, unknown>
+  error?: string
+  video_rel_path?: string
+  video_status?: string
 }
 
 export interface ImageRow {
@@ -211,7 +376,15 @@ export interface Task {
   created_at: number
   started_at: number | null
   finished_at: number | null
-  progress?: { total: number; done: number; failed: number; running: number }
+  media_type?: 'image' | 'video' | string
+  jobs?: VideoJob[]
+  progress?: {
+    total: number; done: number; failed: number; running: number
+    queued?: number; percent?: number; videos?: {
+      job_id: number; video_id: number; state: string; stage: string;
+      progress: number; error: string
+    }[]
+  }
 }
 
 /** 任务完成后的结果统计（`/api/tasks/{id}/summary` 的 results 字段）。 */
@@ -232,6 +405,29 @@ export interface TaskResultStats {
   }[]
 }
 
+export interface TaskVideoResultStats {
+  task_kind: 'video'
+  media_type: 'video'
+  videos: number
+  tracks: number
+  frames: number
+  verified_tracks: number
+  review_pending: number
+  source_counts: Record<string, number>
+  sample: {
+    track_id: number
+    class_name: string
+    start_frame: number
+    end_frame: number
+    frame_count: number
+    score: number
+    source: string
+  }[]
+  detections: number
+  images_with_detections: number
+  images_empty: number
+}
+
 export interface TaskImagesResponse {
   task_id: string
   images: ImageRow[]
@@ -242,19 +438,26 @@ export interface TaskImagesResponse {
 export interface TaskSummary {
   task_id: string
   task_name?: string
-  /** 实际处理张数少于项目总图数时是 batch；否则 full；对比任务是 comparison */
-  task_kind: 'batch' | 'full' | 'comparison'
-  image_limit: number | null
-  project_image_count: number
+  /** 图片：batch/full/comparison；视频项目：video */
+  task_kind: 'batch' | 'full' | 'comparison' | 'video'
+  media_type?: 'image' | 'video'
+  image_limit?: number | null
+  project_image_count?: number
   state: Task['state']
   classes: string[]
-  prompt: string | null
-  confidence: number | null
+  prompt?: string | null
+  confidence?: number | null
   precision?: 'fast' | 'standard' | 'precise'
-  progress: { total: number; done: number; failed: number; running: number }
+  progress: {
+    total: number; done: number; failed: number; running: number
+    queued?: number; percent?: number; videos?: {
+      job_id: number; video_id: number; state: string; stage: string;
+      progress: number; error: string
+    }[]
+  }
   percent: number
   failure_reasons: Record<string, number>
-  results: TaskResultStats
+  results: TaskResultStats | TaskVideoResultStats
   elapsed_seconds: number | null
   /** 对比任务才有：差异统计与待处理数 */
   comparison?: {
@@ -268,11 +471,14 @@ export interface TaskSummary {
 /** 多类别计划卡片用的紧凑 probe 摘要（不含 per_image）。 */
 export interface PlanProbeSummary {
   prompt: string
+  media_type?: 'image' | 'video'
   sampled: number | null
   total_detections: number | null
   images_with_zero_detection: number | null
   zero_rate: number | null
   mean_per_image: number | null
+  mean_per_frame?: number | null
+  sampled_frames?: { frame_index: number; timestamp?: number }[]
   contact_sheet_url?: string | null
 }
 
@@ -299,13 +505,15 @@ export interface ProbeStats {
 }
 
 export interface AgentPending {
-  action?: 'create_task' | 'ask_human' | 'delete_annotations' | 'export_dataset'
+  action?: 'create_task' | 'ask_human' | 'delete_annotations' | 'delete_tracks' | 'export_dataset'
   awaiting_human?: boolean
   question?: string
   options?: string[]
+  media_type?: 'image' | 'video'
+  export_kind?: string
   spec?: Record<string, unknown>
   /** 导出确认卡片：与 /export/preview 相同结构的初始预览 */
-  export_preview?: ExportPreview
+  export_preview?: ExportPreview | VideoExportPreview
   /** 导出确认卡片：解析后的输出目录名与路径 */
   output_name?: string
   output_dir?: string
@@ -342,11 +550,27 @@ export interface AgentPending {
     bbox: number[]
   }[]
   annotation_ids?: number[]
+  /** 视频轨道删除确认卡片 */
+  track_ids?: number[]
+  tracks?: {
+    track_id: number
+    class_id: number
+    class_name: string
+    source: string
+    verified: boolean
+    score: number
+    start_frame: number
+    end_frame: number
+    frame_count: number
+    deleted: boolean
+  }[]
   count?: number
   reason?: string
   /** 最近一次探测的拼图与统计，供确认卡片展示 */
   probe_sheet_url?: string | null
   probe_stats?: ProbeStats | null
+  /** 视频计划：抽样分析帧探测摘要 */
+  probe?: Record<string, unknown> | null
   /** 多类别计划：按提示词索引的紧凑 probe 摘要与拼图 */
   probes?: Record<string, PlanProbeSummary>
   probe_sheets?: Record<string, string>
@@ -355,12 +579,16 @@ export interface AgentPending {
     confidence: number
     tiling: boolean
     reason: string
+    prompt_frame?: number
+    min_track_frames?: number
   } | null
   /** 多类别计划的逐类建议 */
   recommendations?: Record<string, {
     confidence: number
     tiling: boolean
     reason: string
+    prompt_frame?: number
+    min_track_frames?: number
   }>
   /** 显式覆盖建议值时的提示（例如阈值偏离过大） */
   warnings?: string[]
@@ -449,12 +677,60 @@ export interface ExportResult extends ExportPreview {
   exported_at?: string
 }
 
+export interface VideoExportSpecPayload {
+  kind: 'coco-video' | 'frame-dataset' | 'overlay-mp4'
+  format: ExportSpecPayload['format']
+  only_verified: boolean
+  include_empty: boolean
+  frame_stride: number
+  frame_start: number
+  frame_end: number | null
+  only_annotated_frames: boolean
+  video_mode: 'symlink' | 'copy' | 'none'
+  segmentation_format: 'rle' | 'polygon'
+  frame_size: 'original' | 'analysis' | 'max_side'
+  frame_max_side: number
+  image_format: 'jpg' | 'png'
+  overlay_fps: number
+  burn_score: boolean
+  materialize_frames: boolean
+}
+
+export interface VideoExportPreview {
+  media_type: 'video'
+  kind: string
+  counts: { videos: number; frames: number; tracks: number; annotations: number }
+  class_distribution: Record<string, Record<string, number>>
+  classes: ClassLabel[]
+  warnings: string[]
+  tree: string[]
+  options: VideoExportSpecPayload
+  output_name?: string
+  out_dir?: string
+  class_names?: Record<string, string>
+}
+
+export interface VideoExportResult {
+  media_type: 'video'
+  kind: string
+  out_dir: string
+  format: string
+  counts: { videos: number; frames: number; tracks: number; annotations: number }
+  class_distribution?: Record<string, Record<string, number>>
+  warnings: string[]
+  sample_files: string[]
+  output_name?: string
+  exported_at?: string
+}
+
 export interface ExportHistoryItem {
   name: string
   path: string
   size_bytes: number
   modified: number
   format?: string | null
+  media_type?: 'image' | 'video'
+  export_kind?: string
   project_id?: string | null
   project_name?: string
   output_name?: string
