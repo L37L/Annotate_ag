@@ -1,6 +1,6 @@
 # Annotate_ag 需求文档
 
-> 版本：0.2.21（2026-12-21）
+> 版本：0.2.22（2026-12-21）
 > 一句话：用自然语言驱动 SAM3，完成图像检测/分割标注、复核与导出的视觉标注工作台。
 
 ---
@@ -87,7 +87,7 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | 编号 | 需求 | 说明 |
 |---|---|---|
 | R28 | 固定回归评测集 | 2000 张五数据集（Cityscapes 400 / gqyyz 300 / yz_seg 300 / YZ检测 152 / LLVIP 848）、9 个代表类，seed=42 抽样后清单固定；指标：实例召回/精确率@0.5、像素 micro IoU、零检出率、复核命中率/召回率、人工修正率；清单变化时旧基线判为 `set-changed`，不参与回归判定 |
-| R29 | 纯 SAM3 基线 + Agent 候选 | 第一次跑纯 SAM3 固定基线（不经过 Agent），写入 `benchmarks/baseline.json`；之后每次改动走 Agent 多轮对话 + 计划确认的完整流程，结果与基线比较；每轮完整产物在 `data/benchmarks/<run_id>/`，汇总表和指标口径见 `docs/spec/benchmarks.md` |
+| R29 | 纯 SAM3 基线 + Agent 候选 | 第一次跑纯 SAM3 固定基线（不经过 Agent），写入 `benchmarks/baseline.json`；之后每次改动走 Agent 多轮对话 + 计划确认的完整流程，结果与基线比较；每轮完整产物在 `data/benchmarks/<run_id>/`，汇总表和指标口径见 `docs/spec/benchmarks.md`；报告必须区分实例级精确率与像素级指标（Cityscapes 语义 GT 连通域与 SAM3 碎片 mask 的过分割会造成低实例精确率），并标注当前耗时口径（2026-12-15 干净流水线实测顺序 0.7125、并发 0.4908 s/类别-图；历史全量 3.622 s/类别-图仅作整轮记录） |
 
 ### 3.7 Agent 体验（2026-12-03）
 
@@ -181,16 +181,33 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 |---|---|---|
 | R61 | 前端图像与图库真实加速 | 新增 `GET /api/images/{id}/display`：按需生成并缓存 `data/display/<id>.webp`（默认 2560 长边、q82/method2；2048×1024 实测约 107KB vs 原图 2.3MB，源文件 mtime 更新时重建），画布/分栏/对比页/悬停与相邻图预取统一使用 `/display`；`/thumbnail` 与 `/display` 响应进 API 内存 LRU（32MB/64MB）+ ETag/304 + 一周浏览器缓存；`editorStore.loadImage` 并发请求 `annotations?masks=0` 与 `/masks`，元数据先渲染；复核页把队列项的 `width/height/thumb_path` 作为 hint 传给 `loadImage` 立即切底图与缩略图占位；图库页大小 300→500。后端：SQLite 只读连接按线程+库路径复用（FUSE 约 8.5ms/次连接→约 0.1ms/查询）；`gzip_json_response` 跳过 `jsonable_encoder` 直接序列化（保存不可序列化回退）；`list_images` 与 `list_review` 走 gzip JSON，其他大 JSON 由 `SelectiveGZipMiddleware` 压缩（只压 JSON，图片/文件/SSE 直通）；`list_images` 用状态计数求和省一次 count 查询；`annotations_fingerprint` 可复用已加载 annotations 免二次查询；缩略图预热批量默认 2000、按项目游标续跑，`/thumbnail` 与 `/display` 不再算前台 activity 阻塞预热；派生文件按路径锁串行并原子写入 |
 | R62 | VLM/embedding 加载不再被 FUSE 拖慢 | `config.resolve_local_model_dir` 优先使用 `vision.embedding.local_model` / `vision.vlm.local_model`（需含 `config.json` 与非空权重，否则回退 `vision.*.model`）；视觉服务启动完成 embedding 预加载后由后台线程预加载 VLM（`vision.vlm.warmup_on_startup` 默认 true），不阻塞 HTTP 服务就绪；`_ensure_vlm` 记录 `_VLM_LOADING/_VLM_LOAD_SECONDS`，`/health` 返回解析后的模型路径与加载状态；空闲卸载后再次请求从本地 SSD 重载；`VisionClient.verify` 接受 timeout，`review_task_vlm` 使用 `verify.vlm_review.timeout_seconds`（默认 300s） |
-| R63 | 模型训练进度面板与 Agent 模型确认卡片 | 工作台侧栏用与标注任务相同的进度面板样式展示排队/运行中的项目模型训练：`ProgressPanel` 复用 `.task-panel` / `.task-row` / `.progress-bar` / `.task-state`，`TaskProgress` 与 `TrainingProgress` 共同使用；`TrainingProgress` 轮询 `GET /api/projects/{id}/training-runs`，展示状态、阶段/轮次/步数/百分比，无法估算时使用不定进度动画；`training_run` schema v10 增加 `progress_json`，训练脚本回调与 `process_run` 写入准备/预计算/训练/验证/评估/绑定/完成/失败进度，旧 runner 在途任务从 `training_runner.log` 解析兜底。Agent 模型操作确认卡片始终提供确认/取消/其他意见按钮；用户确认后工具返回 `confirmed=true` 与已执行说明，模型不得再称“确认后才会入队/生效”或要求二次确认 |
+| R63 | 模型训练进度面板与 Agent 模型确认卡片 | 工作台侧栏用与标注任务相同的进度面板样式展示排队/运行中的项目模型训练：`ProgressPanel` 复用 `.task-panel` / `.task-row` / `.progress-bar` / `.task-state`，`TaskProgress` 与 `TrainingProgress` 共同使用；`TrainingProgress` 轮询 `GET /api/projects/{id}/training-runs`，展示状态、阶段/轮次/步数/百分比，无法估算时使用不定进度动画；`training_run` schema v11 增加 `progress_json`，训练脚本回调与 `process_run` 写入准备/预计算/训练/验证/评估/绑定/完成/失败进度，旧 runner 在途任务从 `training_runner.log` 解析兜底。Agent 模型操作确认卡片始终提供确认/取消/其他意见按钮；用户确认后工具返回 `confirmed=true` 与已执行说明，模型不得再称“确认后才会入队/生效”或要求二次确认 |
 | R64 | 按需上下文窗口保护 | 每次调用 LLM 前估算 system+tools+messages token，使用 provider 的 `context_window_tokens` 与 `agent.context`（`compact_ratio`、`output_reserve_tokens`、`keep_recent_tool_results`、`tool_result_max_chars`）；未超过 `window×ratio−output_reserve` 时原样发送且不拷贝/裁剪；超过时依次把旧工具结果替换为带工具名的占位符、截断超长工具结果、按完整 user 轮次丢弃最旧历史，始终保留 system、当前用户轮次和成对 tool_call/tool_result，不修改数据库历史；`configs/llm.yaml` 为 DeepSeek/本地模型配置窗口，旧的静态 `history_max_chars` 本地裁剪关闭 |
 | R65 | 按范围选图与翻页循环保护 | `ImageSelection` / `TaskSpec` 增加 `offset`（默认 0，ge=0）与 `tail`（默认 false）：项目图片按 id 升序，`tail=false` 跳过前 `offset` 张后取 `limit` 张，`tail=true` 从末尾往前跳过 `offset` 张后取 `limit` 张，结果仍按 id 升序；`repository.list_project_image_ids` 实现查询，`resolve_image_ids` 用于 `create_task` 预览与建任务，`TaskSpec.summary` 与计划卡片展示/保留选取参数。`create_task` 工具暴露 `offset`/`tail`，支持「后一半」「最后 N 张」「第 X~Y 张」而无需枚举 `image_ids`。系统提示词与 `list_annotations` 工具说明明确禁止用标注翻页枚举图片；`AgentLoop` 对 `list_annotations`/`list_zero_detection_images` 同一查询（忽略 `offset`/`limit`）连续执行超过 3 次触发 `tool_loop` 停止并补齐未执行 tool_call，避免翻页空转耗尽单轮预算 |
+
+### 3.19 Agent 对话式导出数据集（2026-12-16）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R66 | Agent 导出确认卡片与共用导出链路 | `export_dataset` 参数对齐导出页（`format`、`split_mode=none/ratios`、`ratios`、`seed`、`stratified`、`image_mode`、`only_verified`、`include_empty`、`output_name`、`class_names`），默认值同导出页；`class_names` 键支持项目标签名、英文名/同义词或 class_id，统一解析为 `class_id -> 导出标签名`，预览响应额外带项目原始 `class_labels` 供卡片对照展示；工具只调用共享 `build_export_preview` 返回待确认卡片（`needs_confirmation=true`、`action=export_dataset`、`spec`、`export_preview`、输出目录/警告），确认前不创建目录、不写文件；预览复用 `ExportSpec`/`ExportIn`/`_build_snapshot`，不存在的图片/参数错误返回可读 `ToolError`，输出目录解析使用只读路径并提示同名目录覆盖。`AgentLoop.confirm` 的 `export_dataset` 分支调用 `_resolve_export_dataset`：接受卡片编辑后的 `export`/`output_name`/`class_names`（忽略范围外字段），确认后调用共享 `execute_export`（与 `/export` 相同的快照、划分、写盘与 `set_image_split`），取消或「其他」反馈不导出，`should_stop` 响应会话取消，失败返回结构化错误；confirm pending 原子认领与幂等键语义不变，结果作为 tool 消息落库。`ExportOptions.meta` 将 `project_id`/`project_name`/`output_name`/`exported_at` 增量写入 `dataset_stats.json`；新增只读工具 `list_exports` 复用 `list_export_records` 按当前项目查询历史，`GET /api/exports` 支持可选 `project_id`/`limit` 并兼容旧目录（缺元数据的项目过滤不命中，全局列表仍可见）。前端 `ExportCard` 可编辑上述字段并用现有 `/export/preview` 防抖实时刷新（丢弃过期响应），展示数量/划分/分布/警告/目录树/输出目录，预览无图或出错时禁用确认；确认发 `{approved:true, spec}`；结果卡片与历史卡片由落库 `export_dataset`/`list_exports` tool 消息恢复，可关闭并跳转导出页；导出页改为共用导出选项常量并传 `output_name` 预览 |
+| R67 | 确认卡片探测拼图上下文隔离 | 探测拼图只用于与提示词/分块匹配的计划卡片（跨轮按 `spec.method.prompt/tiling` 恢复）或同一轮刚探测后的 `ask_human`；`export_dataset`、`delete_annotations`、对比任务及跨轮 `ask_human` 不再自动附带会话历史中的旧探测拼图；系统提示词明确导出格式、划分、标签名、输出位置/图片处理应直接用 `export_dataset` 卡片，不先用 `ask_human` 询问。API 读取会话时兼容清理旧 pending 中不属于上述范围的 `probe_sheet_url/probe_stats` 字段（新 `ask_human` 以 `probe_context=same_turn` 标记同轮探测，返回客户端时移除内部标记） |
+
+### 3.20 视频数据标注（2026-12-17）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R68 | 独立视频项目与导入参数（一视频一项目） | `project.media_type` 支持 `image / video`（默认 image，合并后 schema v11）；主页每个视频项目像图片数据集一样独立卡片（缩略图/文件名/时长/分辨率/分析帧数/代理与轨道状态）。新建视频项目通过 `FolderPickerDialog` 选择白名单目录后**单选一个视频文件**（`ProjectIn.paths` 恰好一个；目录内有多个视频或追加/重扫均拒绝 400），不复制源文件；扩展名取 `indexing.video_extensions`。导入参数 `VideoImportOptions`：`recursive`、`analysis_fps`（`source` 或 0.1~240）、`max_side`（0=原始）、`start_sec`/`end_sec`、`max_frames`（0=不限）、`proxy_mode=auto / always / never`、`proxy_max_side`（兼容旧 `create_proxy`）；校验失败返回可读 400，写入 `project.settings.video_defaults`。项目列表/详情/创建响应附唯一视频摘要 `project.video`（经 `video_media.decorate_playback` 补齐 `browser_playable`/`playable_source`/`stream_version`，与视频详情一致）；每个视频导入时确定规范分析网格（`analysis_fps/analysis_width/analysis_height/analysis_frame_count`），所有任务/交互/探测/导出共用。ffprobe（回退 OpenCV）读取元数据，首帧 WebP 缩略图，后台生成 H.264 yuv420p faststart 代理（强制偶数尺寸）并记录 `proxy_state`；`/api/browse?media=video` 返回视频文件/计数。旧版多视频库、`AddVideosDialog`、`VideoTaskDialog` 与追加视频入口已移除 |
+| R69 | SAM3 原生视频跟踪与任务队列 | `Sam3VideoAdapter` 加载本地 SAM3 视频预测器（`build_sam3_video_predictor`，`gpus_to_use=[worker GPU]`，`paths.sam3_bpe` 不存在时回退包内 BPE）；`annotate_video` 每类别独立 reset→add_prompt(text)→propagate，支持提示帧、置信度、最小轨道帧数、传播方向（auto/both/forward/backward）与取消回调，输出按分析网格聚合为轨道（bbox 原图像素、zlib 压缩 RLE mask）。视频任务复用 `task`（`media_type=video`），每项目唯一视频对应一个 `video_job(kind=annotate)`；`VideoJobRunner` 经 `/internal/video/claim / release / heartbeat / progress / partial_result / result` 拉取/心跳/上报取消/类别级部分结果（替换旧 auto 轨道、保留 manual/edited/verified）与最终结果；重试失败视频、取消任务、租约与幂等；`worker.video.enabled=false` 时不注册适配器/不拉视频作业。适配器加载位于 runtime 推理锁与 OOM 保护内，与图片 SAM3 串行。`services/video_tasks.py::summarize` 输出与图片对齐的统一形状（`task_kind=media_type=video`、progress/percent/failure_reasons、results 含 videos/tracks/frames/verified_tracks/review_pending/source_counts/sample），供 `TaskResultCard` 与 Agent 共用 |
+| R70 | 视频播放修复、交互新增轨道与轨道级复核工作台 | 视频 API：列表/详情/删除、`/stream`（GET/HEAD、Range 206/416、`ETag`/304；同时带 Range 与 If-None-Match 时优先 Range 返回 206，避免浏览器媒体元素收到无 body 的 304；代理 ready 优先代理 max-age=3600，可播源回退 max-age=300；不可播源在代理 pending/failed 时返回 409 JSON + `Cache-Control: no-store`，不返回不可解码字节）、`POST /api/videos/{id}/proxy` 重新生成、`/thumbnail`；视频行补 `browser_playable`/`playable_source`/`stream_version`（项目摘要同样补齐）；代理编码使用 H.264 CRF 26 + 2 秒 GOP，流分块 256KB；播放中不回写 `currentTime`、播放期间父组件不轮询当前帧 annotations（暂停/结束/定位后立即拉取）、Agent/TaskProgress memo 防重渲染；前端 `api/client.ts` 幂等 GET 10s 超时 + 最多 3 次尝试（网络错误/502/503/504），任务轮询防叠加、叠层并发限 2，以容忍 SSH/远程端口转发瞬时断连；新增 `GET /api/videos/{id}/overlay?start_frame=&end_frame=&mask_max_side=`（最多 120 帧，返回有标注帧的 bbox 与解码 RLE mask；`mask_max_side>0` 服务端按中心采样降采样 mask，前端播放传 320 使后段最大块 gzip 约 210KB→33KB，减轻远程/SSH 链路）与 `GET /api/videos/{id}/timing`（按实际播放文件的帧率/帧 PTS 返回分析帧的 `start_times` 起始 PTS 与 `seek_times` 帧中心时间；无可用播放源 409），`VideoStage` 用 `seek_times` 精确 seek、对 `start_times` 二分映射 `requestVideoFrameCallback` 的 `mediaTime` 帧号，修复 `analysis_fps` 与实际播放 fps 不一致导致的暂停/逐帧/定位慢一帧；播放时按约 1 秒帧块预取后 2 块，逐帧重绘框和降采样 mask（最长边 320、裁剪外接框、复用单个 scratch canvas；无 rVFC 回退 rAF），以最近呈现帧号驱动侧栏/帧号回报与暂停校准；rVFC 链自愈（绘制异常不中断、播放中 seek 重建链、500ms 看门狗重挂并补画），块请求 6s 中止超时、失败 800ms 重试、缓存淘汰保护当前块，避免播放到一半叠层永久消失；暂停定位后立即预取当前/下一块，当前帧块缺失或 seek 时清掉旧叠层，暂停叠层等 `annotationsFrame` 与当前帧一致后再绘制；暂停时仍按需拉全分辨率单帧 mask；前端路由与视频页 `AgentPanel` 均懒加载（主页首屏不再加载 Konva/AgentPanel 等重型模块）；`schedule_proxy` 进程内去重并同步写 pending，`resume_pending_proxies` 在 API 启动时恢复 pending。前端 `VideoStage` 不可播未就绪时显示缩略图/生成中/失败原因/重新生成按钮并按 `stream_version` + 重试 nonce 加载流，代理 pending→ready 自动挂载并静音起播（提供「开启声音」），重试不复用旧缓存；工作台轮询代理状态。`VideoWorkspacePage` 改为与图片工作台一致的左/中/右结构：左侧轨道面板（当前帧目标、筛选/搜索/含已删除/改类别/确认/删除/恢复、交互框/点新增）、中间 `VideoStage` + `VideoTimeline` + 操作横幅、右侧共享 `TaskProgress` + `AgentPanel(mediaType=video)`；三栏宽度可拖拽（两条 `.splitter`，宽度持久化到 `localStorage`，双击恢复默认，中间至少 320px）；单视频任务进度显示 job 中文阶段与真实百分比（不再显示「视频 0/1」）；时间轴 seek 时正在播放则从目标位置继续播放，打开拼图自动暂停且关闭按钮为「返回视频」；探测拼图加载失败自动重试；移除旧视频库、添加视频、新建标注任务弹窗，顶栏仅保留导出入口。交互新增仍走 `POST /api/videos/{vid}/tracks/prompt` 创建独立 `video_job(kind=add_track)`，适配器框转中心正点、点 1/-1 归一化 1/0、tracker 双向传播生成 `source=manual` 轨道 |
+| R71 | 视频导出三形态与预览/历史（单视频不划分） | `VideoExportSpec`/`VideoExportIn` 支持 `kind=coco-video / frame-dataset / overlay-mp4`、帧选择（`frame_start/frame_end/frame_stride/only_annotated_frames`）、`only_verified/include_empty`、`video_mode=symlink / copy / none`、`segmentation_format=rle / polygon`、`frame_size/frame_max_side`、`image_format`、`overlay_fps/burn_score`、`materialize_frames`、`output_name/class_names`；移除 split_mode/ratios/seed/stratified，`VideoExportIn.video_ids` 最多一个 id。`POST /api/projects/{pid}/export/preview` 返回视频/帧/轨道/标注计数、类别分布、警告、输出目录与产物树（不写盘、无 split 字段）；执行生成：COCO-Video JSON（`videos/images/annotations`，固定 `split=all`、`annotations/instances_all.json`）、抽帧数据集（复用 YOLO detect/segment、COCO、VOC、LabelMe 导出器，`SplitOptions(mode="none")`，帧图按 `video_stem_<frame>.jpg/png` 落盘）、叠加预览 MP4（H.264 yuv420p，mask/框/类别/轨道号/可选分数）。`dataset_stats.json` 与导出历史带 `media_type`/`export_kind`；`ExportCard` 泛化为媒体感知，视频分支实时预览视频/帧/轨道/标注并确认执行；`ExportPage` 的 `VideoExportPanel` 同步移除切分设置 |
+| R72 | 视频 Agent 对话流程（与图片复用） | 视频项目与图片共用 `AgentPanel`、SSE、确认卡片、幂等与会话恢复协议；`ToolRegistry` 按 `project.media_type` 分派并拒绝跨媒体工具：`folder_stats`/`list_images_sample` 返回唯一视频/抽样分析帧；`probe_prompt` 抽取最多 8 个规范分析帧复用图片 SAM3 探测内核/统计/拼图（`media_type=video`、`probe_mode=sampled_analysis_frames`、拒绝 tiling/compare_tiling/probe_variants）；`create_task` 强制先有同 prompt 的视频 probe 缓存并生成 `action=create_task/media_type=video` 计划卡（提示帧/置信度/最小轨道帧数/传播方向/替换自动轨道）；新增 `list_tracks`/`verify_tracks`/`change_track_class`/`delete_tracks`（`action=delete_tracks` 确认卡）/`restore_tracks`，均做项目归属校验与软删除/恢复；`export_dataset` 生成视频导出卡（拒绝 split_mode/ratios）；`list_exports` 带媒体类型。`AgentLoop` 按媒体组装提示词（`prompts/video.md`）与项目上下文，确认分支调用 `services/media.py` 统一任务/导出入口，`_resolve_delete_tracks` 确认后软删除并触发前端刷新。前端 `AgentPanel` 按 `mediaType` 分派 `VideoPlanCard`（无图片 tiling/precision/NMS/张数控件）、`DeleteCard` 轨道模式、`TaskResultCard` 视频轨道/帧统计、`ExportCard` 视频分支；流式草稿独立 `AgentStreamDraft` 组件（约 20fps、仅局部重绘）且历史 `ChatBubble` memo 化，Agent 思考/回复期间不阻塞视频播放；工作台右侧 `AgentPanel` 的 `onDataChanged` 刷新项目/视频/轨道/当前帧 |
 
 ---
 
 ## 4. 非目标
 
 - 不做在线图片上传/云盘同步：图片必须在 API 所在机器的允许目录内；
-- 不做通用标注平台（不覆盖视频、文本、音频）；
+- 不做通用标注平台（不覆盖文本、音频；视频仅支持独立视频项目的目标跟踪/轨道复核/导出，不做图片+视频混合项目、一项目多视频、逐帧手绘、轨道精修/拆分合并；Agent 视频首版覆盖主流程与轨道复核清理，不包含 VLM 轨道复核；交互拉框/加点仍在前端画面完成）；
 - 不替代人工做最终确认：自动标注和视觉结论都只是「证据」；
 - 不承诺全自动零复核：低置信/遮挡/边界样本仍需要人看；
 - 模型记忆权重管理仍处于离线验证阶段：阶段 0 的模型动物园、项目套件与 oracle
@@ -232,8 +249,8 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 
 | 约束 | 影响 |
 |---|---|
-| 数据边界：外部手动、内部 Agent（产品约束） | 跨系统边界的数据交互（导入图片/标签/数据集、导出产物、引入外部模型文件、读写项目根目录之外的文件等）必须由用户在界面显式点击按钮发起并确认，Agent 只提供说明和参数建议，不得自动执行；系统内部已有数据（项目图片、标注、复核队列、任务、模型绑定与训练记录）的查询和操作通过 Agent 对话与工具完成，其中有副作用的动作（建任务、删标注、训练、切换/回滚模型、修改自动化设置等）仍须确认卡片由人确认 |
-| 自动标注依赖 GPU（SAM3） | API 可以在无 GPU 机器跑，但 worker 必须有 NVIDIA 显卡 |
+| 数据边界：外部手动、内部 Agent（产品约束） | 跨系统边界的数据交互（导入图片/标签/数据集、导出产物、引入外部模型文件、读写项目根目录之外的文件等）必须由用户在界面显式点击按钮发起并确认，Agent 只提供说明和参数建议，不得自动执行；导出由 Agent 生成确认卡片（只预览不写盘），必须由用户点击卡片确认后才真正写盘。系统内部已有数据（项目图片、标注、复核队列、任务、模型绑定与训练记录）的查询和操作通过 Agent 对话与工具完成，其中有副作用的动作（建任务、删标注、训练、切换/回滚模型、修改自动化设置等）仍须确认卡片由人确认 |
+| 自动标注依赖 GPU（SAM3） | API 可以在无 GPU 机器跑，但 worker 必须有 NVIDIA 显卡；视频项目另需 ffmpeg/ffprobe，SAM3 视频预测器显存占用较高，建议单独 GPU/worker，多类别串行传播 |
 | 导入 v0.2 为同步接口 | 默认上限 10 万条 / 512MB；超出需拆分或调大 `imports.max_*` |
 | 视觉能力依赖第二个 GPU 服务 | embedding + VLM，显存不够时会降级/不可用 |
 | SQLite 单机数据库 | 适合中小规模；多写进程会锁 |
@@ -260,6 +277,9 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | 逐实例决策 | 采用新/保留原/两者都留/删原标注均落到正式标注；导出只含最终 active 标注 |
 | 完成对比 | 未处理差异按弹窗选择收尾（默认保留原）；候选行与候选 mask 被清理，差异记录和统计保留；回到工作台看到最终标注 |
 | 对比决策速度 | 单条决策 1 次请求；「本图全部采用新」100 条 <200ms（2026-11-25 实测 41ms） |
+| 视频项目 | 新建视频项目（选文件夹后单选一个视频 + 参数）→ 主页独立视频卡片 → 代理/缩略图/分析帧就绪（不可播源代理生成期间显示生成中、ready 后无需刷新自动可播并可 seek/重试）→ 左轨道/中播放器/右 TaskProgress+Agent 工作台 → Agent 对话探测→计划卡确认→视频任务（多类）→ 结果卡统计 → 轨道查询/确认/改类/删除确认卡/恢复与交互框/点新增 → 三种导出预览/确认执行/历史可见；旧添加视频/手动建任务入口已移除 |
+| 视频导出 | COCO-Video JSON 的 videos/images/annotations 结构与 RLE/polygon 合法且 `split=all`；帧数据集可被现有导出器回读；overlay MP4 可解码；单视频不划分且无 split 字段；预览不写盘、文件名/产物树与实际一致 |
+| 视频 Agent | 视频 `folder_stats`/抽样帧 `probe_prompt`（拼图/统计/无分块）→ 无探测 `create_task` 被拒 → 计划卡确认建任务 → 统一任务摘要 → 轨道工具范围校验/删除确认/恢复 → 视频导出确认卡执行/历史字段 → 视频系统提示词与上下文；图片 Agent/导出/工具回归不变 |
 | 流式输出 | Agent 文本回复逐段 SSE 增量到达（`delta`），工具阶段事件可见，停止按钮可中断生成，最终落库消息与 `done` 一致 |
 | 标注读取优化 | 打开带 mask 图片先出现框/轮廓再补 mask；`/masks` 过滤孤儿且保存后下标正确；Worker 解码与缓存生效、回退可用 |
 | 回归评测 | `scripts/bench_regression.py` 能构建固定 2000 张清单（含 LLVIP VOC GT）、跑纯 SAM3 基线、走 Agent 计划确认跑 9 类，并把 9 类指标 + 变更/状态写入 `data/benchmarks/<run_id>/`；2026-12-14 当前 Agent 全量跑通（`20261214-142004_agent`，状态 improved） |
@@ -288,7 +308,9 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 
 | 术语 | 含义 |
 |---|---|
-| 项目 | 一个图片根目录 + 类别 + 标注的集合 |
+| 项目 | 一个根目录 + 类别 + 标注的集合；`media_type=image`（图片）或 `video`（视频，一视频一项目） |
+| 规范分析帧 | 视频导入时确定的统一分析网格（fps/分辨率/时间范围/最大帧数），自动跟踪、交互新增与导出共用 |
+| 视频轨道 | 同一目标在多个规范分析帧上的 bbox/mask 序列；自动或手工来源，复核以整条轨道为单位 |
 | 任务 | 一次批量标注的 TaskSpec，拆成按图 job |
 | 探测（probe） | 抽样几张图试跑，拿统计数字和拼图 |
 | 复核 | 系统挑出可疑图片，等人处理 |

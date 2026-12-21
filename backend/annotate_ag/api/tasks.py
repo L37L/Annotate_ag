@@ -14,6 +14,8 @@ from pydantic import BaseModel
 from ..services import idempotency
 from ..services import repository as repo
 from ..services import tasks as task_service
+from ..services import video_store
+from ..services import video_tasks
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -24,6 +26,7 @@ class TaskCreateIn(BaseModel):
     name: str = ""
     # 直接指定要处理的 image_id（Agent 的「只重跑受影响子集」用）
     image_ids: list[int] | None = None
+    video_ids: list[int] | None = None
 
 
 @router.post("/projects/{project_id}/tasks")
@@ -50,17 +53,29 @@ def create_task(
             )
         owned = True
     try:
-        task = task_service.create_annotation_task(
-            project_id, body.spec, name=body.name, image_ids=body.image_ids
-        )
+        project = repo.get_project(project_id)
+        if project is None:
+            raise task_service.TaskError("项目不存在")
+        if str(project.get("media_type") or "image") == "video":
+            task = video_tasks.create_video_task(
+                project_id, body.spec, name=body.name,
+                video_ids=body.video_ids,
+            )
+        else:
+            task = task_service.create_annotation_task(
+                project_id, body.spec, name=body.name, image_ids=body.image_ids
+            )
         # 任务已经落库；进度查询失败不能让接口 500，否则客户端重试会再建一个
         # （幂等键此时被 abort）。进度可以稍后从 /tasks/{id} 再取。
         try:
-            task["progress"] = repo.task_progress(task["id"])
+            if task.get("media_type") == "video":
+                task["progress"] = video_tasks.task_progress(task["id"])
+            else:
+                task["progress"] = repo.task_progress(task["id"])
         except Exception:  # noqa: BLE001
             logger.exception("读取新任务进度失败 task=%s", task.get("id"))
         payload = {"task": task}
-    except task_service.TaskError as exc:
+    except (task_service.TaskError, video_tasks.VideoTaskError) as exc:
         if owned:
             # 删除占位
             idempotency.abort(key)
@@ -83,6 +98,12 @@ def create_task(
 def get_task(task_id: str) -> dict:
     task = task_service.task_status(task_id)
     if task is None:
+        raw = video_store.get_task(task_id)
+        if raw is not None and raw.get("media_type") == "video":
+            task = video_tasks.task_status(task_id)
+    elif task.get("media_type") == "video":
+        task = video_tasks.task_status(task_id)
+    if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
     return {"task": task}
 
@@ -104,12 +125,22 @@ def get_task_timing(task_id: str) -> dict:
 def list_tasks(project_id: str, limit: int = 50) -> dict:
     tasks = repo.list_tasks(project_id, limit=limit)
     for t in tasks:
-        t["progress"] = repo.task_progress(t["id"])
+        if t.get("media_type") == "video":
+            t["progress"] = video_tasks.task_progress(t["id"])
+        else:
+            t["progress"] = repo.task_progress(t["id"])
     return {"tasks": tasks}
 
 
 @router.post("/tasks/{task_id}/cancel")
 def cancel_task(task_id: str) -> dict:
+    task = video_store.get_task(task_id)
+    if task is not None and task.get("media_type") == "video":
+        try:
+            result = video_tasks.cancel_task(task_id)
+        except video_tasks.VideoTaskError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, **result}
     try:
         result = task_service.cancel_task(task_id)
     except task_service.TaskError as exc:
@@ -119,6 +150,13 @@ def cancel_task(task_id: str) -> dict:
 
 @router.post("/tasks/{task_id}/retry")
 def retry_task(task_id: str) -> dict:
+    task = video_store.get_task(task_id)
+    if task is not None and task.get("media_type") == "video":
+        try:
+            result = video_tasks.retry_failed(task_id)
+        except video_tasks.VideoTaskError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, **result}
     try:
         result = task_service.retry_failed(task_id)
     except task_service.TaskError as exc:
@@ -129,6 +167,12 @@ def retry_task(task_id: str) -> dict:
 @router.get("/tasks/{task_id}/summary")
 def task_summary(task_id: str) -> dict:
     """给 Agent 用的定量摘要（进度、失败原因分布），不含任何图像信息。"""
+    task = video_store.get_task(task_id)
+    if task is not None and task.get("media_type") == "video":
+        try:
+            return {"summary": video_tasks.summarize(task_id)}
+        except video_tasks.VideoTaskError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
     try:
         return {"summary": task_service.summarize(task_id)}
     except task_service.TaskError as exc:
@@ -137,6 +181,10 @@ def task_summary(task_id: str) -> dict:
 
 @router.get("/tasks/{task_id}/jobs")
 def list_jobs(task_id: str, state: str | None = None, limit: int = 200) -> dict:
+    task = video_store.get_task(task_id)
+    if task is not None and task.get("media_type") == "video":
+        jobs = video_store.list_video_jobs(task_id=task_id, state=state)[:limit]
+        return {"jobs": jobs}
     jobs = repo.jobs_for_task(task_id, state=state)[:limit]
     return {"jobs": jobs}
 

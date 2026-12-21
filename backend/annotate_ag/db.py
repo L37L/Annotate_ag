@@ -24,7 +24,7 @@ from typing import Any
 
 from .config import get_config
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # --------------------------------------------------------------------------- #
 # 表结构
@@ -38,8 +38,9 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS project (
     id            TEXT PRIMARY KEY,
     name          TEXT NOT NULL,
-    root_dir      TEXT NOT NULL,           -- 图片根目录（绝对路径）
+    root_dir      TEXT NOT NULL,           -- 图片/视频根目录（绝对路径）
     description   TEXT DEFAULT '',
+    media_type    TEXT NOT NULL DEFAULT 'image', -- image|video
     settings_json TEXT NOT NULL DEFAULT '{}',
     created_at    REAL NOT NULL,
     updated_at    REAL NOT NULL
@@ -121,6 +122,7 @@ CREATE TABLE IF NOT EXISTS task (
     error         TEXT DEFAULT '',
     comparison_id TEXT,                         -- v2：对比任务才有值
     model_id      TEXT NOT NULL DEFAULT '',     -- v5：调度分组用（空=基座旧路径）
+    media_type    TEXT NOT NULL DEFAULT 'image', -- image|video
     created_at    REAL NOT NULL,
     started_at    REAL,
     finished_at   REAL
@@ -471,6 +473,120 @@ CREATE TABLE IF NOT EXISTS model_share_event (
     reason             TEXT NOT NULL DEFAULT '',
     created_at         REAL NOT NULL
 );
+
+-- ------------------------------------------------------------------ --
+-- v5：视频标注
+-- ------------------------------------------------------------------ --
+
+-- 视频：元数据 + 导入时确定的规范分析帧网格（所有任务共用）
+CREATE TABLE IF NOT EXISTS video (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id            TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    rel_path              TEXT NOT NULL,
+    abs_path              TEXT NOT NULL,
+    width                 INTEGER NOT NULL DEFAULT 0,
+    height                INTEGER NOT NULL DEFAULT 0,
+    fps                   REAL NOT NULL DEFAULT 0,
+    duration              REAL NOT NULL DEFAULT 0,
+    frame_count           INTEGER NOT NULL DEFAULT 0,
+    rotation              INTEGER NOT NULL DEFAULT 0,
+    codec                 TEXT DEFAULT '',
+    container             TEXT DEFAULT '',
+    size_bytes            INTEGER NOT NULL DEFAULT 0,
+    mtime                 REAL NOT NULL DEFAULT 0,
+    sha1                  TEXT DEFAULT '',
+    analysis_fps          REAL NOT NULL DEFAULT 0,
+    analysis_width        INTEGER NOT NULL DEFAULT 0,
+    analysis_height       INTEGER NOT NULL DEFAULT 0,
+    analysis_frame_count  INTEGER NOT NULL DEFAULT 0,
+    start_sec             REAL NOT NULL DEFAULT 0,
+    end_sec               REAL,
+    max_frames            INTEGER NOT NULL DEFAULT 0,
+    proxy_path            TEXT DEFAULT '',
+    proxy_state           TEXT NOT NULL DEFAULT '',   -- ''|pending|ready|failed
+    proxy_error           TEXT DEFAULT '',
+    thumb_path            TEXT DEFAULT '',
+    status                TEXT NOT NULL DEFAULT 'unlabeled',
+    split                 TEXT DEFAULT '',
+    review_score          REAL NOT NULL DEFAULT 0,
+    error                 TEXT DEFAULT '',
+    created_at            REAL NOT NULL,
+    updated_at            REAL NOT NULL,
+    UNIQUE (project_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_video_project ON video(project_id, id);
+
+-- 视频轨道（一条轨道跨帧，由 SAM3 obj_id 或人工提示产生）
+CREATE TABLE IF NOT EXISTS video_track (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_id      INTEGER NOT NULL REFERENCES video(id) ON DELETE CASCADE,
+    class_id      INTEGER NOT NULL REFERENCES class_label(id) ON DELETE CASCADE,
+    track_key     TEXT NOT NULL,
+    task_id       TEXT REFERENCES task(id) ON DELETE SET NULL,
+    source        TEXT NOT NULL DEFAULT 'auto',   -- auto|manual|edited|verified|imported
+    prompt        TEXT DEFAULT '',
+    model         TEXT DEFAULT '',
+    prompt_frame  INTEGER NOT NULL DEFAULT 0,
+    score         REAL NOT NULL DEFAULT 0,
+    start_frame   INTEGER NOT NULL DEFAULT 0,
+    end_frame     INTEGER NOT NULL DEFAULT 0,
+    frame_count   INTEGER NOT NULL DEFAULT 0,
+    area_avg      REAL NOT NULL DEFAULT 0,
+    version       INTEGER NOT NULL DEFAULT 1,
+    deleted_at    REAL,
+    meta_json     TEXT NOT NULL DEFAULT '{}',
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL,
+    UNIQUE (video_id, track_key)
+);
+CREATE INDEX IF NOT EXISTS idx_video_track_video ON video_track(video_id, deleted_at);
+
+-- 轨道在规范分析帧上的结果；mask 为 zlib 压缩的 RLE
+CREATE TABLE IF NOT EXISTS video_track_frame (
+    track_id         INTEGER NOT NULL REFERENCES video_track(id) ON DELETE CASCADE,
+    frame_index      INTEGER NOT NULL,
+    orig_frame_index INTEGER NOT NULL DEFAULT 0,
+    timestamp        REAL NOT NULL DEFAULT 0,
+    bbox_x1          REAL NOT NULL DEFAULT 0,
+    bbox_y1          REAL NOT NULL DEFAULT 0,
+    bbox_x2          REAL NOT NULL DEFAULT 0,
+    bbox_y2          REAL NOT NULL DEFAULT 0,
+    area             REAL NOT NULL DEFAULT 0,
+    score            REAL NOT NULL DEFAULT 0,
+    polygon_json     TEXT NOT NULL DEFAULT '[]',
+    mask_rle_z       BLOB,
+    mask_width       INTEGER NOT NULL DEFAULT 0,
+    mask_height      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (track_id, frame_index)
+);
+CREATE INDEX IF NOT EXISTS idx_video_frame_index
+    ON video_track_frame(frame_index);
+
+-- 视频作业：auto annotate 属于 task；人工交互新增可无 task
+CREATE TABLE IF NOT EXISTS video_job (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id       TEXT REFERENCES task(id) ON DELETE CASCADE,
+    video_id      INTEGER NOT NULL REFERENCES video(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL DEFAULT 'annotate', -- annotate|add_track
+    state         TEXT NOT NULL DEFAULT 'queued',   -- queued|running|done|failed
+    worker_id     TEXT DEFAULT '',
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    lease_until   REAL,
+    stage         TEXT DEFAULT '',
+    progress      REAL NOT NULL DEFAULT 0,
+    progress_json TEXT NOT NULL DEFAULT '{}',
+    spec_json     TEXT NOT NULL DEFAULT '{}',
+    result_json   TEXT NOT NULL DEFAULT '{}',
+    error         TEXT DEFAULT '',
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_video_job_claim
+    ON video_job(state, lease_until, id);
+CREATE INDEX IF NOT EXISTS idx_video_job_task
+    ON video_job(task_id, state);
+CREATE INDEX IF NOT EXISTS idx_video_job_video
+    ON video_job(video_id, id);
 """
 
 
@@ -617,6 +733,22 @@ def _migrate(conn: sqlite3.Connection) -> None:
             except sqlite3.OperationalError as exc:
                 if "duplicate column name" not in str(exc):
                     raise
+
+    # v5：视频项目/任务标记（新表由 SCHEMA 的 CREATE TABLE IF NOT EXISTS 建好）
+    project_cols = _table_columns(conn, "project")
+    if "media_type" not in project_cols:
+        try:
+            conn.execute("ALTER TABLE project ADD COLUMN media_type TEXT NOT NULL DEFAULT 'image'")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc):
+                raise
+    task_cols = _table_columns(conn, "task")
+    if "media_type" not in task_cols:
+        try:
+            conn.execute("ALTER TABLE task ADD COLUMN media_type TEXT NOT NULL DEFAULT 'image'")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc):
+                raise
 
 
     # v9：项目级多类训练任务覆盖类别；v10：训练进度（阶段/步数/百分比）

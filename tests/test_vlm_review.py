@@ -190,4 +190,7 @@ def test_tool_schemas_include_vlm_review():
     for name in ("get_model_state", "get_training_status", "start_training",
                  "select_model", "rollback_model", "set_model_automation"):
         assert name in names
-    assert len(names) == 32
+    assert "list_exports" in names
+    for track_tool in ("list_tracks", "verify_tracks", "change_track_class", "delete_tracks", "restore_tracks"):
+        assert track_tool in names
+    assert len(names) == 38

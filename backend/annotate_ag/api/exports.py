@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from ..schemas import ExportSpec
+from ..video_schemas import VideoExportIn
 from ..services import idempotency
+from ..services import video_export
 from ..services import repository as repo
 from ..services import storage
 from ..services.exporters import (
@@ -102,12 +106,49 @@ def _build_snapshot(project_id: str, image_ids: list[int] | None = None,
     return images, classes
 
 
+def _is_video_project(project_id: str) -> bool:
+    project = repo.get_project(project_id)
+    return bool(project and str(project.get("media_type") or "image") == "video")
+
+
 @router.post("/projects/{project_id}/export/preview")
-def preview_export(project_id: str, body: ExportIn) -> dict:
+def preview_export(project_id: str, body: dict) -> dict:
+    """不落盘的导出预览：图片项目走 `build_export_preview`，视频项目走视频预览。"""
+    if _is_video_project(project_id):
+        try:
+            vb = body if isinstance(body, VideoExportIn) else VideoExportIn.model_validate(body)
+            return video_export.build_video_export_preview(project_id, vb)
+        except video_export.VideoExportError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(status_code=400, detail=f"视频导出预览失败：{exc}") from exc
+    eb = body if isinstance(body, ExportIn) else ExportIn.model_validate(body)
+    return build_export_preview(project_id, eb)
+
+
+def _resolve_target(project: dict, output_name: str, fmt: str) -> tuple[str, Path, bool]:
+    base = (output_name or "").strip() or f"{project['name']}_{fmt}"
+    out_name = storage.safe_export_name(base)
+    out_dir = storage.export_path(out_name)
+    return out_name, out_dir, out_dir.exists()
+
+
+def resolve_export_target(project_id: str, output_name: str,
+                          fmt: str) -> tuple[str, Path, bool]:
+    """解析输出目录名与路径（只计算路径，不创建目录）。"""
+    project = repo.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    return _resolve_target(project, output_name, fmt)
+
+
+def build_export_preview(project_id: str, body: ExportIn) -> dict:
     """不落盘的导出预览：算出划分结果、各 split 的类别分布、预计产物结构。
 
-    前端用它做「选项矩阵 + 结果树实时预览」——用户在勾选项的同时就能看到
-    划分后每个 split 有多少张图、类别分布是否均衡，而不是导完才发现 val 里没有目标。
+    前端与 Agent 确认卡片共用这一份逻辑：用户在勾选项的同时就能看到
+    划分后每个 split 有多少张图、类别分布是否均衡，确认后实际导出也走同一快照。
     """
     images, classes = _build_snapshot(project_id, body.image_ids,
                                       body.export.only_verified,
@@ -124,6 +165,9 @@ def preview_export(project_id: str, body: ExportIn) -> dict:
 
     dist = class_distribution(items, result.assignment)
     name_by_id = {int(c["id"]): c["name"] for c in classes}
+    out_name, out_dir, exists = resolve_export_target(
+        project_id, body.output_name, body.export.format,
+    )
 
     counts = {"images": len(images),
               "annotations": sum(len(i.annotations) for i in images)}
@@ -144,6 +188,8 @@ def preview_export(project_id: str, body: ExportIn) -> dict:
             warnings.append("val 集没有任何标注实例——训练时无法做验证")
     if body.export.split_mode == "none" and body.export.ratios[1] > 0:
         warnings.append("当前是「单文件夹」模式，不会生成 train/val/test 划分")
+    if exists:
+        warnings.append(f"导出目录 {out_name} 已存在，确认导出会清空并重写该目录")
 
     return {
         "counts": counts,
@@ -154,6 +200,8 @@ def preview_export(project_id: str, body: ExportIn) -> dict:
         "warnings": warnings,
         "tree": _preview_tree(body.export, list(split_counts.keys())),
         "options": body.export.model_dump(mode="json"),
+        "output_name": out_name,
+        "out_dir": str(out_dir),
     }
 
 
@@ -188,7 +236,7 @@ def _preview_tree(spec: ExportSpec, splits: list[str]) -> list[str]:
 @router.post("/projects/{project_id}/export")
 def run_export(
     project_id: str,
-    body: ExportIn,
+    body: dict,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
     """执行导出。
@@ -197,9 +245,23 @@ def run_export(
     清理/写入同一个目录会互相踩。带 `Idempotency-Key` 时，完成后重试直接
     返回第一次的结果，执行中重试返回 409。
     """
+    is_video = _is_video_project(project_id)
+    vb = None
+    if is_video:
+        try:
+            vb = body if isinstance(body, VideoExportIn) else VideoExportIn.model_validate(body)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"视频导出参数无效：{exc}") from exc
+    else:
+        if not isinstance(body, ExportIn):
+            try:
+                body = ExportIn.model_validate(body)
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=400, detail=f"导出参数无效：{exc}") from exc
     raw = (idempotency_key or "").strip()
+    dry_run = bool(vb.dry_run) if vb is not None else bool(body.dry_run)
     # 预览不落盘，不需要幂等记录；避免同键先预览、后真正导出时拿到预览结果。
-    key = f"export:{project_id}:{raw}" if raw and not body.dry_run else ""
+    key = f"export:{project_id}:{raw}" if raw and not dry_run else ""
     owned = False
     if key:
         status, stored = idempotency.begin(key, "export")
@@ -211,7 +273,13 @@ def run_export(
             )
         owned = True
     try:
-        payload = _run_export(project_id, body)
+        if vb is not None:
+            try:
+                payload = video_export.execute_video_export(project_id, vb)
+            except video_export.VideoExportError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            payload = _run_export(project_id, body)
     except Exception:
         if owned:
             idempotency.abort(key)
@@ -225,8 +293,14 @@ def run_export(
 
 
 def _run_export(project_id: str, body: ExportIn) -> dict:
+    return execute_export(project_id, body)
+
+
+def execute_export(project_id: str, body: ExportIn,
+                   should_stop=None) -> dict:
+    """执行导出（供导出路由与 Agent 确认卡片共用）。"""
     if body.dry_run:
-        return preview_export(project_id, body)
+        return build_export_preview(project_id, body)
 
     project = repo.get_project(project_id)
     if project is None:
@@ -243,25 +317,33 @@ def _run_export(project_id: str, body: ExportIn) -> dict:
                    "请先确认一些标注，或关闭该选项。",
         )
 
+    split_opts = body.export.to_split_options()
     items = [(img.image_id, [a.class_id for a in img.annotations]) for img in images]
     split_result = assign_splits(
-        items, body.export.to_split_options(),
+        items, split_opts,
         rel_paths={img.image_id: img.rel_path for img in images},
     )
     for img in images:
         img.split = split_result.assignment.get(img.image_id, "")
 
-    base = body.output_name or f"{project['name']}_{body.export.format}"
-    out_name = storage.safe_export_name(base)
-    out_dir = storage.export_dir(out_name)
-
+    out_name, out_dir, _exists = _resolve_target(
+        project, body.output_name, body.export.format,
+    )
+    exported_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     options = ExportOptions(
         fmt=body.export.format,
-        split=body.export.to_split_options(),
+        split=split_opts,
         image_mode=body.export.image_mode,
         only_verified=body.export.only_verified,
         include_empty=body.export.include_empty,
         clean=True,
+        should_stop=should_stop,
+        meta={
+            "project_id": project_id,
+            "project_name": project.get("name") or "",
+            "output_name": out_name,
+            "exported_at": exported_at,
+        },
     )
 
     try:
@@ -279,29 +361,69 @@ def _run_export(project_id: str, body: ExportIn) -> dict:
     payload = result.to_dict()
     payload["split_stats"] = split_result.stats
     payload["counts_by_split"] = split_result.stats.get("counts", {})
+    payload["project_id"] = project_id
+    payload["output_name"] = out_name
+    payload["exported_at"] = exported_at
     return payload
 
 
-@router.get("/exports")
-def list_exports() -> dict:
-    """列出已产出的导出目录（供前端「导出记录」面板）。"""
-    from ..config import get_config
+def _read_export_stats(child: Path) -> dict:
+    path = child / "dataset_stats.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        logger.debug("读取导出统计失败：%s", path, exc_info=True)
+        return {}
+    return data if isinstance(data, dict) else {}
 
-    root = get_config().subdir("exports")
+
+def list_export_records(project_id: str | None = None, limit: int = 50) -> list[dict]:
+    """列出导出目录及其元数据；可只返回某个项目的导出（Agent 历史查询用）。"""
+    root = storage.exports_root()
     if not root.exists():
-        return {"exports": []}
+        return []
+    try:
+        limit = max(1, min(int(limit), 200))
+    except (TypeError, ValueError):
+        limit = 50
 
-    items = []
+    items: list[dict] = []
     for child in sorted(root.iterdir(), key=_mtime, reverse=True):
         if not child.is_dir():
             continue
-        items.append({
+        stats = _read_export_stats(child)
+        pid = str(stats.get("project_id") or "")
+        if project_id and pid != project_id:
+            continue
+        item: dict = {
             "name": child.name,
             "path": str(child),
             "size_bytes": sum(f.stat().st_size for f in child.rglob("*") if f.is_file()),
             "modified": _mtime(child),
-        })
-    return {"exports": items[:50]}
+        }
+        if stats:
+            item["format"] = stats.get("format")
+            item["media_type"] = stats.get("media_type") or "image"
+            item["export_kind"] = stats.get("export_kind") or ""
+            item["project_id"] = pid or None
+            item["project_name"] = stats.get("project_name") or ""
+            item["output_name"] = stats.get("output_name") or child.name
+            item["exported_at"] = stats.get("exported_at")
+            item["counts"] = stats.get("counts") or {}
+            item["warnings"] = stats.get("warnings") or []
+            item["class_distribution"] = stats.get("class_distribution") or {}
+        items.append(item)
+        if len(items) >= limit:
+            break
+    return items
+
+
+@router.get("/exports")
+def list_exports(project_id: str | None = None, limit: int = 50) -> dict:
+    """列出已产出的导出目录（供前端「导出记录」与 Agent 历史查询）。"""
+    return {"exports": list_export_records(project_id, limit)}
 
 
 def _mtime(path: Path) -> float:

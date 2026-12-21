@@ -86,7 +86,7 @@ def test_v1_db_migrates_to_current(tmp_path, monkeypatch):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(annotation)")}
         assert {"import_id", "external_id", "external_class"} <= cols
         task_cols = {r[1] for r in conn.execute("PRAGMA table_info(task)")}
-        assert "comparison_id" in task_cols
+        assert {"comparison_id", "model_id", "media_type"} <= task_cols
         assert conn.execute(
             "SELECT COUNT(*) FROM annotation"
         ).fetchone()[0] == 1
@@ -100,7 +100,8 @@ def test_v1_db_migrates_to_current(tmp_path, monkeypatch):
         )}
         assert {"label_import", "label_import_image", "comparison",
                 "comparison_candidate", "comparison_item",
-                "idempotency_key"} <= tables
+                "idempotency_key", "model_artifact", "project_model_binding",
+                "training_run", "video", "video_track"} <= tables
         assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         session_cols = {
             r[1] for r in conn.execute("PRAGMA table_info(agent_session)")

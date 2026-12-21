@@ -32,9 +32,11 @@ interface Size {
 export default function SheetViewer({
   url,
   onClose,
+  closeLabel = '关闭 (Esc)',
 }: {
   url: string
   onClose: () => void
+  closeLabel?: string
 }) {
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const naturalRef = useRef<Size | null>(null)
@@ -218,8 +220,13 @@ export default function SheetViewer({
           <button type="button" className="btn-ghost tiny" onClick={fit}>
             适应窗口 (F)
           </button>
-          <button type="button" className="btn-ghost tiny" onClick={onClose}>
-            关闭 (Esc)
+          <button
+            type="button"
+            className="btn-primary tiny"
+            title={`${closeLabel} (Esc)`}
+            onClick={onClose}
+          >
+            {closeLabel}
           </button>
         </div>
       </div>

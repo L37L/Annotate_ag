@@ -73,20 +73,20 @@ def test_project_source_defaults_to_project_root(tmp_project_db):
     assert source == str(tmp_project_db["images_dir"].resolve())
 
 
-def test_export_tool_never_writes_and_returns_manual_entry(tmp_project_db):
+def test_export_tool_returns_confirmation_card_without_writing(tmp_project_db):
     project_id = tmp_project_db["project"]["id"]
+    cfg = tmp_project_db["cfg"]
     reg = ToolRegistry(ToolContext(project_id=project_id))
     out = reg.execute("export_dataset", {
         "format": "coco", "split_mode": "ratios", "only_verified": True,
     })
-    assert out["ok"] is True
-    assert out["exported"] is False
-    assert out["requires_manual_action"] is True
-    assert out["action"] == "manual_export"
-    assert out["export_page_url"] == f"/p/{project_id}/export"
-    assert "按钮" in out["note"]
-    # 没有调用导出器写文件
-    assert "output_dir" not in out
+    assert out["ok"] is True, out
+    assert out["needs_confirmation"] is True
+    assert out["action"] == "export_dataset"
+    assert "export_preview" in out
+    assert out["output_dir"]
+    # 确认卡片只预览，不创建导出目录、不写任何文件
+    assert not (cfg.data_root / "exports").exists()
 
 
 def test_resolve_image_ref_rejects_external_path(tmp_project_db, tmp_path):

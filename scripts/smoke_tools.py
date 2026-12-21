@@ -61,11 +61,13 @@ def main() -> int:
     print("[0] 工具定义")
     schemas = tool_schemas()
     names = [s["function"]["name"] for s in schemas]
-    check("工具定义可生成", len(schemas) == 32, f"{len(schemas)} 个：{', '.join(names)}")
+    check("工具定义可生成", len(schemas) == 38, f"{len(schemas)} 个：{', '.join(names)}")
     for required in ("list_annotations", "list_zero_detection_images",
                      "verify_annotation", "list_review_queue",
                      "flag_for_review", "delete_annotations",
-                     "list_imports", "create_comparison",
+                     "list_imports", "create_comparison", "list_exports",
+                     "list_tracks", "verify_tracks", "change_track_class",
+                     "delete_tracks", "restore_tracks",
                      "get_model_state", "get_training_status", "start_training",
                      "select_model", "rollback_model", "set_model_automation"):
         check(f"包含工具 {required}", required in names)

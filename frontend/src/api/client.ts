@@ -9,6 +9,7 @@ import type {
   ComparisonImageDetail,
   ComparisonResolveAllResult,
   ComparisonResolveResult,
+  ExportListResponse,
   ExportPreview,
   ExportResult,
   ExportSpecPayload,
@@ -19,6 +20,7 @@ import type {
   Project,
   QualityReport,
   RefineResponse,
+  Rle,
   ReviewItem,
   RuntimeConfig,
   Task,
@@ -26,6 +28,16 @@ import type {
   TaskSummary,
   TrainingHint,
   TrainingRun,
+  VideoExportPreview,
+  VideoExportResult,
+  VideoExportSpecPayload,
+  VideoFrameAnnotation,
+  VideoOperation,
+  VideoOverlayAnnotation,
+  VideoPlaybackTiming,
+  VideoImportOptions,
+  VideoRow,
+  VideoTrack,
 } from './types'
 
 /**
@@ -79,44 +91,105 @@ function recordPerf(entry: PerfEntry): void {
   }
 }
 
+const GET_TIMEOUT_MS = 10000
+const GET_MAX_ATTEMPTS = 3
+const RETRYABLE_GET_STATUS = new Set([502, 503, 504])
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms))
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const started = performance.now()
+  const method = (init?.method ?? 'GET').toUpperCase()
+  // 只对幂等 GET 做超时+重试，避免 POST/PUT 重复提交。
+  // 调用方 signal（例如叠层分块的 6s AbortController、切换帧时取消旧注解请求）
+  // 仍然生效：外部主动 abort 时立即停止且不再重试；网络错误/超时才重试。
+  const externalSignal = init?.signal ?? null
+  const canRetry = method === 'GET'
+  const maxAttempts = canRetry ? GET_MAX_ATTEMPTS : 1
   let status = 0
   let serverMs: number | null = null
+  let lastError: unknown = null
   try {
-    const res = await fetch(path, {
-      ...init,
-      // 项目/标注这类元信息随时可能被别的窗口或 Agent 修改；
-      // 禁止浏览器用旧的 GET 响应（否则删除项目后刷新列表还会看到它）。
-      cache: init?.cache ?? 'no-store',
-      headers: {
-        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(init?.headers ?? {}),
-      },
-    })
-    status = res.status
-    const timing = res.headers.get('Server-Timing') ?? ''
-    const match = /dur=([\d.]+)/.exec(timing)
-    serverMs = match ? Number(match[1]) : null
-
-    if (!res.ok) {
-      let detail: unknown = res.statusText
-      try {
-        const body = await res.json()
-        // FastAPI 的错误体是 {detail: "..."} / {detail: {...}}
-        detail = body?.detail ?? body
-      } catch {
-        /* 非 JSON 响应，用 statusText */
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const controller =
+        typeof AbortController !== 'undefined' ? new AbortController() : null
+      const onExternalAbort = () => controller?.abort()
+      if (controller && externalSignal) {
+        if (externalSignal.aborted) controller.abort()
+        else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
       }
-      throw new ApiError(res.status, detail)
-    }
+      const timer = controller
+        ? window.setTimeout(() => controller.abort(), GET_TIMEOUT_MS)
+        : 0
+      try {
+        const res = await fetch(path, {
+          ...init,
+          ...(controller ? { signal: controller.signal } : {}),
+          // 项目/标注这类元信息随时可能被别的窗口或 Agent 修改；
+          // 禁止浏览器用旧的 GET 响应（否则删除项目后刷新列表还会看到它）。
+          cache: init?.cache ?? 'no-store',
+          headers: {
+            ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+            ...(init?.headers ?? {}),
+          },
+        })
+        status = res.status
+        const timing = res.headers.get('Server-Timing') ?? ''
+        const match = /dur=([\d.]+)/.exec(timing)
+        serverMs = match ? Number(match[1]) : null
 
-    if (res.status === 204) return undefined as T
-    return (await res.json()) as T
+        if (!res.ok) {
+          let detail: unknown = res.statusText
+          try {
+            const body = await res.json()
+            // FastAPI 的错误体是 {detail: "..."} / {detail: {...}}
+            detail = body?.detail ?? body
+          } catch {
+            /* 非 JSON 响应，用 statusText */
+          }
+          const apiErr = new ApiError(res.status, detail)
+          if (
+            canRetry &&
+            attempt < maxAttempts &&
+            !externalSignal?.aborted &&
+            RETRYABLE_GET_STATUS.has(res.status)
+          ) {
+            lastError = apiErr
+            await sleep(300 * attempt)
+            continue
+          }
+          throw apiErr
+        }
+
+        if (res.status === 204) return undefined as T
+        return (await res.json()) as T
+      } catch (err) {
+        if (err instanceof ApiError) throw err
+        const externalAborted = Boolean(externalSignal?.aborted)
+        const timedOut = Boolean(controller?.signal.aborted) && !externalAborted
+        const failure: unknown = timedOut
+          ? new Error(`请求超时（${GET_TIMEOUT_MS / 1000}s）`)
+          : err
+        lastError = failure
+        if (!externalAborted && canRetry && attempt < maxAttempts) {
+          status = 0
+          serverMs = null
+          await sleep(300 * attempt)
+          continue
+        }
+        throw failure
+      } finally {
+        if (timer) window.clearTimeout(timer)
+        if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('请求失败')
   } finally {
     recordPerf({
       path,
-      method: (init?.method ?? 'GET').toUpperCase(),
+      method,
       status,
       total_ms: performance.now() - started,
       server_ms: serverMs,
@@ -235,17 +308,20 @@ export const api = {
   // ---------------- 元信息 ----------------
   runtimeConfig: () => request<RuntimeConfig>('/api/config'),
 
-  browse: (path?: string, includeFiles = false) => {
+  browse: (path?: string, includeFiles = false, media = 'image') => {
     const qs = new URLSearchParams()
     if (path) qs.set('path', path)
     if (includeFiles) qs.set('include_files', '1')
+    if (media !== 'image') qs.set('media', media)
     const suffix = qs.toString()
     return request<{
       path: string
       parent: string | null
       dirs: { name: string; path: string; has_subdirs: boolean }[]
-      files: { name: string; path: string }[]
+      files: { name: string; path: string; size_bytes?: number }[]
       image_count_here: number
+      video_count_here?: number
+      media?: string
       roots: string[]
     }>(`/api/browse${suffix ? `?${suffix}` : ''}`)
   },
@@ -264,6 +340,9 @@ export const api = {
     name: string
     root_dir?: string
     description?: string
+    media_type?: 'image' | 'video'
+    video_options?: Partial<VideoImportOptions>
+    paths?: string[]
     classes?: { name: string; name_en?: string; color?: string; synonyms?: string[] }[]
   }) => post<{ project: Project }>('/api/projects', body),
 
@@ -272,12 +351,19 @@ export const api = {
     patch<{ project: Project }>(`/api/projects/${id}`, body),
   deleteProject: (id: string) => del<{ ok: boolean }>(`/api/projects/${id}`),
 
-  indexProject: (id: string, body: { path?: string; recursive?: boolean; limit?: number }) =>
+  indexProject: (id: string, body: {
+    path?: string
+    paths?: string[]
+    recursive?: boolean
+    limit?: number
+    options?: Partial<VideoImportOptions>
+  }) =>
     post<{
       indexed: number
       added?: number
       total: number
       counts: Record<string, number>
+      media_type?: string
       /** 项目根之外的新目录会作为额外来源，返回它的短别名 */
       source_alias?: string | null
     }>(
@@ -391,6 +477,111 @@ export const api = {
     },
   ) => post<RefineResponse>(`/api/images/${imageId}/refine`, body),
 
+  // ---------------- 视频 ----------------
+  getVideo: (videoId: number) => request<{ video: VideoRow }>(`/api/videos/${videoId}`),
+  getVideoTiming: (videoId: number) =>
+    request<VideoPlaybackTiming>(`/api/videos/${videoId}/timing`),
+  regenerateVideoProxy: (videoId: number) =>
+    post<{ ok: boolean; video: VideoRow }>(`/api/videos/${videoId}/proxy`, {}),
+  videoStreamUrl: (videoId: number, version?: string) =>
+    `/api/videos/${videoId}/stream${version ? `?v=${encodeURIComponent(version)}` : ''}`,
+  videoThumbUrl: (videoId: number, bust?: number) =>
+    `/api/videos/${videoId}/thumbnail${bust ? `?t=${bust}` : ''}`,
+  listVideoTracks: (videoId: number, includeDeleted = false) =>
+    request<{ video_id: number; tracks: VideoTrack[]; counts: Record<string, number> }>(
+      `/api/videos/${videoId}/tracks${includeDeleted ? '?include_deleted=1' : ''}`,
+    ),
+  getVideoFrameAnnotations: (
+    videoId: number,
+    frameIndex: number,
+    options?: { signal?: AbortSignal },
+  ) =>
+    request<{
+      video_id: number
+      frame_index: number
+      timestamp: number
+      orig_frame_index: number
+      annotations: VideoFrameAnnotation[]
+    }>(
+      `/api/videos/${videoId}/frames/${frameIndex}/annotations`,
+      options?.signal ? { signal: options.signal } : undefined,
+    ),
+  getVideoOverlay: (
+    videoId: number,
+    startFrame: number,
+    endFrame: number,
+    options?: { signal?: AbortSignal; maskMaxSide?: number },
+  ) =>
+    request<{
+      video_id: number
+      start_frame: number
+      end_frame: number
+      include_masks: boolean
+      mask_max_side?: number
+      frames: Record<string, VideoOverlayAnnotation[]>
+    }>(
+      `/api/videos/${videoId}/overlay?start_frame=${startFrame}&end_frame=${endFrame}${
+        options?.maskMaxSide ? `&mask_max_side=${options.maskMaxSide}` : ''
+      }`,
+      options?.signal ? { signal: options.signal } : undefined,
+    ),
+  getVideoTrackMask: (trackId: number, frameIndex: number) =>
+    request<{
+      track_id: number
+      frame_index: number
+      rle: Rle | null
+      width: number
+      height: number
+      bbox: number[]
+      area: number
+      score: number
+      class_id?: number
+      polygon?: number[][]
+    }>(`/api/video-tracks/${trackId}/frames/${frameIndex}/mask`),
+  patchVideoTrack: (trackId: number, body: { class_id?: number; verified?: boolean }) =>
+    patch<{ track: VideoTrack }>(`/api/video-tracks/${trackId}`, body),
+  deleteVideoTrack: (trackId: number) => del<{ ok: boolean }>(`/api/video-tracks/${trackId}`),
+  restoreVideoTrack: (trackId: number) =>
+    post<{ ok: boolean; track: VideoTrack }>(`/api/video-tracks/${trackId}/restore`),
+  promptVideoTrack: (
+    videoId: number,
+    body: {
+      class_id: number
+      frame_index: number
+      mode: 'box' | 'points'
+      box?: number[]
+      points?: { x: number; y: number; label?: number }[]
+      confidence?: number
+    },
+  ) => post<{ operation_id: number; job: VideoOperation }>(
+    `/api/videos/${videoId}/tracks/prompt`, body,
+  ),
+  getVideoOperation: (opId: number) =>
+    request<{ operation: VideoOperation }>(`/api/video-operations/${opId}`),
+  previewVideoExport: (
+    projectId: string,
+    body: {
+      export: VideoExportSpecPayload
+      output_name?: string
+      video_ids?: number[]
+      class_names?: Record<number, string>
+    },
+  ) => post<VideoExportPreview>(`/api/projects/${projectId}/export/preview`, body),
+  runVideoExport: (
+    projectId: string,
+    body: {
+      export: VideoExportSpecPayload
+      output_name?: string
+      video_ids?: number[]
+      class_names?: Record<number, string>
+    },
+    idempotencyKey?: string,
+  ) => request<VideoExportResult>(`/api/projects/${projectId}/export`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+    headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+  }),
+
   // ---------------- 质量 ----------------
   analyzeAnnotations: (
     projectId: string,
@@ -419,7 +610,7 @@ export const api = {
   // ---------------- 任务 ----------------
   createTask: (
     projectId: string,
-    body: { spec: Record<string, unknown>; name?: string; image_ids?: number[] },
+    body: { spec: Record<string, unknown>; name?: string; image_ids?: number[]; video_ids?: number[] },
     idempotencyKey?: string,
   ) =>
     request<{ task: Task }>(`/api/projects/${projectId}/tasks`, {
@@ -452,6 +643,7 @@ export const api = {
     projectId: string,
     body: {
       export: ExportSpecPayload
+      output_name?: string
       only_verified?: boolean
       image_ids?: number[]
       class_names?: Record<number, string>
@@ -472,8 +664,14 @@ export const api = {
       body: JSON.stringify(body),
       headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
     }),
-  listExports: () =>
-    request<{ exports: { name: string; path: string; size_bytes: number; modified: number }[] }>('/api/exports'),
+  listExports: (projectId?: string, limit?: number) => {
+    const q = new URLSearchParams()
+    if (projectId) q.set('project_id', projectId)
+    if (limit != null) q.set('limit', String(limit))
+    return request<ExportListResponse>(
+      `/api/exports${q.toString() ? `?${q.toString()}` : ''}`,
+    )
+  },
 
   // ---------------- 复核 ----------------
   listReview: (projectId: string, state = 'pending', limit = 200, comparisonId?: string) =>

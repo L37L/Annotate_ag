@@ -88,3 +88,32 @@ def test_uncompressed_form_is_portable():
     enc = R.encode(m)
     assert isinstance(enc["counts"], list)
     assert all(isinstance(c, int) for c in enc["counts"])
+
+
+def test_downsample_matches_center_sampling():
+    m = np.zeros((20, 24), dtype=bool)
+    m[3:12, 2:19] = True
+    m[15, 22] = True
+    enc = R.encode(m)
+    # 长边 24 -> 10，step=3，采样起点为 1，输出 7x8
+    out = R.downsample(enc, 10)
+    assert out["size"] == [7, 8]
+    expect = m[1::3, 1::3]
+    assert np.array_equal(R.decode(out), expect)
+    # 不需要缩小时原样返回
+    assert R.downsample(enc, 64) is enc
+    assert R.downsample(enc, 0) is enc
+
+
+def test_downsample_non_divisible_shape_pads_to_ceil():
+    m = np.zeros((7, 11), dtype=bool)
+    m[:, -1] = True
+    enc = R.encode(m)
+    # step=ceil(11/4)=3，out=(ceil(7/3),ceil(11/4))=(3,4)，采样 x=1,4,7,10，
+    # y 方向只有 1、4 两行在界内，越界采样点保持空像素（与前端采样网格一致）。
+    out = R.downsample(enc, 4)
+    assert out["size"] == [3, 4]
+    expect = np.zeros((3, 4), dtype=bool)
+    sub = m[1::3, 1::3]
+    expect[:sub.shape[0], :sub.shape[1]] = sub
+    assert np.array_equal(R.decode(out), expect)

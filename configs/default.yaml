@@ -101,6 +101,9 @@ storage:
 
 indexing:
   image_extensions: [.jpg, .jpeg, .png, .bmp, .tif, .tiff, .webp]
+  # 视频项目支持的扩展名
+  video_extensions: [.mp4, .mov, .avi, .mkv, .webm, .m4v]
+  max_videos: 2000
   # 索引时忽略的目录名
   ignore_dirs: [.git, __pycache__, .cache, node_modules]
   # 单次建项目/重新索引的图片上限，防止误选整个大盘。
@@ -151,6 +154,13 @@ worker:
   # SAM3 文本 embedding 缓存条数（按 prompt 去重）；0 关闭。
   text_cache_size: 32
 
+  # 视频任务（SAM3 视频模型）执行配置。
+  video:
+    enabled: true
+    vram_estimate_gb: 12.0
+    idle_poll_interval: 5.0
+    job_lease_seconds: 3600
+
   # 从 API 主动拉取任务（见 worker/pull.py）。
   # worker 是「拉」而不是「被推」：可随时启停、API 重启不影响在跑的任务。
   pull_enabled: true
@@ -172,6 +182,8 @@ worker:
 tasks:
   # 单个任务最多处理的图片数（防误操作把整块盘跑光）
   max_images_per_task: 200000
+  max_videos_per_task: 2000
+  video_job_lease_seconds: 3600
   # 进度上报节流
   progress_every_n_images: 10
   progress_every_seconds: 2.0

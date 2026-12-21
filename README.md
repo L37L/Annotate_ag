@@ -20,7 +20,8 @@ YOLO / COCO / VOC / LabelMe 数据集。
 3. 生成一张**探测拼图**，连同可编辑的计划卡片一起给人确认；
 4. 人点头后，拆成按图的任务下发给 GPU worker 并行标注；
 5. 结果落库，低置信/零检出/极小目标的图进入**复核队列**；
-6. 按需导出（单文件夹或 train/val/test 划分；5 种格式；可选复制或软链接原图）。
+6. 按需导出（单文件夹或 train/val/test 划分；5 种格式；可选复制或软链接原图）；
+   Agent 可在对话里生成可编辑的导出确认卡片，实时预览后确认直接导出，并查询导出历史。
 
 Agent 还支持：重复/嵌套标注分析与清理（人工标注优先保留）、主提示词零检出时用同义词
 兜底、以及逐检出裁剪放大的「精确边缘」模式（更慢，但 mask 更贴合）。
@@ -35,6 +36,9 @@ Agent 还支持：重复/嵌套标注分析与清理（人工标注优先保留�
   回退 2 秒回读兜底）；
 - 提问 / 计划 / 删除确认卡片在固定选项之外都有「其他（自己填写）」；提交意见时
   不会执行原动作，而是把意见交给 Agent 重新规划；
+- 导出确认卡片与导出页共用参数、预览和导出实现：可改标签名称、导出位置（输出
+  目录名）、导出格式/方法、划分方式、图片写入方式、筛选条件并实时刷新预览，
+  确认前不写盘，确认后才导出；结果卡片从会话记录恢复，另有只读导出历史卡片；
 - 对话变长也不会压扁确认卡片：对话列表自己滚动，卡片保持完整高度、按钮始终可见，
   删除明细在卡片内单独滚动；
 - 建任务 / 删除的确认卡片只会执行一次：pending 原子取走，超时重试带同一幂等键时
@@ -54,6 +58,17 @@ Agent 还支持：重复/嵌套标注分析与清理（人工标注优先保留�
   返回最近 N 条（旧实现超过 200 条会丢掉最新消息）；
 - **慢请求可定位**：所有 HTTP 响应带 `Server-Timing` / `X-Response-Time-ms`；
   `python scripts/perf_probe.py` 可对比直连 API、Vite 代理和隧道的服务端/网络耗时。
+
+### 视频项目（SAM3 视频跟踪）
+
+首页新建项目可切换为「视频项目」，与图片项目完全独立（`project.media_type='video'`，不把视频抽帧塞进图片项目）：
+
+- **导入（一视频一项目）**：通过「选择文件夹」弹窗浏览白名单目录，选定后从视频文件列表**单选一个视频**创建独立项目（`ProjectIn.paths` 恰好一个，只索引不复制源文件；多视频目录/追加视频会被拒绝），主页每个视频项目像图片数据集一样独立卡片，显示缩略图、文件名、时长/分辨率/分析帧数、代理与轨道状态。可配置分析帧率（原始或 5/10/15 等）、分析分辨率长边、起始/结束时间、最大分析帧数、浏览器代理模式（自动/总是/从不）与代理长边；导入时固定规范分析帧网格，自动跟踪、采样探测、交互新增与导出共用。
+- **播放**：后台异步生成 H.264 yuv420p faststart 代理；源视频浏览器不可播（如 HEVC）且代理未就绪时 API 返回 409 `no-store`、播放器显示缩略图与「正在生成浏览器可播放代理…」及失败原因/重新生成按钮；代理就绪后轮询刷新并自动静音起播（提供「开启声音」按钮），流 URL 携带版本避免复用旧缓存，支持播放/逐帧/倍速/seek 与 Range 206。
+- **工作台与 Agent**：与图片工作台一致的左/中/右布局——左侧轨道复核（当前帧目标、筛选/搜索/含已删除、定位/改类别/确认/删除恢复、交互框/点新增），中间原生 `<video>` + 对齐叠加 Canvas + 轨道时间轴（暂停按单帧加载全分辨率 mask；播放时按帧块 `GET /api/videos/{id}/overlay` 携带 `mask_max_side=320` 预取、后端降采样掩码以减少 SSH/远程链路传输，并用 `requestVideoFrameCallback` 跟随实际呈现帧逐帧同步框与掩码；播放期间不再轮询当前帧 annotations；暂停/逐帧/时间轴定位通过 `GET /api/videos/{id}/timing` 的实际帧时序映射精确对齐目标视频帧，修复分析 fps 与代理 fps 不一致导致慢一帧；路由与 Agent 面板懒加载），右侧共享 `TaskProgress` 与 `AgentPanel`（旧视频库、添加视频、新建标注任务弹窗已移除）。Agent 对话与图片共用同一套流程：抽样分析帧探测（复用 SAM3 检测统计与拼图）→ 视频计划卡（提示帧/置信度/最小轨道帧数/传播方向/替换自动轨道）→ 确认创建视频任务 → 结果统计 → 轨道查询/筛选/确认/改类/删除确认/恢复 → 导出确认卡片；交互拉框/加点仍在画面完成。
+- **SAM3 原生视频跟踪**：`Sam3VideoAdapter` 调用本地 SAM3 视频预测器（不是逐帧图片推理），每个类别独立重置会话后做文本检测并跨帧传播；任务按视频拆作业、可取消/重试并显示视频级进度。交互新增：暂停在任意帧拉框或点正/负点，SAM3 双向传播生成 `manual` 轨道，补足提示帧之后才出现或首次漏检的目标（第一阶段按轨道复核，不做逐帧手绘/轨道精修/拆分合并）。本地 SAM3 视频接口的视觉框提示路径未接线，适配器将框转为中心正点走 tracker point 路径。
+- **导出（单视频不划分）**：Agent 导出卡片与视频导出页支持三种产物——**COCO-Video JSON**（YouTube-VIS 风格，`videos/images/annotations`，固定 `split=all` / `annotations/instances_all.json`，RLE 或 polygon mask）、**帧图像数据集**（按帧抽取图片，复用 YOLO/COCO/VOC/LabelMe 导出器）、**叠加预览 MP4**（mask/框/类别/轨道号，仅供人工检查）；不划分 train/val/test，预览不写盘，执行结果显示产物树与历史。
+- 视频模型显存占用较高，配置 `worker.video.enabled/vram_estimate_gb`，建议单独 GPU/worker；视频任务依赖 ffmpeg/ffprobe。
 
 ### 数据集已有标签导入与对比复核（v0.2）
 
@@ -287,6 +302,12 @@ practice/u1）的旧 Vite 占用，会自动停止旧前端并由当前工作区
 cd frontend && npm run dev                   # http://localhost:5173
 ```
 
+通过 SSH 远程访问、在本地浏览器操作时，dev 模式会逐模块加载上百个请求，RTT 高时首屏和交互会明显变慢。可在构建后改用生产预览（静态 `dist` + `/api` 代理，默认端口 5174，可用 `ANNOTATE_AG_PREVIEW_PORT` 指定，API 端口同样读取 `API_PORT`）：
+
+```bash
+cd frontend && npm run build && npm run preview
+```
+
 `.env` 会被 API、worker 与 `scripts/*.sh` 自动加载（已 export 的同名变量优先），
 常用项包括 `DEEPSEEK_API_KEY`、`LLM_PROVIDER`、`HF_ENDPOINT`、`WORKER_DEVICE`，
 完整列表见 [.env.example](.env.example)。
@@ -332,10 +353,10 @@ Agent 面板会明确提示，**纯人工标注完全不受影响**。
 | 命令 | 验证内容 | 是否需要 GPU | 上次结果 |
 |---|---|---|---|
 | `./scripts/doctor.sh` | 环境、配置、GPU 映射、依赖 | 否 | 13 通过 |
-| `./scripts/run_tests.sh` | 单测 + 导出回读：RLE / 划分 / YOLO/COCO/VOC/LabelMe（含图片落盘与重名去重） / 标注保存原子性 / 路径沙箱 / 幂等与重试 / LLM provider / 会话摘要 / 分块后处理 / 分层抽样 / 耗时聚合 | 否 | **298 通过 / 0 失败**（2026-12-10） |
+| `./scripts/run_tests.sh` | 单测 + 导出回读：RLE / 划分 / YOLO/COCO/VOC/LabelMe（含图片落盘与重名去重） / 标注保存原子性 / 路径沙箱 / 幂等与重试 / LLM provider / 会话摘要 / 分块后处理 / 分层抽样 / 耗时聚合 / 视频项目/播放/导出/Agent | 否 | **404 通过 / 0 失败**（2026-12-17，drop 环境全量 pytest） |
 | `./scripts/smoke_sam3.sh` | SAM3 真实推理，产出叠加图供肉眼确认 | **是** | 通过 |
 | `./scripts/smoke_sam3.sh <图> <词> --via-worker` | 走 worker HTTP 的推理 + RLE 往返 | **是** | 通过 |
-| `./scripts/smoke_tools.py` | Agent 工具层（26 工具、标注检索、复核、删除确认） | 探测需要 | **42/42** |
+| `./scripts/smoke_tools.py` | Agent 工具层（32 工具、标注检索、复核、删除确认、视频轨道工具） | 探测需要 | **42/42**（历史记录；2026-12-17 工具 schema 计数 32 通过） |
 | `./scripts/smoke_agent.py` | Agent 编排循环（假 provider，不联网） | 否 | **38/38** |
 | `./scripts/smoke_vision.py` | 视觉服务：embedding 打分 / 命名 / 查验 / 描述 | **是（A6000）** | 新增 |
 | `./scripts/smoke_memory.py` | Mem0：add/search/get_all/delete/reset（含 infer=True，跟随当前 LLM provider） | 否（本地 embedding） | **9/9**（2026-12-07） |
@@ -387,6 +408,16 @@ Cityscapes 和 buoy 开了 tiling，召回 +0.034 但预测数 +36%、精确率 
 buoy 的修正率从 0.669 涨到 0.897。
 完整分类别表与每轮完整结果（`data/benchmarks/<run_id>/`）见
 [docs/spec/benchmarks.md](docs/spec/benchmarks.md)。
+
+> **指标读数（2026-12-18 整理）**：这里的「精确率」是**逐实例一对一 IoU@0.5**，不是像素
+> 精度。当前 Agent 的像素 precision 0.990、micro IoU 0.955，但实例精确率只有 0.429：
+> Cityscapes 语义 GT 按连通域取实例，而 SAM3 对同一目标输出多个碎片/重叠 mask（例如
+> 4 辆 GT 车 → 31 个预测，仅 1 个匹配，但像素 IoU 0.966）；Cityscapes 4 类贡献 8468 个
+> 未匹配预测，占总体 FP 9267 的 91.4%。其余数据集精确率 0.74–0.98。
+> **当前耗时口径**：2026-12-15 干净流水线实测（100 张 Cityscapes、car+person，A6000 bf16、
+> 关自动 VLM 抽查）顺序 142.5 s = **0.7125 s/类别-图**（双类唯一图 1.425 s），并发 98.16 s =
+> **0.4908 s/类别-图**（双类唯一图 0.982 s），单任务引擎约 0.70 s/图；2000 张历史整轮
+> 3.622 s/类别-图（约 3.4–4.2 小时）只作历史记录，按当前顺序吞吐线性估算约 39 分钟（未复测）。
 
 worker 的跨任务复用、流水线与墙钟相关配置在 `configs/default.yaml` 的 `worker:` 段：
 `job_feature_cache_size`（批量任务独立特征池，默认 12；设 0 关闭）、
@@ -462,18 +493,18 @@ precision 0.9046，recall 0.9552，GT 实例覆盖@0.5 97.6%**。完整分类别
 ```
 ┌──────────────────────────────────────────────────────────┐
 │ 前端 React+TS (Vite) :5173                                │
-│  工作台(网格+Konva画布) / 复核队列 / 导出 / Agent 对话      │
+│  图片工作台 / 视频工作台(时间轴+轨道) / 复核 / 导出 / Agent │
 └──────────────┬───────────────────────────────────────────┘
                │ REST + WebSocket（vite 代理 /api → 8010）
 ┌──────────────▼───────────────────────────────────────────┐
 │ API (FastAPI, 无 torch) :8010                             │
-│  项目/图片/标注 · 任务队列(SQLite) · 导出 · 复核            │
+│  项目/图片/视频/标注 · 任务队列(SQLite) · 导出 · 复核       │
 │  Agent: planner / tools / loop → DeepSeek 或本地 LLM（纯文本）│
 └──────────────┬───────────────────────────────────────────┘
-               │ worker 主动 pull（/internal/claim）
+               │ worker 主动 pull（/internal/claim、/internal/video/claim）
 ┌──────────────▼───────────────────────────────────────────┐
 │ GPU Worker (conda `drop`) :9101                           │
-│  SAM3 (fp16/bf16) · 特征 LRU 缓存 · 空闲自动卸载            │
+│  SAM3 图片/视频跟踪 (fp16/bf16) · 特征 LRU · 空闲自动卸载   │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -508,22 +539,23 @@ Annotate_ag/
 ├── scripts/            doctor / setup_* / start_* / smoke_* / e2e_test
 ├── backend/annotate_ag/
 │   ├── config.py db.py schemas.py main.py     配置、表结构、TaskSpec、应用装配
-│   ├── api/            projects images annotations tasks exports review agent internal ws
-│   ├── agent/          llm（provider）tools（20个工具）loop（编排）prompts/
-│   ├── services/       storage repository tasks exporters/
+│   ├── api/            projects images videos annotations tasks exports review agent internal internal_video ws
+│   ├── agent/          llm（provider）tools（32个工具，按媒体分派）loop（编排）prompts/（含 video.md）
+│   ├── services/       storage repository tasks media（媒体分派）exporters/ video_media video_store video_tasks video_export
 │   └── utils/          rle polygons imageio
 ├── worker/
 │   ├── device.py       按名称/UUID 选卡 + 多卡故障转移
 │   ├── runtime.py      模型常驻、显存预检、空闲卸载
-│   ├── adapters/       sam3_adapter
+│   ├── adapters/       sam3_adapter sam3_video_adapter
 │   ├── ops/            标注执行（含分块放大 + NMS）
 │   ├── pull.py         任务拉取线程
+│   ├── video_pull.py   视频作业拉取线程（VideoJobRunner）
 │   └── server.py       内部 HTTP 服务
 ├── frontend/src/
 │   ├── api/            client.ts types.ts
 │   ├── store/          editorStore（画布状态 + 撤销栈）
-│   ├── components/     Canvas/（Konva + viewport）EditorToolbar ImageGrid AgentPanel ClassPanel ...
-│   ├── pages/          Projects Workspace Review Export
+│   ├── components/     Canvas/（Konva + viewport）EditorToolbar ImageGrid AgentPanel ClassPanel VideoStage VideoTimeline VideoExportPanel ...
+│   ├── pages/          Projects Workspace VideoWorkspace Review Export
 │   └── utils/          rle（COCO RLE 解码）format
 └── data/               DB、缩略图/显示图、拼图、mask、导出物（全在大盘上）
 ```
@@ -567,6 +599,11 @@ Annotate_ag/
 
 9. **推理不需要激活检查点**。它是训练用的显存优化，推理只有额外开销。
 
+- **视频配置文件里的 `paths.sam3_bpe` 可能不存在**：`Sam3VideoAdapter` 在路径无效时传 `None`，由 `sam3.model_builder` 回退包内 `assets/bpe_simple_vocab_16e6.txt.gz`；不必额外放 BPE 文件。
+- **本地 SAM3 视频的框提示路径未接线**：`Sam3VideoInference.add_prompt` 的 `bounding_boxes`/visual prompt 在模型实现里未被消费，实测返回空轨道；适配器把框转成中心正点，走 `Sam3VideoInferenceWithInstanceInteractivity` 的 tracker points（`points` + `point_labels` 1/0，`rel_coordinates=True`），点标签在适配器内把 1/-1 归一化为 1/0。
+- **视频代理必须强制偶数尺寸**：libx264 对奇数宽高直接失败（例如只缩一边出现 51 高）；`generate_proxy` 先等比缩再 `scale=trunc(iw/2)*2:trunc(ih/2)*2`。
+- **视频任务不要与图片 SAM3 并发抢显存**：`VideoJobRunner` 在 runtime 推理锁/OOM 保护内加载 `sam3_video`，多类别串行传播；共享负载高的 22GB 2080 Ti 上 640×360/20 帧曾 OOM，建议单独空闲卡/worker。
+
 ### 数据与导出
 
 10. **小数据集划分会把 val 饿死**。6 张图按 0.7/0.15/0.15：
@@ -588,6 +625,9 @@ Annotate_ag/
 另外两条容易踩的坑：**整图保存**必须把「软删旧标注 + 插入新标注」放在一个
 事务里，否则中途失败会让用户丢标注；**导出 COCO/LabelMe** 时 `copy`/`symlink`
 必须真的把图片落盘，并对不同子目录的同名文件去重，否则数据集缺图或互相覆盖。
+Agent 导出与导出页共用同一套预览/执行逻辑；导出元数据（项目、输出名、时间）写入
+`dataset_stats.json`，`/api/exports?project_id=` 可按项目查历史（旧目录仍可在全局
+列表看到）。
 
 ### Agent
 
@@ -661,5 +701,6 @@ Annotate_ag/
 | 多类别的逐类阈值 | 已支持：计划卡片每行可设 `confidence`/`nms_*`，留空继承任务级；未显式给 confidence 时用该类 probe 建议。tiling 仍是任务级 |
 | 类别名称修改 | 已支持：工作台图例双击改名（全项目同步，旧名留作 synonyms，未完成任务 spec 同步）；导出页可另设输出类别名，不改项目数据 |
 | Agent 预算与工具超时 | 已支持：`agent.max_tokens/max_tool_calls/max_seconds` 限制单轮会话；`agent.tool_deadline_seconds` 约束单次工具，长任务在图片/条目之间检查；worker 不可达返回结构化错误。配置为 0 表示不限制 |
+| 视频高级编辑 | 已支持一视频一独立项目的导入参数/代理播放修复/播放器叠加/时间轴/轨道复核/SAM3 文本跟踪与框点新增/Agent 对话探测计划任务轨道清理与导出/三形态无划分导出；逐帧手绘 mask、已有轨道精修/拆分合并、多锚点重检测、VLM 视频轨道复核、图片+视频混合项目及一项目多视频留作后续 |
 | stuff/语义类标注 | 数据模型是实例式的；道路/建筑/天空只能当大实例画，没有语义分割专用模式 |
 | 应用层鉴权 | API 只监听 127.0.0.1；远程请走 SSH 隧道，见上方安全边界 |

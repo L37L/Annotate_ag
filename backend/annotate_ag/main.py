@@ -47,6 +47,14 @@ async def lifespan(app: FastAPI):
                 logger.warning("自动训练启动扫描失败：%s", exc)
     except Exception as exc:  # noqa: BLE001
         logger.warning("模型注册表初始化失败：%s", exc)
+    try:
+        from .services import video_media
+
+        resumed = video_media.resume_pending_proxies()
+        if resumed:
+            logger.info("恢复 %d 个待生成视频代理", resumed)
+    except Exception:  # noqa: BLE001 - 代理恢复失败不影响 API 启动
+        logger.warning("恢复待生成视频代理失败（忽略）", exc_info=True)
     logger.info("Annotate_ag API 启动：data_root=%s", cfg.data_root)
     logger.info("路径白名单：%s", ", ".join(str(r) for r in cfg.allowed_roots))
     host = str(cfg.get("app.host", "127.0.0.1"))
@@ -154,8 +162,10 @@ def create_app() -> FastAPI:
         quality,
         review,
         tasks,
+        videos,
         ws,
     )
+    from .api import internal_video
 
     app.include_router(projects.router, prefix="/api", tags=["projects"])
     app.include_router(images.router, prefix="/api", tags=["images"])
@@ -163,6 +173,7 @@ def create_app() -> FastAPI:
     app.include_router(assist.router, prefix="/api", tags=["assist"])
     app.include_router(quality.router, prefix="/api", tags=["quality"])
     app.include_router(tasks.router, prefix="/api", tags=["tasks"])
+    app.include_router(videos.router, prefix="/api", tags=["videos"])
     app.include_router(exports.router, prefix="/api", tags=["exports"])
     app.include_router(review.router, prefix="/api", tags=["review"])
     app.include_router(imports.router, prefix="/api", tags=["imports"])
@@ -171,6 +182,7 @@ def create_app() -> FastAPI:
     app.include_router(models.router, prefix="/api", tags=["models"])
     # worker 的回传接口不挂 /api 前缀，便于在日志里区分内外部流量
     app.include_router(internal.router, prefix="/internal", tags=["internal"])
+    app.include_router(internal_video.router, prefix="/internal", tags=["internal"])
     app.include_router(ws.router, tags=["ws"])
 
     @app.get("/health", tags=["meta"])
@@ -183,6 +195,7 @@ def create_app() -> FastAPI:
                 "SELECT COUNT(*) FROM annotation WHERE deleted_at IS NULL", default=0
             ),
             "tasks": db.query_scalar("SELECT COUNT(*) FROM task", default=0),
+            "videos": db.query_scalar("SELECT COUNT(*) FROM video", default=0),
         }
         return {
             "status": "ok",
@@ -196,11 +209,14 @@ def create_app() -> FastAPI:
         """前端启动时拉一次：拿到类别色板、上传限制、支持的导出格式等。"""
         from .services.exporters import FORMATS
         from .services.exporters.split import SPLITS
+        from .services.storage import video_extensions
 
         cfg = get_config()
         return {
             "name": cfg.get("app.name"),
             "export_formats": list(FORMATS),
+            "video_export_formats": ["coco-video", "frame-dataset", "overlay-mp4"],
+            "video_extensions": sorted(video_extensions(cfg)),
             "splits": list(SPLITS),
             "allowed_roots": [str(r) for r in cfg.allowed_roots],
             "thumbnail_size": cfg.get("storage.thumbnail_size"),
