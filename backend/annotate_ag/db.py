@@ -24,7 +24,7 @@ from typing import Any
 
 from .config import get_config
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 # --------------------------------------------------------------------------- #
 # 表结构
@@ -455,6 +455,7 @@ CREATE TABLE IF NOT EXISTS training_run (
     manifest_path      TEXT NOT NULL DEFAULT '',
     config_json        TEXT NOT NULL DEFAULT '{}',
     metrics_json       TEXT NOT NULL DEFAULT '{}',
+    progress_json      TEXT NOT NULL DEFAULT '{}',
     model_id           TEXT NOT NULL DEFAULT '',
     gate_passed        INTEGER NOT NULL DEFAULT 0,
     error              TEXT NOT NULL DEFAULT '',
@@ -618,18 +619,22 @@ def _migrate(conn: sqlite3.Connection) -> None:
                     raise
 
 
-    # v9：项目级多类训练任务覆盖类别
+    # v9：项目级多类训练任务覆盖类别；v10：训练进度（阶段/步数/百分比）
     if "training_run" in {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}:
         training_cols = _table_columns(conn, "training_run")
-        if "classes_json" not in training_cols:
-            try:
-                conn.execute(
-                    "ALTER TABLE training_run ADD COLUMN classes_json TEXT NOT NULL DEFAULT '[]'"
-                )
-            except sqlite3.OperationalError as exc:
-                if "duplicate column name" not in str(exc):
-                    raise
+        for name, decl in (
+            ("classes_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("progress_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if name not in training_cols:
+                try:
+                    conn.execute(
+                        f"ALTER TABLE training_run ADD COLUMN {name} {decl}"
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc):
+                        raise
 
 
 def init_db() -> None:

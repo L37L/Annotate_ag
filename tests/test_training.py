@@ -424,6 +424,9 @@ def test_process_run_multiclass_per_class_gate_and_binding(env, monkeypatch):
     router.set_setting("auto_route", True)
     done = mt.process_run(r["run"]["id"], cfg=env["cfg"], trainer=_fake_trainer)
     assert done["state"] == "done" and done["gate_passed"] == 1
+    assert done["progress"]["phase"] == "done"
+    assert done["progress"]["percent"] == 100.0
+    assert "通过 1/2 类" in done["progress"]["message"]
     root = env["cfg"].registry
     manifest = mr.load_manifest(root, done["model_id"])
     assert manifest["classes"] == ["person", "car"]
@@ -485,6 +488,43 @@ def test_process_run_gate_reject_keeps_base_and_trainer_failure(env, monkeypatch
 
     failed = mt.process_run(r2["run"]["id"], cfg=env["cfg"], trainer=broken)
     assert failed["state"] == "failed" and "训练崩了" in failed["error"]
+    assert failed["progress"]["phase"] == "failed"
+    assert "训练崩了" in failed["progress"]["message"]
+
+
+def test_training_progress_log_fallback_for_old_runner(env):
+    """旧 runner 不写 progress_json 时，从 training_runner.log 解析在途进度。"""
+    mt = env["mt"]
+    log_dir = env["cfg"].data / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "training_runner.log").write_text(
+        "开始训练任务 7\n"
+        "[precompute] 100/200  30.0s\n"
+        "[epoch 2 50/100] loss=1.0 lr=1e-5 step_s=0.5\n",
+        encoding="utf-8",
+    )
+    run = {
+        "id": 7,
+        "state": "running",
+        "config_json": {
+            "epochs": 4,
+            "selection_counts": {"train": 100, "val": 10, "gate": 20},
+        },
+    }
+    prog = mt._parse_runner_log_progress(run)
+    assert prog["phase"] == "training"
+    assert prog["step"] == 250 and prog["total_steps"] == 400
+    assert prog["epoch"] == 3 and prog["epochs"] == 4
+    assert prog["percent"] == 65.0
+
+    (log_dir / "training_runner.log").write_text(
+        "开始训练任务 7\n[epoch 0 10/100]\n开始训练任务 8\n[epoch 1 20/100]\n",
+        encoding="utf-8",
+    )
+    assert mt._parse_runner_log_progress(run) == {}
+    assert mt._normalize_run({
+        "id": 7, "state": "queued", "progress_json": {}, "config_json": {},
+    })["progress"] == {}
 
 
 # --------------------------------------------------------------------------- #
@@ -736,6 +776,7 @@ def test_api_training_model_state_and_shared_endpoints(env):
     run_id = data["run"]["id"]
     r = client.get(f"/api/projects/{p['id']}/training-runs")
     assert r.status_code == 200 and r.json()["runs"][0]["id"] == run_id
+    assert r.json()["runs"][0]["progress"] == {}
     r = client.get(f"/api/training-runs/{run_id}")
     assert r.status_code == 200 and r.json()["run"]["state"] == "queued"
     r = client.post(f"/api/projects/{p['id']}/training-runs", json={"trigger": "manual"})
@@ -917,6 +958,8 @@ def test_agent_start_training_and_status_tools(env, monkeypatch):
     loop = _agent_loop(env, p["id"])
     res = loop._resolve_start_training(True, pending)
     assert res["ok"] is True and res["created"] is True, res
+    assert res["confirmed"] is True
+    assert "不要声称" in res["note"] or "不要再声称" in res["note"]
     assert res["state"] == "queued"
 
     status = reg.execute("get_training_status", {})

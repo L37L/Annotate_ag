@@ -125,7 +125,7 @@ def main() -> int:
                     default="/media/ddc/新加卷/hys/ljf/drop/dataset/LLVIP/visible/test")
     args = ap.parse_args()
 
-    project = repo.create_project(name="agent_smoke", root_dir="",
+    project = repo.create_project(name="agent_smoke", root_dir=args.folder,
                                   description="Agent 循环离线测试")
     pid = project["id"]
     print(f"测试项目 {pid}\n")

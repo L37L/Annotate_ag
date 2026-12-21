@@ -100,6 +100,12 @@ def test_token_budget_stops_before_next_tool_round(tmp_project_db, monkeypatch):
     assert "预算用尽" in out.reply
     assert called == [], "token 预算已超，不能再执行工具"
     _assert_history_closed(repo, sid)
+    # 收尾反馈必须写入会话，刷新页面后仍能看到 Agent 的回复
+    persisted = [
+        m["content"] for m in repo.list_messages(sid, limit=200)
+        if m["role"] == "assistant" and not m.get("tool_calls")
+    ]
+    assert sum("预算用尽" in c for c in persisted) == 1
 
 
 def test_tool_call_budget_stops_and_fills_unexecuted(tmp_project_db, monkeypatch):
@@ -157,6 +163,40 @@ def test_wall_clock_budget_stops_mid_round(tmp_project_db, monkeypatch):
     assert {m["tool_call_id"] for m in tool_msgs} == {"c1", "c2"}
 
 
+def test_pagination_loop_guard_stops_repeated_queries(tmp_project_db, monkeypatch):
+    repo = tmp_project_db["repo"]
+    called: list[dict[str, Any]] = []
+
+    def fake_execute(self, name, arguments):
+        called.append(dict(arguments))
+        return {"ok": True, "items": []}
+
+    monkeypatch.setattr("annotate_ag.agent.tools.ToolRegistry.execute", fake_execute)
+    responses = []
+    for i in range(4):
+        tc = _ToolCall(f"c{i}", "list_annotations")
+        tc.arguments = {
+            "class_name": "船", "order_by": "id", "limit": 200, "offset": i * 200,
+        }
+        responses.append(_Resp("翻页查询标注。", [tc], {}))
+    provider = _Provider(responses)
+    agent, sid = _new_agent(
+        tmp_project_db, monkeypatch, provider,
+        _Cfg(**{"agent.max_tokens": 0, "agent.max_tool_calls": 40,
+                "agent.max_seconds": 0}),
+    )
+
+    out = agent._run()
+
+    assert out.stop_reason == "tool_loop"
+    assert "翻页" in out.reply
+    assert len(called) == 3, "同一查询最多执行 3 次翻页，第 4 次应被拦截"
+    _assert_history_closed(repo, sid)
+    tool_msgs = [m for m in repo.list_messages(sid, limit=200) if m["role"] == "tool"]
+    assert len(tool_msgs) == 4
+    assert "翻页次数过多" in tool_msgs[-1]["content"]
+
+
 def test_no_usage_does_not_trigger_token_budget(tmp_project_db, monkeypatch):
     monkeypatch.setattr(
         "annotate_ag.agent.tools.ToolRegistry.execute",
@@ -177,3 +217,8 @@ def test_no_usage_does_not_trigger_token_budget(tmp_project_db, monkeypatch):
     assert out.stop_reason == ""
     assert out.reply == "完成。"
     _assert_history_closed(tmp_project_db["repo"], sid)
+    streamed = tmp_project_db["repo"].list_messages(sid, limit=200)
+    assert sum(
+        m["role"] == "assistant" and m["content"] == "完成。"
+        for m in streamed
+    ) == 1, "正常最终回复不应重复落库"

@@ -48,8 +48,8 @@ def main() -> int:
     ap.add_argument("--probe-n", type=int, default=6)
     args = ap.parse_args()
 
-    # 建一个临时项目承载工具调用
-    project = repo.create_project(name="tools_smoke", root_dir="",
+    # 建一个临时项目承载工具调用（项目根 = 被测目录，Agent 只能访问项目内数据）
+    project = repo.create_project(name="tools_smoke", root_dir=args.folder,
                                   description="工具层冒烟测试")
     pid = project["id"]
     repo.find_or_create_class(pid, name="行人", name_en=args.prompt)

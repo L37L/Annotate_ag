@@ -304,9 +304,12 @@ def test_agent_cancelled_stream_does_not_persist_partial_reply(
     assert out.reply == "已停止。"
     assert [k for k, _ in events] == ["assistant_start", "delta"]
     assistant = [
-        m for m in repo.list_messages(sid, limit=20) if m["role"] == "assistant"
+        m["content"] for m in repo.list_messages(sid, limit=20)
+        if m["role"] == "assistant"
     ]
-    assert assistant == []
+    # 半截内容不落库，但「已停止。」收尾反馈要持久化到会话里
+    assert assistant == ["已停止。"]
+    assert all("半截内容" not in (c or "") for c in assistant)
 
 
 # --------------------------------------------------------------------------- #

@@ -1979,7 +1979,14 @@ function PlanCard({
   const [showOther, setShowOther] = useState(false)
   useEffect(() => setShowOther(false), [pending.tool_call_id])
   const spec = (pending.spec ?? {}) as {
-    images?: { source?: string; limit?: number }
+    images?: {
+      source?: string
+      limit?: number
+      offset?: number
+      tail?: boolean
+      image_ids?: number[]
+      glob?: string
+    }
     classes?: {
       name: string
       name_en: string
@@ -2111,11 +2118,14 @@ function PlanCard({
       // 对比任务的类别由后端按 comparison.class_ids 钉死，前端只改推理参数
       return { ...spec, method }
     }
+    const imageBase: Record<string, unknown> = { ...(spec.images ?? {}) }
+    delete imageBase.limit
     return {
       ...spec,
       classes: classSpecs,
       method,
       images: {
+        ...imageBase,
         source: spec.images?.source,
         ...(limit === '' ? {} : { limit: Number(limit) }),
       },
@@ -2469,6 +2479,24 @@ function PlanCard({
                 </>
               )}
             </div>
+            {Array.isArray(spec.images?.image_ids) && spec.images.image_ids.length > 0 && (
+              <div className="muted small">
+                指定图片：<strong>{spec.images.image_ids.length}</strong> 张
+              </div>
+            )}
+            {spec.images?.tail && (
+              <div className="muted small">
+                选取方式：从末尾往前
+                {(spec.images.offset ?? 0) > 0 ? `跳过 ${spec.images.offset} 张，` : ''}
+                取 {typeof spec.images.limit === 'number' ? `${spec.images.limit} 张` : '剩余全部'}
+              </div>
+            )}
+            {!spec.images?.tail && (spec.images?.offset ?? 0) > 0 && (
+              <div className="muted small">
+                选取方式：跳过前 {spec.images?.offset} 张，取{' '}
+                {typeof spec.images?.limit === 'number' ? `${spec.images.limit} 张` : '剩余全部'}
+              </div>
+            )}
           </>
         )}
       </div>

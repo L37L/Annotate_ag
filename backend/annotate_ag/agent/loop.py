@@ -35,6 +35,7 @@ from ..services.memory import (
     get_memory_if_ready,
     memory_user_id,
 )
+from .context import fit_context
 from .llm import LLMError, LLMProvider, get_provider
 from .tools import ToolContext, ToolRegistry
 
@@ -42,6 +43,23 @@ logger = logging.getLogger(__name__)
 
 #: 单轮对话里最多允许几轮工具调用，防止模型陷入死循环
 MAX_TOOL_ROUNDS = 12
+
+#: 翻页类只读工具的同一查询（忽略 offset/limit）最多执行次数。
+#: 超过说明模型在翻页枚举，而单页可能几十 KB，继续下去只会空转并耗尽预算。
+MAX_PAGINATION_CALLS = 3
+_PAGINATION_TOOLS = {"list_annotations", "list_zero_detection_images"}
+
+
+def _pagination_signature(name: str, arguments: dict[str, Any] | None) -> str:
+    payload = {
+        k: v for k, v in (arguments or {}).items()
+        if k not in {"offset", "limit"} and v not in (None, "", [])
+    }
+    try:
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        raw = str(payload)
+    return f"{name}:{raw}"
 
 _SYSTEM_PROMPT_PATH = Path(__file__).parent / "prompts" / "system.md"
 _SYSTEM_PROMPT_CACHE: str | None = None
@@ -428,11 +446,16 @@ class AgentLoop:
         max_tokens, max_tool_calls, max_seconds = _budget_limits()
         started = time.monotonic()
         tool_calls_used = 0
+        pagination_counts: dict[str, int] = {}
         # 记住最近一次探测生成的拼图。它只存在于工具结果里（给模型的是数字、
         # 给人看的是拼图），而确认卡片必须把它带出去——「让人扫一眼拼图判断
         # 提示词对不对」正是这套设计里模型看不见图时的补偿机制。
         probe_sheet: str | None = None
         probe_stats: dict[str, Any] | None = None
+        # 最终回复是否已经作为 assistant 消息落库。正常无工具回复会先落库；
+        # 预算/失败/中断产生的收尾文案必须在循环结束后补写，否则前端刷新
+        # 会话时只能看到一串工具结果，看不到 Agent 的反馈。
+        final_reply_persisted = False
 
         for round_index in range(MAX_TOOL_ROUNDS):
             if cancel.is_set():
@@ -442,6 +465,27 @@ class AgentLoop:
                 out.stop_reason = "seconds"
                 out.reply = _budget_reply("墙钟时间")
                 break
+            # 只在上下文窗口不足时压缩；未接近窗口上限时原样发送。
+            fitted, compact_info = fit_context(
+                messages, tools, provider, cfg=get_config(),
+            )
+            if compact_info is not None:
+                if compact_info["after_tokens"] < compact_info["before_tokens"]:
+                    logger.info(
+                        "上下文窗口不足，已压缩 session=%s tokens=%s→%s "
+                        "(window=%s trigger=%s target=%s tools=%s→%s "
+                        "truncated_tools=%s dropped_turns=%s)",
+                        self.session_id,
+                        compact_info["before_tokens"],
+                        compact_info["after_tokens"],
+                        compact_info["window_tokens"],
+                        compact_info["trigger_tokens"],
+                        compact_info["target_tokens"],
+                        compact_info["compacted_tools"],
+                        compact_info["truncated_tools"],
+                        compact_info["dropped_turns"],
+                    )
+                messages = fitted
             self._emit("assistant_start", {"round": round_index})
             try:
                 if self.on_event is not None and hasattr(provider, "chat_stream"):
@@ -484,6 +528,7 @@ class AgentLoop:
 
             if not resp.has_tool_calls:
                 out.reply = resp.content
+                final_reply_persisted = bool(resp.content)
                 break
 
             # 模型已经给出最终回复时不受 token 预算影响；只有还要继续调工具才拦截，
@@ -522,6 +567,28 @@ class AgentLoop:
                     out.reply = _budget_reply("墙钟时间")
                     budget_stopped = True
                     break
+                if tc.name in _PAGINATION_TOOLS:
+                    sig = _pagination_signature(tc.name, tc.arguments)
+                    used = pagination_counts.get(sig, 0)
+                    if used >= MAX_PAGINATION_CALLS:
+                        _fill_unexecuted(
+                            self.session_id, messages, resp.tool_calls, executed,
+                            "同一查询翻页次数过多，该工具未执行；"
+                            "重标部分图片请直接用 create_task 的 offset/tail/limit",
+                        )
+                        out.stop_reason = "tool_loop"
+                        out.reply = (
+                            "同一查询连续翻页多次，已停止本轮操作以避免空转和预算耗尽。"
+                            "如果要处理部分图片（例如后一半、最后 N 张），"
+                            "请直接说明范围，我会用 offset/tail 创建任务。"
+                        )
+                        logger.info(
+                            "工具翻页循环保护触发 session=%s tool=%s used=%s sig=%s",
+                            self.session_id, tc.name, used, sig,
+                        )
+                        budget_stopped = True
+                        break
+                    pagination_counts[sig] = used + 1
                 self._emit("tool_start", {"tool": tc.name})
                 result = registry.execute(tc.name, tc.arguments)
                 tool_calls_used += 1
@@ -613,6 +680,10 @@ class AgentLoop:
 
         if not out.reply:
             out.reply = out.error or "（没有产生回复）"
+        if not out.paused and out.reply and not final_reply_persisted:
+            repo.append_message(
+                self.session_id, "assistant", content=out.reply,
+            )
         repo.update_session(self.session_id, state=(
             "awaiting_confirm" if out.paused else "active"
         ))
@@ -738,11 +809,15 @@ class AgentLoop:
             run = res.get("run") or {}
             return {
                 "ok": True,
+                "confirmed": True,
                 "created": True,
                 "run_id": run.get("id"),
                 "state": run.get("state"),
-                "note": ("项目多类模型训练任务已提交，runner 会异步执行。"
-                         "用 get_training_status 查看进度与各类闸门结果；"
+                "note": ("用户已在确认卡片上点击确认，项目多类模型训练任务已提交入队，"
+                         "runner 会异步执行。created=true 表示已经创建成功；"
+                         "直接告诉用户训练已提交及当前状态，不要再声称“需要确认后才会入队”"
+                         "或让用户再次确认。进度也可在工作台训练进度面板查看；"
+                         "需要细节时用 get_training_status 查看各类闸门结果。"
                          "训练不会自动重跑已有标注。"),
             }
         run = res.get("run") or {}
@@ -780,10 +855,11 @@ class AgentLoop:
             label = model_id
         return {
             "ok": True,
+            "confirmed": True,
             "model_id": model_id,
             "model_label": label,
             "classes": result.get("classes") or [],
-            "note": (f"已为项目切换模型：{label}（{model_id}）。"
+            "note": (f"用户已确认；已为项目切换模型：{label}（{model_id}）。"
                      f"绑定类别：{'、'.join(result.get('classes') or []) or '—'}。"
                      "后续新建/补跑任务会使用当前绑定模型。"),
         }
@@ -806,9 +882,10 @@ class AgentLoop:
             return {"ok": False, "error": f"回滚基座失败：{exc}"}
         return {
             "ok": True,
+            "confirmed": True,
             "model_id": mr.BASE_MODEL_ID,
             "classes": result.get("classes") or [],
-            "note": "项目已回滚到 SAM3 基座模型（所有类别）。",
+            "note": "用户已确认；项目已回滚到 SAM3 基座模型（所有类别）。",
         }
 
     def _resolve_set_model_automation(self, approved: bool,
@@ -855,9 +932,10 @@ class AgentLoop:
         }
         return {
             "ok": True,
+            "confirmed": True,
             "applied": applied,
             "settings": settings,
-            "note": "模型自动化设置已更新。",
+            "note": "用户已确认；模型自动化设置已更新。",
         }
 
     # ------------------------------------------------------------------ #
@@ -1128,7 +1206,7 @@ def _interrupted_tool_result(name: str) -> dict[str, Any]:
     hints = {
         "create_task": "建任务必须先经用户确认；先查询任务列表，再决定是否重新生成确认卡片。",
         "delete_annotations": "删除必须先经用户确认；先查询这些标注是否还在。",
-        "export_dataset": "导出可能已经写入同一个目录；先查看导出记录，确认后再重跑。",
+        "export_dataset": "导出属于对外数据交互，Agent 不直接导出；请让用户在导出页点击按钮执行。",
         "probe_prompt": "探测结果没有记录，需要时重新探测。",
         "compare_tiling": "对照探测结果没有记录，需要时重新执行。",
     }

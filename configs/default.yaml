@@ -37,12 +37,13 @@ paths:
   torch_home: /media/ddc/新加卷/hys/ljf/Annotate_ag/data/.cache/torch
 
 # 模型记忆（阶段 1）：不可变模型注册表 + 项目/类别绑定 + 基座/delta 切换。
-# 默认启用但自动路由/自动训练/自动回滚全部关闭，项目默认只绑定基座。
+# 默认启用；自动训练开启（已确认数据达到门槛后自动入队，仍受冷却/配额/去重约束），
+# 自动路由/自动回滚默认关闭（可由 Agent 通过 set_model_automation 调整）。
 model_memory:
   enabled: true
   registry_root: /home/ddc/models/annotate_ag
   auto_route: false
-  auto_train: false
+  auto_train: true
   auto_rollback: false
   # 兼容性检查允许的 delta 分辨率
   resolution: 1008
@@ -56,7 +57,7 @@ model_memory:
     semantic_top1_min: 0.5
     probe_gain_min: 0.02
     probe_drop_max: 0.01
-  # 阶段 4：单类自动训练 + 共享模型池（auto_train 默认仍关闭，手动触发可用）
+  # 阶段 4：项目级多类自动训练 + 共享模型池（auto_train 开启；手动触发仍可用）
   training:
     enabled: true
     min_images: 100
@@ -233,9 +234,18 @@ agent:
 
   # 单轮会话预算（按一条用户消息到 Agent 回复结束计）。0=不限制。
   # 超限时会干净停止：未执行的工具调用也会补齐成结构化错误，历史保持合法。
-  max_tokens: 120000      # 本轮累计 prompt+completion token
+  max_tokens: 300000      # 本轮累计 prompt+completion token
   max_tool_calls: 40      # 本轮累计工具调用次数
   max_seconds: 900        # 本轮墙钟时间（秒）
+
+  # 上下文窗口保护：平时不裁剪；只有估算输入接近模型窗口、剩余空间不足以
+  # 支持本轮继续工作时才压缩（旧工具结果→占位符、截断超长结果、丢弃旧轮次）。
+  context:
+    compact_ratio: 0.85          # 输入估算超过 窗口×比例-输出预留 才触发
+    output_reserve_tokens: 4096  # 为单次模型输出预留的 token
+    keep_recent_tool_results: 2  # 最近 N 条工具结果优先保留原文
+    tool_result_max_chars: 4000  # 压缩时仍超长的单条工具结果截断上限
+    window_tokens: 0             # provider 未配置 context_window_tokens 时的兜底，0=关闭
 
   # 工具调用的 HTTP 超时与整体 deadline。长任务（probe/export/VLM）在步骤
   # 之间检查 deadline，不杀线程；单次请求另受 connect/read 超时约束。

@@ -414,7 +414,21 @@ def manifest_classes(manifest: dict[str, Any]) -> list[dict[str, str]]:
     return out
 
 
-def precompute_train_records(work: Path, manifest: dict[str, Any], model, device: str, limit: int | None = None):
+def _report_progress(args, payload: dict[str, Any]) -> None:
+    callback = getattr(args, "progress_callback", None)
+    if callback is None:
+        return
+    try:
+        callback(payload)
+    except Exception as exc:  # noqa: BLE001
+        # 进度回写失败不能中断训练
+        print(f"[progress] callback failed: {exc}", flush=True)
+
+
+def precompute_train_records(
+    work: Path, manifest: dict[str, Any], model, device: str,
+    limit: int | None = None, progress=None,
+):
     torch = torch_modules()
     from sam3.model.geometry_encoders import Prompt  # noqa: F401
     from sam3.model.utils.misc import copy_data_to_device
@@ -469,6 +483,8 @@ def precompute_train_records(work: Path, manifest: dict[str, Any], model, device
         target = model.back_convert(find_target)
         text_out_i = encode_texts(b.find_text_batch)
         records.append((find_input, find_target, target, feat, text_out_i))
+        if progress is not None and ((i + 1) % 10 == 0 or i + 1 == n):
+            progress({"phase": "precompute", "done": i + 1, "total": n})
         if (i + 1) % 50 == 0 or i + 1 == n:
             print(
                 f"[precompute] {i + 1}/{n}  {time.time() - t0:.1f}s",
@@ -807,7 +823,8 @@ def train(args, work: Path) -> None:
 
     torch.cuda.reset_peak_memory_stats()
     records, text_cache, precompute_s = precompute_train_records(
-        work, manifest, model, device, limit=args.limit_train
+        work, manifest, model, device, limit=args.limit_train,
+        progress=getattr(args, "progress_callback", None),
     )
     peak_precompute_gb = torch.cuda.max_memory_allocated() / 1e9
     print(
@@ -945,6 +962,11 @@ def train(args, work: Path) -> None:
     rng = random.Random(SEED)
     global_step = 0
     n = len(records)
+    total_steps = max(1, n * args.epochs)
+    _report_progress(args, {
+        "phase": "training", "step": 0, "total": total_steps,
+        "epoch": 0, "epochs": args.epochs,
+    })
     for epoch in range(args.epochs):
         epoch_t0 = time.time()
         order = list(range(n))
@@ -1011,6 +1033,11 @@ def train(args, work: Path) -> None:
             global_step += 1
             loss_sum += float(loss.detach())
             loss_count += 1
+            if (i + 1) % 10 == 0 or i + 1 == n:
+                _report_progress(args, {
+                    "phase": "training", "step": global_step,
+                    "total": total_steps, "epoch": epoch, "epochs": args.epochs,
+                })
             if i < 5 or (i + 1) % 50 == 0 or i + 1 == n:
                 torch.cuda.synchronize()
                 step_times.append(time.time() - tstep)
@@ -1022,6 +1049,10 @@ def train(args, work: Path) -> None:
         torch.cuda.synchronize()
         train_epoch_s = time.time() - epoch_t0
         mean_loss = loss_sum / max(loss_count, 1)
+        _report_progress(args, {
+            "phase": "validating", "step": global_step,
+            "total": total_steps, "epoch": epoch, "epochs": args.epochs,
+        })
         val_m = measure_val()
         # 取 val AP50 最高；同时记录 0.35 F1 便于观察
         ap50 = float(val_m["ap50"])

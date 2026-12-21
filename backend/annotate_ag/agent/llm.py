@@ -256,6 +256,8 @@ class OpenAICompatProvider(LLMProvider):
         self.model = str(cfg.get("model", ""))
         self.reasoning_model = str(cfg.get("reasoning_model", "") or self.model)
         self.max_tokens = int(cfg.get("max_tokens", 4096))
+        # 模型上下文窗口（token）。0=未配置，此时 AgentLoop 的上下文保护关闭。
+        self.context_window_tokens = int(cfg.get("context_window_tokens", 0) or 0)
         self.temperature = float(cfg.get("temperature", 0.2))
         self.timeout = float(cfg.get("timeout", 120))
         self.max_retries = int(cfg.get("max_retries", 2))
@@ -580,6 +582,7 @@ class OpenAICompatProvider(LLMProvider):
             "configured": bool(self.base_url and self.model),
             "supports_json_mode": self.supports_json_mode,
             "extra_body": bool(self.extra_body),
+            "context_window_tokens": self.context_window_tokens,
             "history_max_chars": self.history_max_chars,
         }
 

@@ -31,6 +31,8 @@ llm:
       temperature: 0.2
       timeout: 120
       max_retries: 2
+      # 上下文窗口（token）：AgentLoop 只在估算输入接近该窗口时才压缩历史。
+      context_window_tokens: 64000
       # DeepSeek 有自动上下文缓存：稳定前缀（系统提示词 + 工具定义）必须放在最前面，
       # 且其中不能出现时间戳 / UUID / 未排序 JSON，否则缓存全部失效。
       context_cache: true
@@ -54,10 +56,10 @@ llm:
       context_cache: false
       # 本地服务不支持 response_format 时设为 false
       supports_json_mode: ${LOCAL_LLM_JSON_MODE:-true}
-      # 本地上下文有限：系统提示词 + 25 个工具定义约 12k tokens。
-      # 历史只保留最近 32k 字符，单条工具结果最多 3k 字符；更早的内容
-      # 由滚动摘要（agent.history）和 Mem0 提供。0 表示不限制。
-      history_max_chars: 32000
+      # 上下文窗口：由 AgentLoop 在每次模型调用前估算，只有窗口不足时才
+      # 压缩/裁剪；旧的静态 history_max_chars 裁剪关闭，避免窗口充足也裁历史。
+      context_window_tokens: 65536
+      history_max_chars: 0
       tool_result_max_chars: 3000
       # 服务端特有字段。Qwen3.5 默认先输出 Thinking 过程（实测 32 token 的
       # 简单回复全是思考、拿不到正文），Agent 规划不需要，默认关掉。
@@ -79,7 +81,8 @@ llm:
       max_retries: 1
       context_cache: false
       supports_json_mode: ${LOCAL_QWEN_JSON_MODE:-true}
-      history_max_chars: 32000
+      context_window_tokens: 65536
+      history_max_chars: 0
       tool_result_max_chars: 3000
       extra_body:
         chat_template_kwargs:

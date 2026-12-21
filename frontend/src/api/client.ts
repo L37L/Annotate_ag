@@ -25,6 +25,7 @@ import type {
   TaskImagesResponse,
   TaskSummary,
   TrainingHint,
+  TrainingRun,
 } from './types'
 
 /**
@@ -256,6 +257,8 @@ export const api = {
   getModelDisplay: (id: string) => request<{ project_id: string; models: { model_id: string; label: string; source_label: string; classes?: string[] }[] }>(`/api/projects/${id}/model-display`),
   getModelState: (id: string) => request<any>(`/api/projects/${id}/model-state`),
   getTrainingHint: (id: string) => request<TrainingHint>(`/api/projects/${id}/training-hint`),
+  listTrainingRuns: (id: string, limit = 8) =>
+    request<{ runs: TrainingRun[] }>(`/api/projects/${id}/training-runs?limit=${limit}`),
 
   createProject: (body: {
     name: string

@@ -121,9 +121,123 @@ def auto_train_allowed(project_id: str, cfg=None) -> bool:
 # 运行记录与队列
 # --------------------------------------------------------------------------- #
 
+_RUN_JSON_FIELDS = ("config_json", "metrics_json", "classes_json", "progress_json")
+_EPOCH_STEP_RE = re.compile(r"\[epoch (\d+) (\d+)/(\d+)\]")
+_EPOCH_DONE_RE = re.compile(r"\[epoch (\d+) done\]")
+_PRECOMPUTE_RE = re.compile(r"\[precompute\] (\d+)/(\d+)")
+_TRAIN_START_RE = re.compile(r"开始训练任务 (\d+)")
+
+
+def _synthetic_progress(run: dict[str, Any]) -> dict[str, Any]:
+    """终态任务没有 progress_json 时（旧 runner）补齐一个可展示的进度。"""
+    state = str(run.get("state") or "")
+    if state == "done":
+        gate = (run.get("metrics_json") or {}).get("gate") or {}
+        passed = gate.get("passed_classes") or []
+        classes = run.get("classes_json") or []
+        message = "训练完成"
+        if classes:
+            message += f" · 通过 {len(passed)}/{len(classes)} 类"
+        return {
+            "phase": "done", "percent": 100.0, "message": message,
+            "source": "state",
+        }
+    if state == "failed":
+        return {
+            "phase": "failed", "percent": 0.0,
+            "message": run.get("error") or "训练失败",
+            "source": "state",
+        }
+    return {}
+
+
+def _parse_runner_log_progress(run: dict[str, Any]) -> dict[str, Any]:
+    """仅用于旧 runner（没有写 progress_json）的在途任务：从 runner 日志解析进度。"""
+    if str(run.get("state") or "") != "running":
+        return {}
+    try:
+        from ..config import get_config
+
+        log_path = Path(get_config().data_root) / "logs" / "training_runner.log"
+        if not log_path.exists():
+            return {}
+        with log_path.open("rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 65536))
+            text = fh.read().decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return {}
+    run_id = int(run.get("id") or 0)
+    starts = [(m.start(), int(m.group(1))) for m in _TRAIN_START_RE.finditer(text)]
+    if starts:
+        if starts[-1][1] != run_id:
+            return {}
+        text = text[starts[-1][0]:]
+    config = run.get("config_json") or {}
+    epochs = max(1, int(config.get("epochs") or 1))
+    counts = config.get("selection_counts") or config.get("counts") or {}
+    log_train_n = int(counts.get("train") or 0)
+
+    candidates: list[tuple[int, str, re.Match[str]]] = []
+    for m in _PRECOMPUTE_RE.finditer(text):
+        candidates.append((m.start(), "precompute", m))
+    for m in _EPOCH_STEP_RE.finditer(text):
+        candidates.append((m.start(), "step", m))
+    for m in _EPOCH_DONE_RE.finditer(text):
+        candidates.append((m.start(), "epoch_done", m))
+    if not candidates:
+        return {}
+    _, kind, match = max(candidates, key=lambda item: item[0])
+    if kind == "precompute":
+        done, total = int(match.group(1)), max(1, int(match.group(2)))
+        pct = 5.0 + 15.0 * min(1.0, done / total)
+        return {
+            "phase": "precompute", "percent": round(pct, 1),
+            "precompute_done": done, "precompute_total": total,
+            "message": f"特征预计算 {done}/{total}",
+            "source": "runner_log", "updated_at": time.time(),
+        }
+    if kind == "epoch_done":
+        epoch = int(match.group(1))
+        n = max(1, log_train_n)
+        total_steps = max(1, n * epochs)
+        step = min(total_steps, (epoch + 1) * n)
+        pct = 20.0 + 72.0 * min(1.0, step / total_steps)
+        return {
+            "phase": "training", "percent": round(pct, 1),
+            "step": step, "total_steps": total_steps,
+            "epoch": min(epoch + 1, epochs), "epochs": epochs,
+            "message": f"第 {min(epoch + 1, epochs)}/{epochs} 轮已完成",
+            "source": "runner_log", "updated_at": time.time(),
+        }
+    epoch, done, n = int(match.group(1)), int(match.group(2)), max(1, int(match.group(3)))
+    total_steps = max(1, n * epochs)
+    step = min(total_steps, epoch * n + done)
+    pct = 20.0 + 72.0 * min(1.0, step / total_steps)
+    return {
+        "phase": "training", "percent": round(pct, 1),
+        "step": step, "total_steps": total_steps,
+        "epoch": min(epoch + 1, epochs), "epochs": epochs,
+        "message": (f"训练 第 {min(epoch + 1, epochs)}/{epochs} 轮 · "
+                    f"{step}/{total_steps} 步"),
+        "source": "runner_log", "updated_at": time.time(),
+    }
+
+
+def _normalize_run(run: dict[str, Any] | None) -> dict[str, Any] | None:
+    if run is None:
+        return None
+    progress = run.get("progress_json")
+    if not isinstance(progress, dict) or not progress:
+        progress = _parse_runner_log_progress(run) or _synthetic_progress(run)
+    run["progress"] = progress
+    return run
+
+
 def get_run(run_id: int) -> dict[str, Any] | None:
     row = db.query_one("SELECT * FROM training_run WHERE id=?", (run_id,))
-    return db.row_to_dict(row, json_fields=["config_json", "metrics_json", "classes_json"])
+    return _normalize_run(db.row_to_dict(row, json_fields=_RUN_JSON_FIELDS))
 
 
 def list_runs(project_id: str, limit: int = 20) -> list[dict[str, Any]]:
@@ -131,7 +245,10 @@ def list_runs(project_id: str, limit: int = 20) -> list[dict[str, Any]]:
         "SELECT * FROM training_run WHERE project_id=? ORDER BY id DESC LIMIT ?",
         (project_id, limit),
     )
-    return db.rows_to_dicts(rows, json_fields=["config_json", "metrics_json", "classes_json"])
+    return [r for r in (
+        _normalize_run(row)
+        for row in db.rows_to_dicts(rows, json_fields=_RUN_JSON_FIELDS)
+    ) if r is not None]
 
 
 def latest_run(project_id: str, class_name: str | None = None) -> dict[str, Any] | None:
@@ -139,7 +256,7 @@ def latest_run(project_id: str, class_name: str | None = None) -> dict[str, Any]
         "SELECT * FROM training_run WHERE project_id=? ORDER BY id DESC LIMIT 1",
         (project_id,),
     )
-    return db.row_to_dict(row, json_fields=["config_json", "metrics_json", "classes_json"])
+    return _normalize_run(db.row_to_dict(row, json_fields=_RUN_JSON_FIELDS))
 
 
 def _active_run(project_id: str, class_name: str | None = None) -> dict[str, Any] | None:
@@ -148,7 +265,7 @@ def _active_run(project_id: str, class_name: str | None = None) -> dict[str, Any
         "AND state IN ('queued','running') ORDER BY id LIMIT 1",
         (project_id,),
     )
-    return db.row_to_dict(row, json_fields=["config_json", "metrics_json", "classes_json"])
+    return _normalize_run(db.row_to_dict(row, json_fields=_RUN_JSON_FIELDS))
 
 
 def _daily_usage(now: float | None = None) -> tuple[int, float]:
@@ -489,7 +606,22 @@ def evaluate_candidate_gate(
 # 执行（仅 runner 调用）
 # --------------------------------------------------------------------------- #
 
-def _default_trainer(work: Path, prompt: str, config: dict[str, Any]) -> Path:
+def _write_run_progress(run_id: int, payload: dict[str, Any]) -> None:
+    try:
+        db.execute(
+            "UPDATE training_run SET progress_json=? WHERE id=?",
+            (json.dumps(payload, ensure_ascii=False), run_id),
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("写入训练进度失败 run=%s", run_id, exc_info=True)
+
+
+def _default_trainer(
+    work: Path,
+    prompt: str,
+    config: dict[str, Any],
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> Path:
     """在 drop 环境里直接调用 exp_sam3_llvip_finetune.train()（多类）。"""
     import importlib.util
     import argparse
@@ -510,6 +642,7 @@ def _default_trainer(work: Path, prompt: str, config: dict[str, Any]) -> Path:
         cooldown=int(config.get("cooldown_steps", 20)),
         timescale=int(config.get("timescale", 20)),
         limit_train=None, val_limit=None,
+        progress_callback=progress,
     )
     exp.train(args, work)
     best = work / "checkpoints" / "best.pt"
@@ -540,9 +673,14 @@ def process_run(
             "UPDATE training_run SET state='running', started_at=? WHERE id=? AND state='queued'",
             (db.now(), run_id),
         )
+    _write_run_progress(run_id, {
+        "phase": "preparing", "percent": 1.0,
+        "message": "准备训练数据", "updated_at": time.time(),
+    })
     project_id = row["project_id"]
     work = Path(settings["work_root"]) / f"run-{run_id}"
     started = time.time()
+    progress_state: dict[str, Any] = {"last_at": 0.0, "last": {}}
     try:
         if work.exists():
             shutil.rmtree(work)
@@ -577,7 +715,67 @@ def process_run(
                          "classes": classes, "prompt_map": prompt_map},
                         ensure_ascii=False), run_id),
         )
-        best = (trainer or _default_trainer)(work, first_prompt, train_cfg)
+
+        def report_progress(info: dict[str, Any], *, force: bool = False) -> None:
+            now = time.time()
+            if not force and now - float(progress_state["last_at"] or 0.0) < 1.5:
+                return
+            phase = str(info.get("phase") or "")
+            out: dict[str, Any] = {"phase": phase}
+            if phase == "precompute":
+                done = max(0, int(info.get("done") or 0))
+                total = max(1, int(info.get("total") or 1))
+                out.update({
+                    "precompute_done": done, "precompute_total": total,
+                    "percent": round(5.0 + 15.0 * min(1.0, done / total), 1),
+                    "message": f"特征预计算 {done}/{total}",
+                })
+            elif phase in ("training", "validating"):
+                step = max(0, int(info.get("step") or 0))
+                total = max(1, int(info.get("total") or total_steps))
+                epoch = max(0, int(info.get("epoch") or 0))
+                epoch_show = min(epoch + 1, epochs)
+                pct = 20.0 + 72.0 * min(1.0, step / total)
+                if phase == "validating":
+                    msg = f"验证评估 第 {epoch_show}/{epochs} 轮"
+                else:
+                    msg = f"训练 第 {epoch_show}/{epochs} 轮 · {step}/{total} 步"
+                out.update({
+                    "step": step, "total_steps": total,
+                    "epoch": epoch_show, "epochs": epochs,
+                    "percent": round(pct, 1), "message": msg,
+                })
+                if info.get("val_ap50") is not None:
+                    out["val_ap50"] = info.get("val_ap50")
+            else:
+                fallback_pct = float(
+                    info.get("percent")
+                    or (progress_state["last"] or {}).get("percent")
+                    or 0.0
+                )
+                out.update({
+                    "percent": round(max(0.0, min(100.0, fallback_pct)), 1),
+                    "message": str(info.get("message") or ""),
+                })
+            out["updated_at"] = now
+            progress_state["last_at"] = now
+            progress_state["last"] = out
+            _write_run_progress(run_id, out)
+
+        report_progress({
+            "phase": "preparing", "percent": 5.0,
+            "message": (f"数据已准备：train {manifest['counts'].get('train', 0)} / "
+                        f"val {manifest['counts'].get('val', 0)} / "
+                        f"gate {manifest['counts'].get('gate', 0)} 张"),
+        }, force=True)
+        if trainer is None:
+            best = _default_trainer(work, first_prompt, train_cfg, progress=report_progress)
+        else:
+            best = trainer(work, first_prompt, train_cfg)
+        report_progress({
+            "phase": "finalizing", "percent": 93.0,
+            "message": "注册模型并评估闸门",
+        }, force=True)
         best = Path(best)
         if not best.exists():
             raise RuntimeError(f"trainer 未产出 checkpoint: {best}")
@@ -612,6 +810,10 @@ def process_run(
         if model_id == mr.BASE_MODEL_ID or (root / "models" / model_id).exists():
             raise RuntimeError(f"模型已存在或非法: {model_id}")
         mr.import_delta(root, model_id, best, delta_fields)
+        report_progress({
+            "phase": "evaluating", "percent": 95.0,
+            "message": "评估各类别闸门",
+        }, force=True)
 
         gate = evaluate_candidate_gate(project_id, manifest, model_id, cfg=cfg)
         passed_classes = list(gate.get("passed_classes") or [])
@@ -634,6 +836,10 @@ def process_run(
         })
         mr.sync_artifact(upd)
         db.execute("UPDATE training_run SET model_id=? WHERE id=?", (model_id, run_id))
+        report_progress({
+            "phase": "binding", "percent": 98.0,
+            "message": "写入各类别绑定结果",
+        }, force=True)
 
         eval_ids: dict[str, int] = {}
         gate_rel_paths = manifest.get("splits", {}).get("gate", [])
@@ -694,17 +900,33 @@ def process_run(
             "accepted_auto_annotations": manifest["accepted_auto_annotations"],
             "duration_s": round(time.time() - started, 2),
         }
+        done_progress = {
+            "phase": "done", "percent": 100.0,
+            "message": (f"训练完成 · 通过 {len(passed_classes)}/{len(classes)} 类"),
+            "updated_at": time.time(),
+        }
         db.execute(
             "UPDATE training_run SET state='done', gate_passed=?, metrics_json=?, "
-            "finished_at=? WHERE id=?",
+            "progress_json=?, finished_at=? WHERE id=?",
             (int(bool(passed_classes)), json.dumps(metrics, ensure_ascii=False),
-             db.now(), run_id),
+             json.dumps(done_progress, ensure_ascii=False), db.now(), run_id),
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("训练任务失败 run=%s", run_id)
+        last_progress = progress_state["last"] if isinstance(
+            progress_state.get("last"), dict) else {}
+        failed_progress = {
+            "phase": "failed",
+            "percent": float(last_progress.get("percent") or 0.0),
+            "message": str(exc)[:200],
+            "error": str(exc),
+            "updated_at": time.time(),
+        }
         db.execute(
-            "UPDATE training_run SET state='failed', error=?, finished_at=? WHERE id=?",
-            (str(exc), db.now(), run_id),
+            "UPDATE training_run SET state='failed', error=?, progress_json=?, "
+            "finished_at=? WHERE id=?",
+            (str(exc), json.dumps(failed_progress, ensure_ascii=False),
+             db.now(), run_id),
         )
     return get_run(run_id) or {}
 

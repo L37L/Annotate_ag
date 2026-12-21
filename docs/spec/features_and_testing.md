@@ -1,6 +1,6 @@
 # Annotate_ag 功能与测试文档
 
-> 版本：0.2.17（2026-12-15）
+> 版本：0.2.21（2026-12-21）
 > 本文同时回答两个问题：**现在有什么功能**、**怎么验证它没坏**。
 
 ---
@@ -149,6 +149,21 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
   未给时用该类自己的 probe 建议（不再取所有类最小值）；`method.confidence`
   仍写各类最小值，仅用于兼容旧 worker/旧复核。计划卡片每行可编辑，留空表示
   继承任务级值；逐类 probe 校准写入 `classes[].review`。
+- 按范围选图：`create_task` 支持 `offset` / `tail` / `limit`（项目图片按 id 升序）；
+  「后一半」「最后 N 张」「第 X~Y 张」直接生成计划卡片，卡片展示选取方式并保留
+  `offset`/`tail`/`image_ids`，无需枚举图片 id。`list_annotations` 只用于复查标注，
+  提示词与工具说明禁止用它翻页枚举图片；`AgentLoop` 对同一查询（忽略 offset/limit）
+  的 `list_annotations` / `list_zero_detection_images` 最多执行 3 次，超过以
+  `tool_loop` 停止并补齐未执行 tool_call，防止翻页空转耗尽单轮 token 预算。
+- 数据边界（外部手动、内部 Agent）：跨系统边界的数据交互（导入图片/标签/数据集、导出、
+  读写项目根目录外文件、引入外部模型文件）必须由用户在界面显式点击按钮操作，Agent
+  只提供说明与参数建议；项目内已有图片/标注/复核/任务/模型绑定/训练记录由 Agent
+  工具查询与操作，其中建任务、删标注、训练、模型切换/回滚、自动化设置等有副作用
+  动作仍需确认卡片。Agent 路径类工具（`folder_stats`/`list_images_sample`/
+  `read_annotation_file`/`probe_prompt`/`create_task`/视觉工具 `image_path`）仅允许
+  访问当前项目 `root_dir` 和已登记来源目录；`probe_prompt`/`create_task` 无显式
+  source 时默认使用项目根目录；`export_dataset` 不写文件，只返回导出页入口与
+  参数建议（`exported=false`、`requires_manual_action=true`）。
 
 体验与回答：
 
@@ -316,7 +331,10 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_probe_tools.py` | probe threshold_scan、compare_tiling、recommend_params、create_task 附带 verification.review；协议强制（无 probe/无 compare_tiling 拒绝、缺省用推荐值、偏离给警告）；多类别计划（逐类 probe、重复类名拒绝、混合分块建议关闭、复核校准聚合、逐类 confidence/NMS 写入与任务级继承）；probe_variants 选优与 negatives |
 | `test_class_params.py` | `ClassSpec` 逐类参数回退 method；worker 主调用与同义词兜底都使用逐类值、timings 记录 class_params；`basic_signals_by_class` 单类等价、多类取最大分、逐类灰区/零检出校准 |
 | `test_class_rename.py` | 类别改名同步属性/旧名进 synonyms、重名拒绝、pending 任务 spec 同步、PATCH 跨项目 404、导出 class_names 覆盖 preview 与 classes.txt |
-| `test_agent_budget.py` | token / 工具调用数 / 墙钟预算触发后停止并给 stop_reason；未执行 tool_call 全部补齐；无 usage 不误触发 token 预算 |
+| `test_agent_budget.py` | token / 工具调用数 / 墙钟预算触发后停止并给 stop_reason；未执行 tool_call 全部补齐；收尾回复落库且正常最终回复不重复；无 usage 不误触发 token 预算；同一查询翻页超过 3 次触发 `tool_loop` 停止且历史闭合 |
+| `test_subset_selection.py` | `list_project_image_ids` 头/尾偏移与 limit、`resolve_image_ids` 的 offset/tail 选图、`TaskSpec.summary` 范围字段、`create_task` 工具 schema 暴露 offset/tail 且 `list_annotations` 说明禁止枚举图片 |
+| `test_data_boundary.py` | Agent 外部目录工具（folder_stats/list_images_sample/read_annotation_file）拒绝项目外路径、项目根允许；probe/create_task 拒绝外部 source；`_resolve_image_ref` 拒绝外部 image_path；无显式 source 默认项目根；export_dataset 不写文件只返回导出页人工入口 |
+| `test_context_guard.py` | 上下文窗口充足时原样发送（零拷贝/零裁剪）；超窗时旧工具结果占位并保持 tool_call 成对、最近工具结果保留、超长工具结果截断、按完整 user 轮次丢旧历史；AgentLoop 仅在窗口不足时压缩，数据库历史不被修改 |
 | `test_tool_deadline.py` | worker 不可达时 probe 返回结构化错误；工具整体 deadline 超时；导出 should_stop 在图片之间中断；VLM deadline 返回部分结果并标 stopped |
 | `test_memory_safety.py` | 模型失败回合不写长期记忆；Mem0 delete 校验 user_id，A 项目不能删 B 项目记忆 |
 | `test_tiling_postprocess.py` | 跨 tile seam 合并（相邻 tile 碎片合并、同 tile 不合并、无交集不合并）、`_remap` 记录 tile_box、annotate_image 端到端；多类别 tile cache_key 稳定、无 cache_key 时不缓存 |
@@ -329,7 +347,7 @@ probe 统计，不按类别写死阈值；`create_task` 自动把复核校准值
 | `test_agent_comparison.py` | Agent `list_imports` / `create_comparison` 计划、确认后真正建对比任务、类别颜色修复 |
 | `test_reliability.py` | 确认幂等键重放、stale running 回收（超时后可重新占坑、未过期仍 409）、pending 原子认领、job 最大尝试次数与手动重试归零、中断的 tool_call 自动补结果且不误伤等待确认的卡片 |
 | `test_session_summary.py` | `list_messages` 返回最近 N 条、摘要按 user 边界切窗、合并旧摘要、失败/空回复保留旧摘要、阈值与限频、同会话并发去重、摘要注入顺序、截止点后 tool_call 成对保留 |
-| `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、v3 会话补摘要字段、拒绝更高版本库 |
+| `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、v3 会话补摘要字段、v9 训练任务补 `progress_json`、拒绝更高版本库 |
 | `test_llm_provider.py` | 本地 provider 无 key 可用、云端强制 key、JSON 模式开关、tool_choice、extra_body、dict 工具参数、缓存用量解析、探测缓存、Mem0 跟随主 provider |
 
 ### 3.2 冒烟与端到端
@@ -627,6 +645,45 @@ model-display、Agent 模型工具 `get_model_state`/`get_training_status`/
 多类 runner 1 epoch → safetensors 注册 → 隔离 worker 真实按类 probe 闸门冒烟通过
 （3 类均无增益如实拒绝，不绑定）；前端模型栏只展示当前模型+来源、Agent 模型操作
 确认卡片与统一导入对话框通过 `tsc --noEmit` 和 `npm run build`。
+
+阶段 4 前端训练进度（2026-12-17 补充）：工作台新增 `TrainingProgress` 面板，
+与 `TaskProgress` 共用 `ProgressPanel` 行结构与进度条样式，轮询
+`GET /api/projects/{id}/training-runs` 显示 `queued`/`running` 训练的状态、
+阶段、轮次、步数与百分比；`training_run` schema v10 增加 `progress_json`，
+`exp_sam3_llvip_finetune.train()` 通过回调上报预计算/训练/验证进度，
+`process_run` 写入准备/评估/绑定/完成/失败阶段，旧 runner 任务从
+`training_runner.log` 解析兜底；Agent 模型确认卡片按钮及确认后措辞同步修正
+（工具结果 `confirmed=true`）。`tests/test_training.py` 增加进度落库与日志兜底断言，
+`tests/test_migration.py` 增加 v9→v10 `progress_json` 迁移测试；相关 36 项测试及
+前端 `tsc`/`build` 通过。
+
+上下文窗口保护（2026-12-18 补充）：新增 `agent/context.py`，`AgentLoop._run()` 在每次
+调用模型前估算 `system+tools+messages` token；只有超过
+`provider.context_window_tokens × agent.context.compact_ratio − output_reserve_tokens`
+时才压缩，未触发时原样返回。压缩顺序为旧工具结果占位符（保留 tool_call_id 和工具名）
+→ 截断超长工具结果 → 按完整 user 轮次丢弃最旧历史，始终保留 system、当前轮次和
+tool_call/tool_result 成对关系；`configs/llm.yaml` 配置 DeepSeek 64000、本地 65536，
+本地旧 `history_max_chars` 关闭。`tests/test_context_guard.py` 5 项覆盖不触发/占位/
+截断/丢旧轮次/AgentLoop 集成；与 agent 预算、流式、摘要、provider 相关 51 项测试通过；
+重启 API 后 `/api/agent/health` 返回 `context_window_tokens=64000`。
+
+按范围选图与翻页保护（2026-12-18 补充）：定位到「再重新标后一半图片」失败并非上下文保护
+未生效（单次 prompt 已在 53k 时压到 18k），而是 Agent 用 `list_annotations(limit=200)`
+反复翻页找图片 id，12 轮累计 prompt+completion 超过 300k 单轮预算。现新增
+`ImageSelection.offset/tail` 与 `repository.list_project_image_ids`，`create_task` 支持
+直接选「后一半/最后 N 张/区间」；提示词与工具说明禁止翻页枚举图片；`AgentLoop` 对同类
+翻页查询最多执行 3 次并以 `tool_loop` 干净停止；计划卡片保留/展示选取范围。
+`tests/test_subset_selection.py` 4 项、`tests/test_probe_tools.py` 的
+`test_create_task_carries_offset_tail_selection`、`tests/test_agent_budget.py` 的
+`test_pagination_loop_guard_stops_repeated_queries` 覆盖；前端 `tsc --noEmit` 通过。
+
+数据边界约束（2026-12-21 补充）：需求文档新增「外部手动、内部 Agent」产品约束。
+Agent 路径工具增加项目级根目录守卫（`root_dir` + 已登记来源），`probe_prompt`/
+`create_task` 缺省回落到项目根目录；`export_dataset` 改为只返回导出页入口与参数建议，
+不再直接写文件；系统提示词同步明确导入/导出/外部目录必须由用户点击按钮，内部有
+副作用操作仍走确认卡片。`tests/test_data_boundary.py` 5 项覆盖外部目录拒绝、外部
+source 拒绝、外部 image_path 拒绝、项目根默认 source、导出不落盘；冒烟脚本项目根
+改为被测目录。
 
 ---
 

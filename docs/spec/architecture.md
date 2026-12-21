@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.2.17（2026-12-15）
+> 版本：0.2.21（2026-12-21）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -309,6 +309,10 @@ API 启动 / 打开 Agent 面板 / 聚焦输入框
 用户消息 → POST /api/agent/sessions/{id}/messages
   → loop 组装系统提示词：系统提示词 → 项目上下文 → 会话摘要 → Mem0 记忆
   → 只加载 summary_upto_id 之后的最近原文（最旧 200 条不再重复发送）
+  → 每次调用模型前只做轻量 token 估算：未接近 provider.context_window_tokens
+    （窗口×compact_ratio−输出预留）时原样发送；达到阈值才压缩：
+    旧工具结果→占位符 → 超长工具结果截断 → 按完整 user 轮次丢最旧历史，
+    始终保留 system、当前任务和成对 tool_call/tool_result（不改数据库原文）
   → 当前 LLM provider（DeepSeek / 本地服务）选择工具
   → 顺序执行工具（folder_stats / probe_prompt / compare_tiling / recommend_params / ...）
        probe 的 threshold_scan 只做分数后过滤，不额外跑模型；
@@ -494,6 +498,20 @@ find_text_batch 缓存文本特征、val 按类评估取 macro AP50）；`model_
 判断是否达到可微调条件（无活动任务、未训练过同指纹），前端工作台模型栏和复核页
 轮询该接口，就绪时显示询问 Agent 发起微调的提示。
 
+模型训练进度与标注任务共用前端 `ProgressPanel`（`.task-panel` / `.task-row` /
+`.progress-bar` 等样式）：工作台 `TrainingProgress` 每 3 秒轮询
+`GET /api/projects/{id}/training-runs`，仅展示 `queued`/`running` 的记录，
+显示状态、进度条、轮次/步数与阶段文案（无百分比时用不定进度动画）；标注
+`TaskProgress` 也改为复用同一个 `ProgressPanel`。后端 schema v10 为
+`training_run` 增加 `progress_json`，`exp_sam3_llvip_finetune.train()` 通过
+`progress_callback` 回报特征预计算（5%~20%）、训练步数（20%~92%）、验证评估，
+`process_run` 再写入准备/注册闸门/绑定/完成/失败阶段与百分比（写入节流
+1.5s，失败不影响训练）；对没有 `progress_json` 的旧 runner 在途任务，从
+`data/logs/training_runner.log` 解析最新 `[precompute]` / `[epoch E i/n]` 行兜底。
+Agent 模型操作确认卡片（训练/选择/回滚/自动化）由前端直接渲染确认/取消/
+其他意见按钮；确认后的工具结果带 `confirmed=true`，系统提示要求模型确认后直接
+汇报已提交/已执行，不再要求二次确认。
+
 ---
 
 ---
@@ -544,7 +562,10 @@ find_text_batch 缓存文本特征、val 按类评估取 macro AP50）；`model_
 | Agent 回答用 Markdown | 长段数字/档位/类别结果需要标题、列表、表格和段落间距才能扫读；前端用 react-markdown + remark-gfm，禁止原始 HTML | 增加两个前端依赖，气泡样式要单独维护 |
 | 确认卡片始终有「其他」 | 固定选项来自 probe 档位，但用户常要改提示词、换类别或只跑部分图；自由输入不执行原动作，作为反馈回灌模型重新规划 | 需要前后端同时支持 answer 反馈字段 |
 | 模型按需加载 + VLM 后台预加载 | 纯文本问答不需要 SAM3；去掉 API 启动、面板挂载、输入框聚焦的预热，SAM3 第一次 probe 时由 worker 懒加载。VLM 由视觉服务启动后后台预加载（本地 SSD 权重优先），避免首次视觉工具/FUSE 冷读卡数分钟；空闲自动卸载，下次请求从本地盘重载 | 视觉服务启动占显存（空闲 600s 后卸载）；需要 API 侧提前加载 SAM3 时可手动 `POST /api/agent/warmup` 或设 `agent.warmup_on_startup: true` |
-| 滚动摘要 + 最近原文 + Mem0 | 长会话的旧工具 JSON 会挤爆本地 4B 上下文；后台按阈值压缩旧消息，最近消息保留原文，Mem0 存长期事实 | 摘要调用会占一次 LLM；更早的尾巴不在一轮里硬压，可能只留在 Mem0/数据库 |
+| 滚动摘要 + 最近原文 + Mem0 | 长会话的旧工具 JSON 会挤爆本地 4B 上下文；后台按阈值压缩旧消息，最近消息保留原文，Mem0 存长期事实 | 摘要调用会占一次 LLM；跨轮旧历史由摘要覆盖 |
+| 上下文窗口保护按需触发 | 每次调用模型前只估算 system+tools+messages token，超过 `window×compact_ratio−output_reserve` 才压缩：旧工具结果占位→超长工具结果截断→按 user 边界丢旧轮次，保留 system/当前任务/tool 对；未触发时零拷贝不裁剪 | 估算基于字符启发式略保守；窗口不足时当前轮较早的工具结果也会被占位，需要时模型要重新调用工具 |
+| 按范围选图直接下推到任务服务 | 「后一半/最后 N 张/区间重标」不需要 Agent 枚举图片：`ImageSelection.offset/tail` + `limit` 由 `repository.list_project_image_ids` 在 SQL 中按 id 升序切片（tail 从末尾偏移），`create_task` 预览与建任务共用 `resolve_image_ids`；提示词与工具说明禁止用 `list_annotations` 翻页凑 image_ids；AgentLoop 对同条件翻页查询最多执行 3 次，超出以 `tool_loop` 干净停止 | 按 id 顺序而非文件名排序；同一查询 3 次限制只针对分页类只读工具，其他工具仍由单轮预算/轮次上限兜底 |
+| 数据边界：外部手动、内部 Agent | 跨系统边界的数据交互（导入图片/标签/数据集、导出、读写项目根外目录、引入外部模型文件）必须由用户在界面显式点击按钮完成。Agent 工具的项目级路径守卫只允许访问项目 `root_dir` 与已登记额外来源目录；`folder_stats`/`list_images_sample`/`read_annotation_file`/`image_path`/`probe_prompt`/`create_task` 的目录参数都在项目范围内校验，缺失 source 时回落到项目根目录；`export_dataset` 不再写文件，只返回导出页入口和参数建议（`exported=false`、`requires_manual_action=true`）。项目内已有数据仍由 Agent 工具查询/操作，内部有副作用动作保留确认卡片 | 项目外样本必须先由用户通过「导入数据」按钮入库；Agent 不能直接导出，只能引导用户到导出页操作；单测中不存在的合成项目跳过项目级守卫，仍受全局 allowed_roots 约束 |
 | 拼图复用画布视口语义 | 拼图很宽，固定「适应/原始大小」看不清框；复用 viewport 纯函数，Ctrl+滚轮缩放、滚轮平移、拖动 | SheetViewer 从 `<img>` 改为 transform 视口 |
 | 固定回归集 + 双模式 | 同一 2000 张清单上：第一次纯 SAM3 基线，之后每次走 Agent 计划确认；指标可跨改动比较（换清单时 manifest 指纹不一致，自动跳过回归判定） | Agent 非确定性；候选与基线差异是综合影响 |
 | 子目录任务的 rel_path 相对项目根 | `index_folder(rel_root=项目根)`，避免 Agent 预览/子目录任务把同一文件再插一行 | 多一个参数，但修复了重复图片行 |
@@ -579,7 +600,7 @@ find_text_batch 缓存文本特征、val 按类评估取 macro AP50）；`model_
 | SQLite 只读连接线程复用 | `db.connect(readonly=True)` 按线程+库路径复用连接；FUSE 上每次新连接+PRAGMA 约 8.5ms，复用后 SELECT 约 0.1ms；写连接仍短连接+显式事务 | 线程池每线程保留一个只读连接；库路径变化时自动关闭重建；写操作仍靠 WAL 可见性 |
 | 列表/复核 JSON gzip + 直接编码 | `gzip_json_response` 直接 `json.dumps`（失败才回退 `jsonable_encoder`），省约 5ms/次；500 张图片列表 243KB→16KB；`list_images`/`list_review` 走 `gzip_json_response`，其余大 JSON 由 `SelectiveGZipMiddleware` 压缩（只压 JSON，图片/文件/事件流直通） | 压缩消耗少量 CPU；客户端需支持 gzip（浏览器/fetch 自带） |
 | VLM 本地 SSD 权重 + 启动预加载 | `resolve_local_model_dir` 优先本地完整副本，否则回退配置路径；embedding 常开、VLM 启动后台线程预加载（`warmup_on_startup`），空闲卸载后按需从本地盘重载；抽查 verify 使用配置超时 300s | 本地副本需部署时同步（本机已放 `/home/ddc/models/`），未复制时自动回退 FUSE；预加载占一张空闲卡约 10GB 显存 |
-| 会话预算与工具 deadline 分层 | 会话层累计 token/工具数/墙钟，超限停止并补齐未执行 tool_call；工具层每次调用设置 `ToolContext.deadline`，probe/export/VLM 在图片/条目之间检查；单次 HTTP 另有 connect/read 超时 | 不杀线程（Python 线程无法安全终止）；单次 VLM/HTTP 由 client timeout 兜底；补历史保证下一次模型请求合法 |
+| 会话预算与工具 deadline 分层 | 会话层累计 token/工具数/墙钟，超限停止并补齐未执行 tool_call；预算/失败/中断产生的收尾回复作为 assistant 消息落库（正常最终回复不重复写），保证前端刷新会话仍能看到反馈；工具层每次调用设置 `ToolContext.deadline`，probe/export/VLM 在图片/条目之间检查；单次 HTTP 另有 connect/read 超时 | 不杀线程（Python 线程无法安全终止）；单次 VLM/HTTP 由 client timeout 兜底；补历史保证下一次模型请求合法 |
 | 记忆写入与删除都带边界 | 失败回合（`out.error` 非空/失败前缀）不写 Mem0；删除前 `get_all(user_id)` 校验 id 归属；`reset` 逐条删指定 user，不用 Mem0 全局 reset | `get_all` 有 1000 条上限；更老记忆会拒绝删除，可先提高上限或分页 |
 | 类别改名以 synonyms 兼容在跑任务 | `update_class` 改 `class_label.name`，把旧名追加进 `synonyms_json`，并同步 pending/running 任务的 `spec_json`；worker 旧 `class_name` 经 `find_or_create_class` 的同义词匹配回到同一行 | 已完成任务保留原 spec/历史；导出名覆盖只在 `ExportIn.class_names`，不回写项目 |
 

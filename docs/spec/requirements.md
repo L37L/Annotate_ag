@@ -1,6 +1,6 @@
 # Annotate_ag 需求文档
 
-> 版本：0.2.17（2026-12-15）
+> 版本：0.2.21（2026-12-21）
 > 一句话：用自然语言驱动 SAM3，完成图像检测/分割标注、复核与导出的视觉标注工作台。
 
 ---
@@ -147,7 +147,7 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 
 | 编号 | 需求 | 说明 |
 |---|---|---|
-| R49 | Agent 会话预算与工具时限 | 单轮会话累计 `prompt+completion` token、工具调用数、墙钟，分别受 `agent.max_tokens` / `max_tool_calls` / `max_seconds` 限制（0=不限）；超限后停止并返回明确原因 `stop_reason`，把当前回复里未执行的 tool_call 全部补成结构化错误，历史保持合法。每次工具调用另受 `agent.tool_deadline_seconds` 整体时限约束；probe/export/VLM 在步骤之间检查 deadline，不杀线程；HTTP 请求有显式 connect/read 超时，worker 不可达时返回结构化 `{ok:false,error}`；VLM 超时返回部分结果并标 `stopped=deadline` |
+| R49 | Agent 会话预算与工具时限 | 单轮会话累计 `prompt+completion` token、工具调用数、墙钟，分别受 `agent.max_tokens` / `max_tool_calls` / `max_seconds` 限制（0=不限）；超限后停止并返回明确原因 `stop_reason`，把当前回复里未执行的 tool_call 全部补成结构化错误，历史保持合法；收尾回复必须落库为 assistant 消息（正常最终回复不重复写），刷新会话仍可见。每次工具调用另受 `agent.tool_deadline_seconds` 整体时限约束；probe/export/VLM 在步骤之间检查 deadline，不杀线程；HTTP 请求有显式 connect/read 超时，worker 不可达时返回结构化 `{ok:false,error}`；VLM 超时返回部分结果并标 `stopped=deadline` |
 | R50 | 类别改名全项目同步、导出名可改 | `PATCH /api/projects/{project_id}/classes/{class_id}` 修改名称/英文名/颜色/同义词；同项目类别名唯一，旧名自动进入 `synonyms`，运行中 worker 的旧 `class_name` 仍归到同一类别；pending/running 任务的 `spec_json` 同步替换类别名。工作台图例双击可改名；导出 `ExportIn.class_names` 支持 class_id→输出名覆盖，只影响本次 `classes.txt`/`categories`/各类 writer，不改项目数据 |
 | R51 | 幂等 stale-running 回收 | `idempotency.begin()` 读到 `running` 且 `updated_at` 超过 `agent.confirm_stale_seconds`（默认 300s）时，在同一事务内删除并重新占坑；进程 kill -9/重启后同一确认卡片可在 5 分钟内恢复，正常 running 仍返回 409 |
 | R52 | 长期记忆的两个安全边界 | 模型调用失败（`out.error` 非空或失败前缀文案）的回合不写 Mem0；`delete_agent_memory` 删除前用当前项目的 `memory_user_id` 校验 `memory_id` 归属，A 项目不能删 B 项目记忆 |
@@ -181,6 +181,9 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 |---|---|---|
 | R61 | 前端图像与图库真实加速 | 新增 `GET /api/images/{id}/display`：按需生成并缓存 `data/display/<id>.webp`（默认 2560 长边、q82/method2；2048×1024 实测约 107KB vs 原图 2.3MB，源文件 mtime 更新时重建），画布/分栏/对比页/悬停与相邻图预取统一使用 `/display`；`/thumbnail` 与 `/display` 响应进 API 内存 LRU（32MB/64MB）+ ETag/304 + 一周浏览器缓存；`editorStore.loadImage` 并发请求 `annotations?masks=0` 与 `/masks`，元数据先渲染；复核页把队列项的 `width/height/thumb_path` 作为 hint 传给 `loadImage` 立即切底图与缩略图占位；图库页大小 300→500。后端：SQLite 只读连接按线程+库路径复用（FUSE 约 8.5ms/次连接→约 0.1ms/查询）；`gzip_json_response` 跳过 `jsonable_encoder` 直接序列化（保存不可序列化回退）；`list_images` 与 `list_review` 走 gzip JSON，其他大 JSON 由 `SelectiveGZipMiddleware` 压缩（只压 JSON，图片/文件/SSE 直通）；`list_images` 用状态计数求和省一次 count 查询；`annotations_fingerprint` 可复用已加载 annotations 免二次查询；缩略图预热批量默认 2000、按项目游标续跑，`/thumbnail` 与 `/display` 不再算前台 activity 阻塞预热；派生文件按路径锁串行并原子写入 |
 | R62 | VLM/embedding 加载不再被 FUSE 拖慢 | `config.resolve_local_model_dir` 优先使用 `vision.embedding.local_model` / `vision.vlm.local_model`（需含 `config.json` 与非空权重，否则回退 `vision.*.model`）；视觉服务启动完成 embedding 预加载后由后台线程预加载 VLM（`vision.vlm.warmup_on_startup` 默认 true），不阻塞 HTTP 服务就绪；`_ensure_vlm` 记录 `_VLM_LOADING/_VLM_LOAD_SECONDS`，`/health` 返回解析后的模型路径与加载状态；空闲卸载后再次请求从本地 SSD 重载；`VisionClient.verify` 接受 timeout，`review_task_vlm` 使用 `verify.vlm_review.timeout_seconds`（默认 300s） |
+| R63 | 模型训练进度面板与 Agent 模型确认卡片 | 工作台侧栏用与标注任务相同的进度面板样式展示排队/运行中的项目模型训练：`ProgressPanel` 复用 `.task-panel` / `.task-row` / `.progress-bar` / `.task-state`，`TaskProgress` 与 `TrainingProgress` 共同使用；`TrainingProgress` 轮询 `GET /api/projects/{id}/training-runs`，展示状态、阶段/轮次/步数/百分比，无法估算时使用不定进度动画；`training_run` schema v10 增加 `progress_json`，训练脚本回调与 `process_run` 写入准备/预计算/训练/验证/评估/绑定/完成/失败进度，旧 runner 在途任务从 `training_runner.log` 解析兜底。Agent 模型操作确认卡片始终提供确认/取消/其他意见按钮；用户确认后工具返回 `confirmed=true` 与已执行说明，模型不得再称“确认后才会入队/生效”或要求二次确认 |
+| R64 | 按需上下文窗口保护 | 每次调用 LLM 前估算 system+tools+messages token，使用 provider 的 `context_window_tokens` 与 `agent.context`（`compact_ratio`、`output_reserve_tokens`、`keep_recent_tool_results`、`tool_result_max_chars`）；未超过 `window×ratio−output_reserve` 时原样发送且不拷贝/裁剪；超过时依次把旧工具结果替换为带工具名的占位符、截断超长工具结果、按完整 user 轮次丢弃最旧历史，始终保留 system、当前用户轮次和成对 tool_call/tool_result，不修改数据库历史；`configs/llm.yaml` 为 DeepSeek/本地模型配置窗口，旧的静态 `history_max_chars` 本地裁剪关闭 |
+| R65 | 按范围选图与翻页循环保护 | `ImageSelection` / `TaskSpec` 增加 `offset`（默认 0，ge=0）与 `tail`（默认 false）：项目图片按 id 升序，`tail=false` 跳过前 `offset` 张后取 `limit` 张，`tail=true` 从末尾往前跳过 `offset` 张后取 `limit` 张，结果仍按 id 升序；`repository.list_project_image_ids` 实现查询，`resolve_image_ids` 用于 `create_task` 预览与建任务，`TaskSpec.summary` 与计划卡片展示/保留选取参数。`create_task` 工具暴露 `offset`/`tail`，支持「后一半」「最后 N 张」「第 X~Y 张」而无需枚举 `image_ids`。系统提示词与 `list_annotations` 工具说明明确禁止用标注翻页枚举图片；`AgentLoop` 对 `list_annotations`/`list_zero_detection_images` 同一查询（忽略 `offset`/`limit`）连续执行超过 3 次触发 `tool_loop` 停止并补齐未执行 tool_call，避免翻页空转耗尽单轮预算 |
 
 ---
 
@@ -192,8 +195,9 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 - 不承诺全自动零复核：低置信/遮挡/边界样本仍需要人看；
 - 模型记忆权重管理仍处于离线验证阶段：阶段 0 的模型动物园、项目套件与 oracle
   资产只用于实验和后续阶段验收，不改变生产默认绑定（仍为基座）与推理行为。
-- 阶段 1 起项目默认绑定基座并支持手动绑定 delta，但自动路由/自动训练/自动
-  回滚默认关闭；delta 只接受 safetensors 安全格式，加载失败回退基座。
+- 阶段 1 起项目默认绑定基座并支持手动绑定 delta；默认配置开启自动训练（达到门槛后
+  自动入队，仍受冷却/配额/指纹去重约束），自动路由/自动回滚默认关闭，可由 Agent
+  调整开关；delta 只接受 safetensors 安全格式，加载失败回退基座。
 - 阶段 2 影子路由只产出推荐和指标，不自动修改项目绑定，也不在界面展示；
   自动切换要等阶段 3 的 probe 闸门评审通过后开放。
 - 阶段 3 起仅有已复核/导入标签 ≥40 张且 probe 验收集通过的项目才自动绑定
@@ -203,8 +207,9 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
   入训（复核接受的 auto 框算标注，纯 auto 未确认图排除，polygon/RLE 不训练）；
   一次训练一个项目多类 delta，覆盖类别取训练集出现类别、图中缺失类作负样本；
   尊重导入 split 且 test 永不训练，按图片/序列分组防泄漏，单独 gate 验收集；
-  项目级已确认图片 ≥100 且开关开启自动排队（默认关闭，可手动提前），独立 runner
-  单并发执行；按类别 gate，通过类别绑定同一 model_id，未通过/样本不足保持原绑定。
+  项目级已确认图片 ≥100 且开关开启自动排队（默认开启自动触发，也可用开关关闭或
+  手动提前），独立 runner 单并发执行；按类别 gate，通过类别绑定同一 model_id，
+  未通过/样本不足保持原绑定。
 - 阶段 4 模型微调、选择、回滚和自动绑定/训练开关全部通过 Agent 工具完成
   （`get_model_state` / `get_training_status` / `start_training` / `select_model` /
   `rollback_model` / `set_model_automation`）；有副作用的操作必须先生成确认卡片，
@@ -227,6 +232,7 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 
 | 约束 | 影响 |
 |---|---|
+| 数据边界：外部手动、内部 Agent（产品约束） | 跨系统边界的数据交互（导入图片/标签/数据集、导出产物、引入外部模型文件、读写项目根目录之外的文件等）必须由用户在界面显式点击按钮发起并确认，Agent 只提供说明和参数建议，不得自动执行；系统内部已有数据（项目图片、标注、复核队列、任务、模型绑定与训练记录）的查询和操作通过 Agent 对话与工具完成，其中有副作用的动作（建任务、删标注、训练、切换/回滚模型、修改自动化设置等）仍须确认卡片由人确认 |
 | 自动标注依赖 GPU（SAM3） | API 可以在无 GPU 机器跑，但 worker 必须有 NVIDIA 显卡 |
 | 导入 v0.2 为同步接口 | 默认上限 10 万条 / 512MB；超出需拆分或调大 `imports.max_*` |
 | 视觉能力依赖第二个 GPU 服务 | embedding + VLM，显存不够时会降级/不可用 |

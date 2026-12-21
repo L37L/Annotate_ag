@@ -52,6 +52,47 @@ export interface TrainingHint {
   reason: string
 }
 
+export interface TrainingProgress {
+  phase?: string
+  /** 0~100 的总进度 */
+  percent?: number
+  message?: string
+  step?: number
+  total_steps?: number
+  epoch?: number
+  epochs?: number
+  precompute_done?: number
+  precompute_total?: number
+  val_ap50?: number
+  updated_at?: number
+  source?: string
+}
+
+export interface TrainingRun {
+  id: number
+  project_id: string
+  class_name?: string
+  classes_json?: string[]
+  state: 'queued' | 'running' | 'done' | 'failed'
+  trigger?: string
+  data_fingerprint?: string
+  config_json?: {
+    epochs?: number
+    classes?: string[]
+    selection_counts?: Record<string, number>
+    counts?: Record<string, number>
+  } & Record<string, unknown>
+  metrics_json?: Record<string, unknown>
+  model_id?: string
+  gate_passed?: number
+  error?: string
+  created_at: number
+  started_at?: number | null
+  finished_at?: number | null
+  progress?: TrainingProgress
+  progress_json?: TrainingProgress
+}
+
 export interface ImageRow {
   id: number
   project_id: string

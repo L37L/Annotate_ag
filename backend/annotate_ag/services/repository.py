@@ -461,6 +461,56 @@ def list_images(
     return db.rows_to_dicts(db.query_all(sql, params))
 
 
+def list_project_image_ids(
+    project_id: str, *, offset: int = 0, limit: int | None = None,
+    tail: bool = False,
+) -> list[int]:
+    """按项目图片顺序（id 升序）选出一段 image_id。
+
+    - ``tail=False``：跳过开头 ``offset`` 张后取 ``limit`` 张；
+    - ``tail=True``：从末尾往前跳过 ``offset`` 张后取 ``limit`` 张
+      （例如 offset=0、limit=250 = 最后 250 张）；
+    - ``limit=None``：取该方向剩余的全部；结果始终按 id 升序返回。
+    """
+    offset = max(0, int(offset))
+    if limit is not None:
+        limit = max(0, int(limit))
+        if limit == 0:
+            return []
+
+    if not tail:
+        if limit is None:
+            rows = db.query_all(
+                "SELECT id FROM image WHERE project_id = ? "
+                "ORDER BY id LIMIT -1 OFFSET ?",
+                (project_id, offset),
+            )
+        else:
+            rows = db.query_all(
+                "SELECT id FROM image WHERE project_id = ? "
+                "ORDER BY id LIMIT ? OFFSET ?",
+                (project_id, limit, offset),
+            )
+        return [int(r["id"]) for r in rows]
+
+    total = count_images(project_id)
+    end = max(0, total - offset)
+    if limit is None:
+        start = 0
+        take = end
+    else:
+        start = max(0, end - limit)
+        take = end - start
+    if take <= 0:
+        return []
+    rows = db.query_all(
+        "SELECT id FROM image WHERE project_id = ? "
+        "ORDER BY id LIMIT ? OFFSET ?",
+        (project_id, take, start),
+    )
+    return [int(r["id"]) for r in rows]
+
+
 def annotation_counts(image_ids: Sequence[int]) -> dict[int, int]:
     """批量统计每张图的标注数（一次 SQL，避免 N+1）。"""
     if not image_ids:

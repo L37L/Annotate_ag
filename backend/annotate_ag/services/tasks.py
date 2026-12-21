@@ -70,11 +70,18 @@ def resolve_image_ids(project_id: str, spec: TaskSpec) -> list[int]:
             raise TaskError(f"这些 image_id 不属于本项目或不存在：{missing[:10]}")
         ids = [int(r["id"]) for r in rows]
     else:
-        rows = repo.list_images(project_id, limit=max_images_per_task())
-        ids = [int(r["id"]) for r in rows]
+        images = spec.images
+        offset = int(images.offset) if images else 0
+        tail = bool(images.tail) if images else False
+        requested = int(images.limit) if images and images.limit else None
+        if requested is not None and requested <= 0:
+            requested = None
+        cap = max_images_per_task()
+        limit = min(requested, cap) if requested is not None else cap
+        ids = repo.list_project_image_ids(
+            project_id, offset=offset, limit=limit, tail=tail,
+        )
 
-    if spec.images and spec.images.limit and not wanted:
-        ids = ids[: int(spec.images.limit)]
     return ids
 
 

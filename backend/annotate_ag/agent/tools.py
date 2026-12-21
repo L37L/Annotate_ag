@@ -139,32 +139,34 @@ def tool_schemas() -> list[dict[str, Any]]:
     return [
         tool_schema(
             "folder_stats",
-            "统计一个文件夹里有多少张图片、尺寸分布、总大小。"
-            "只读元信息，不解码像素，几万张图也能秒回。",
+            "统计当前项目图片目录（或已登记来源目录）里有多少张图片、尺寸分布、总大小。"
+            "只读元信息，不解码像素。仅限项目内目录；外部数据请让用户在界面点击「导入数据」。",
             {
-                "path": {"type": "string", "description": "文件夹绝对路径"},
+                "path": {"type": "string", "description": "当前项目内的目录绝对路径"},
                 "recursive": {"type": "boolean", "description": "是否递归子目录，默认 true"},
             },
             required=["path"],
         ),
         tool_schema(
             "list_images_sample",
-            "列出文件夹里若干张图片的相对路径，用于确认目录选对了没有。",
+            "列出当前项目目录里若干张图片的相对路径，用于确认目录。"
+            "仅限项目内目录；外部数据请让用户在界面点击「导入数据」。",
             {
-                "path": {"type": "string", "description": "文件夹绝对路径"},
+                "path": {"type": "string", "description": "当前项目内的目录绝对路径"},
                 "n": {"type": "integer", "description": "抽样张数，默认 8"},
             },
             required=["path"],
         ),
         tool_schema(
             "read_annotation_file",
-            "读取一张已标注图片的标注文件，解析出其中的类别与框。"
-            "用于「这是一张标好的示例图，把其余图片标出同类物体」这种需求。",
+            "读取当前项目内一张已标注图片的标注文件，解析出其中的类别与框。"
+            "用于「这是一张标好的示例图，把其余图片标出同类物体」这种需求；"
+            "项目外示例图需用户先通过界面导入。",
             {
-                "image_path": {"type": "string", "description": "示例图片的绝对路径"},
+                "image_path": {"type": "string", "description": "项目内示例图片的绝对路径"},
                 "annotation_path": {
                     "type": "string",
-                    "description": "标注文件路径；留空则在图片同目录自动寻找同名 .txt/.json/.xml",
+                    "description": "项目内标注文件路径；留空则在图片同目录自动寻找同名 .txt/.json/.xml",
                 },
             },
             required=["image_path"],
@@ -364,7 +366,10 @@ def tool_schemas() -> list[dict[str, Any]]:
             "list_annotations",
             "按分数/面积/图片检索标注，返回 annotation_id、所在图片、类别、框、分数、"
             "mask 下标等。用于找「最低分的几条」「最大的几条」来复查；"
-            "返回的 total 是符合筛选条件的总条数，不受 limit 影响。",
+            "返回的 total 是符合筛选条件的总条数，不受 limit 影响。"
+            "只用于复查标注：**不要用它翻页枚举图片或拼 image_ids**（单页可能很大，"
+            "翻页会耗尽预算）；要按范围/后半部分重标图片，直接用 create_task 的 "
+            "offset/limit/tail。",
             {
                 "class_name": {"type": "string", "description": "只看某个类别（中/英文均可）"},
                 "image_id": {"type": "integer", "description": "只看某张图"},
@@ -375,7 +380,7 @@ def tool_schemas() -> list[dict[str, Any]]:
                     "enum": ["score_asc", "score_desc", "area_asc", "area_desc", "id"],
                     "description": "排序方式，默认 score_asc",
                 },
-                "limit": {"type": "integer", "description": "返回条数，默认 20，最多 200"},
+                "limit": {"type": "integer", "description": "返回条数，默认 20，最多 200；复查一般用 20 以内"},
                 "offset": {"type": "integer", "description": "跳过前多少条，用于翻页"},
             },
         ),
@@ -515,6 +520,8 @@ def tool_schemas() -> list[dict[str, Any]]:
             "confidence/tiling 留空时自动采用 probe 推荐值。"
             "多类别时每个类别可以使用各自的 confidence / NMS；留空时 confidence 用"
             "该类 probe 建议、NMS 继承任务级。若各类最终阈值不同，汇报时要逐类说明。"
+            "只处理一部分图片时用 offset/limit/tail（如后一半、最后 N 张），"
+            "**不要用 list_annotations 翻页枚举图片 id**。"
             "调用后请把「要处理多少张图、哪些类别、什么阈值」清楚地告诉用户。",
             {
                 "prompt": {
@@ -591,11 +598,26 @@ def tool_schemas() -> list[dict[str, Any]]:
                                     "classes 项可用自己的 nms_seam_containment 覆盖。"
                                     "仅分块时有意义",
                 },
-                "limit": {"type": "integer", "description": "最多处理多少张；不填则全部"},
+                "limit": {
+                    "type": "integer",
+                    "description": "最多处理多少张；不填则全部（配合 offset/tail 选取一段）",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "跳过前 offset 张项目图片（默认 0，按项目图片 id 升序）；"
+                                   "tail=true 时表示从末尾往前跳过 offset 张。"
+                                   "例如后一半：offset=总图数//2；最后 10 张：tail=true, limit=10",
+                },
+                "tail": {
+                    "type": "boolean",
+                    "description": "true=从项目图片末尾开始选取（最后 limit 张）；"
+                                   "默认 false=从开头开始。用于「后一半」「最后 N 张」重标，"
+                                   "不要用 list_annotations 翻页拼 image_ids",
+                },
                 "image_ids": {
                     "type": "array", "items": {"type": "integer"},
                     "description": "只处理这些图片 id（局部补跑，如漏标的那几张）；"
-                                   "给了就忽略 limit",
+                                   "给了就忽略 limit/offset/tail",
                 },
                 "tiling": {
                     "type": "boolean",
@@ -653,12 +675,14 @@ def tool_schemas() -> list[dict[str, Any]]:
         ),
         tool_schema(
             "export_dataset",
-            "把当前项目的标注导出成数据集。",
+            "导出属于系统对外数据交互：本工具**不执行导出、不写任何文件**，"
+            "只返回导出页入口和参数建议。必须由用户在导出页面点击按钮完成；"
+            "不要声称已经导出。",
             {
                 "format": {
                     "type": "string",
                     "enum": ["yolo-detect", "yolo-segment", "coco", "voc", "labelme"],
-                    "description": "导出格式",
+                    "description": "建议的导出格式",
                 },
                 "split_mode": {
                     "type": "string",
@@ -820,6 +844,8 @@ def _compact_training_run(run: dict[str, Any] | None, *, details: bool = False) 
         out["binding"] = metrics.get("binding")
     if details and isinstance(metrics.get("prompt_map"), dict):
         out["prompt_map"] = metrics.get("prompt_map")
+    if isinstance(run.get("progress"), dict) and run.get("progress"):
+        out["progress"] = run.get("progress")
     return out
 
 
@@ -902,6 +928,82 @@ class ToolRegistry:
             self.ctx.deadline = previous
 
     # ------------------------------------------------------------------ #
+    # 内部数据边界：Agent 只能访问当前项目已有数据
+    # ------------------------------------------------------------------ #
+
+    def _project_roots(self) -> list[Path] | None:
+        """当前项目允许的目录根：root_dir + 已登记额外来源。
+
+        项目不存在/无库上下文（单测里的合成 ToolContext）返回 None，此时不做
+        项目级限制，由 storage 的全局白名单兜底。
+        """
+        try:
+            project = repo.get_project(self.ctx.project_id)
+        except Exception:  # noqa: BLE001 - 无库上下文时退回全局沙箱
+            return None
+        if not project:
+            return None
+        roots: list[Path] = []
+        root_dir = str(project.get("root_dir") or "").strip()
+        if root_dir:
+            try:
+                roots.append(Path(root_dir).resolve())
+            except OSError:
+                pass
+        settings = project.get("settings_json") or {}
+        if isinstance(settings, dict):
+            for item in settings.get("sources") or []:
+                if isinstance(item, dict) and item.get("path"):
+                    try:
+                        roots.append(Path(str(item["path"])).resolve())
+                    except OSError:
+                        pass
+        return roots
+
+    def _ensure_project_path(self, resolved: Path, label: str = "路径") -> None:
+        """项目外路径一律拒绝：外部数据必须由用户在界面按钮操作。"""
+        roots = self._project_roots()
+        if roots is None:
+            return
+        if not roots or not storage.is_under(resolved, roots):
+            raise ToolError(
+                f"{label}不在当前项目范围内：{resolved}。"
+                "系统与外部数据的交互（导入图片/标签/数据集、读写项目外目录、导出）"
+                "必须由用户在界面通过按钮操作；Agent 只能操作项目内已有数据。"
+            )
+
+    def _project_source(self, *, required: bool = False) -> str | None:
+        """当前任务可用的项目图片目录；无显式 source 时回落到项目 root_dir。"""
+        source = (self.ctx.draft_spec.get("images") or {}).get("source")
+        if not source:
+            try:
+                project = repo.get_project(self.ctx.project_id)
+            except Exception:  # noqa: BLE001
+                project = None
+            if project:
+                source = str(project.get("root_dir") or "").strip() or None
+        if not source:
+            if required:
+                raise ToolError(
+                    "当前项目还没有可用的图片目录。请让用户在界面点击「导入数据」"
+                    "添加图片；Agent 不能读取项目外目录或自动导入外部数据。"
+                )
+            return None
+        roots = self._project_roots()
+        if roots is None:
+            # 单测/无库上下文的合成 ToolContext：保持原有行为，由 storage
+            # 的全局白名单在真正读目录时兜底。
+            return str(source)
+        try:
+            resolved = storage.resolve_dir(source)
+        except storage.PathNotFound as exc:
+            raise ToolError(str(exc)) from exc
+        except storage.PathNotAllowed as exc:
+            raise ToolError(f"路径不在允许范围内：{exc}") from exc
+        self._ensure_project_path(resolved, "图片目录")
+        return str(resolved)
+
+    # ------------------------------------------------------------------ #
     # 查询类
     # ------------------------------------------------------------------ #
 
@@ -912,6 +1014,7 @@ class ToolRegistry:
             raise ToolError(f"路径不在允许范围内：{exc}") from exc
         except storage.PathNotFound as exc:
             raise ToolError(str(exc)) from exc
+        self._ensure_project_path(resolved, "目录")
 
         summary = storage.folder_summary(
             str(resolved), sample=6, refs=_cached_refs(resolved)
@@ -926,6 +1029,7 @@ class ToolRegistry:
             resolved = storage.resolve_dir(path)
         except (storage.PathNotAllowed, storage.PathNotFound) as exc:
             raise ToolError(str(exc)) from exc
+        self._ensure_project_path(resolved, "目录")
         refs = _cached_refs(resolved)
         if not refs:
             raise ToolError(f"文件夹里没有找到图片：{path}")
@@ -972,16 +1076,22 @@ class ToolRegistry:
         用户手上的示例图标注格式不确定，自动识别比让他指定更省事。
         """
         img = Path(image_path)
-        if not img.exists():
-            raise ToolError(f"图片不存在：{img}")
         try:
-            storage.resolve_under_roots(img)
+            img = storage.resolve_under_roots(img)
         except storage.PathNotAllowed as exc:
             raise ToolError(str(exc)) from exc
+        self._ensure_project_path(img, "图片")
+        if not img.exists():
+            raise ToolError(f"图片不存在：{img}")
 
         candidates: list[Path] = []
         if annotation_path:
-            candidates.append(Path(annotation_path))
+            try:
+                ann_path = storage.resolve_under_roots(annotation_path)
+            except storage.PathNotAllowed as exc:
+                raise ToolError(str(exc)) from exc
+            self._ensure_project_path(ann_path, "标注文件")
+            candidates.append(ann_path)
         else:
             for ext in (".txt", ".json", ".xml"):
                 candidates.append(img.with_suffix(ext))
@@ -995,6 +1105,11 @@ class ToolRegistry:
                 "hint": "没找到标注文件。可以改用 name_crop 让视觉模型识别框内物体，"
                         "或直接问用户类别名。",
             }
+        try:
+            found = storage.resolve_under_roots(found)
+        except storage.PathNotAllowed as exc:
+            raise ToolError(str(exc)) from exc
+        self._ensure_project_path(found, "标注文件")
 
         from ..utils import imageio
 
@@ -1270,15 +1385,8 @@ class ToolRegistry:
         接口没有负向输入，所以负词不改变检出，只改变「这条检出有多像目标
         而不是背景里常见的东西」这一证据。
         """
-        source = (self.ctx.draft_spec.get("images") or {}).get("source")
-        if not source:
-            raise ToolError("还不知道要标注哪个文件夹。请先用 folder_stats 确认路径，"
-                            "或调用 ask_human 问用户。")
-
-        try:
-            resolved_source = storage.resolve_dir(source)
-        except (storage.PathNotAllowed, storage.PathNotFound) as exc:
-            raise ToolError(str(exc)) from exc
+        source = self._project_source(required=True)
+        resolved_source = Path(str(source))
         refs = _cached_refs(resolved_source)
         if not refs:
             raise ToolError(f"文件夹里没有图片：{source}")
@@ -1741,6 +1849,7 @@ class ToolRegistry:
                 p = storage.resolve_under_roots(image_path)
             except storage.PathNotAllowed as exc:
                 raise ToolError(f"路径不在允许范围内：{exc}") from exc
+            self._ensure_project_path(p, "图片")
             if not p.is_file():
                 raise ToolError(f"图片不存在：{p}")
             return str(p), None
@@ -2010,6 +2119,8 @@ class ToolRegistry:
                 "total 是符合筛选条件的全部条数，不是返回条数。"
                 "复查误标用 score_asc（最低分在前的；低分常是贴边/小水面），"
                 "复查大目标漏分割用 area_desc。"
+                "这里返回的是标注，不是项目图片清单：不要翻页枚举图片/拼 image_ids；"
+                "按范围重标图片请直接在 create_task 传 offset/limit/tail。"
             ),
         }
 
@@ -2041,6 +2152,7 @@ class ToolRegistry:
     def _create_task(self, prompt: str = "", class_name: str = "",
                      confidence: float | None = None,
                      limit: int | None = None, tiling: bool | None = None,
+                     offset: int = 0, tail: bool = False,
                      name_en: str = "", synonyms: list[str] | None = None,
                      negatives: list[str] | None = None,
                      precision: str = "standard",
@@ -2072,10 +2184,7 @@ class ToolRegistry:
         """
         from ..schemas import MethodSpec, TaskSpec
 
-        source = (self.ctx.draft_spec.get("images") or {}).get("source")
-        if not source:
-            raise ToolError("还不知道要标注哪个文件夹，请先用 folder_stats 确认路径，"
-                            "或用 ask_human 问用户")
+        source = self._project_source(required=True)
 
         def _terms(values: Any) -> list[str]:
             if isinstance(values, str):
@@ -2210,11 +2319,29 @@ class ToolRegistry:
         method_confidence = min(effective_confidences)
 
         subset = [int(i) for i in (image_ids or [])][:500]
+        try:
+            offset = int(offset or 0)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("offset 必须是整数") from exc
+        if offset < 0:
+            raise ToolError("offset 不能小于 0")
+        if limit is not None:
+            try:
+                limit = int(limit)
+            except (TypeError, ValueError) as exc:
+                raise ToolError("limit 必须是整数") from exc
+            if limit <= 0:
+                raise ToolError("limit 必须大于 0")
         images: dict[str, Any] = {"source": source}
         if subset:
             images["image_ids"] = subset
-        elif limit:
-            images["limit"] = limit
+        else:
+            if limit:
+                images["limit"] = limit
+            if offset:
+                images["offset"] = offset
+            if tail:
+                images["tail"] = True
 
         verification: dict[str, Any] = {"enabled": True, "level": "basic"}
         policy = _plan_policy()
@@ -2289,7 +2416,20 @@ class ToolRegistry:
             raise ToolError(f"任务参数不合法：{exc}") from exc
 
         # 预演：会处理多少张图（这个数字用户最需要知道，是他判断代价的依据）
-        preview: dict[str, Any] = {"summary": validated.summary()}
+        try:
+            total_images: int | None = int(repo.count_images(self.ctx.project_id))
+        except Exception:  # noqa: BLE001 - 工具测试/无库上下文时不阻塞计划生成
+            total_images = None
+        preview: dict[str, Any] = {
+            "summary": validated.summary(),
+            "selection": {
+                "offset": offset,
+                "limit": limit,
+                "tail": bool(tail),
+                "total_images": total_images,
+                "image_ids": len(subset) if subset else None,
+            },
+        }
         try:
             ids = task_service.resolve_image_ids(self.ctx.project_id, validated)
             preview["image_count"] = len(ids)
@@ -2489,51 +2629,25 @@ class ToolRegistry:
     def _export_dataset(self, format: str, split_mode: str = "none",
                         ratios: list[float] | None = None,
                         only_verified: bool = False) -> dict[str, Any]:
-        # 导出是有副作用的动作，但产物在 data/exports 下、可重复执行，
-        # 所以这里直接做，不需要额外的人工确认环节。
+        """导出属于对外数据交互：不写文件，只返回导出页的人工入口与参数建议。"""
         self.ctx.check_deadline()
-        from ..api.exports import _build_snapshot  # 复用同一套快照逻辑
-        from ..services.exporters import (
-            ExportOptions,
-            export_dataset as run_export,
-        )
-        from ..services.exporters.split import SplitOptions, assign_splits
-
-        include_empty = not only_verified
-        images, classes = _build_snapshot(
-            self.ctx.project_id, None, only_verified, include_empty
-        )
-        if not images:
-            raise ToolError("没有可导出的图片（可能还没有标注）")
-
-        split_opts = SplitOptions(
-            mode=split_mode,
-            ratios=tuple(ratios or [0.8, 0.1, 0.1]),
-            stratified=True,
-        )
-        items = [(img.image_id, [a.class_id for a in img.annotations]) for img in images]
-        split_result = assign_splits(
-            items, split_opts,
-            rel_paths={img.image_id: img.rel_path for img in images},
-        )
-        for img in images:
-            img.split = split_result.assignment.get(img.image_id, "")
-
-        out_name = storage.safe_export_name(
-            f"{self.ctx.project_id}_{format}"
-        )
-        out_dir = storage.export_dir(out_name)
-        result = run_export(
-            out_dir=out_dir, classes=classes, images=images,
-            options=ExportOptions(
-                fmt=format, split=split_opts, image_mode="symlink",
-                only_verified=only_verified, include_empty=include_empty,
-                should_stop=self.ctx.check_deadline,
+        return {
+            "ok": True,
+            "requires_manual_action": True,
+            "exported": False,
+            "action": "manual_export",
+            "export_page_url": f"/p/{self.ctx.project_id}/export",
+            "requested": {
+                "format": format,
+                "split_mode": split_mode,
+                "ratios": ratios or [0.8, 0.1, 0.1],
+                "only_verified": bool(only_verified),
+            },
+            "note": (
+                "导出会把数据写出系统，按数据边界约束必须由用户在导出页面点击按钮执行；"
+                "本次没有写任何文件。请告诉用户打开导出页，按其需求确认格式/划分/范围后点击导出。"
             ),
-        )
-        payload = result.to_dict()
-        payload["note"] = "导出完成。产物在 data/exports 下。"
-        return payload
+        }
 
     # ------------------------------------------------------------------ #
     # 模型记忆：状态 / 训练 / 选择 / 回滚 / 自动化

@@ -150,6 +150,52 @@ def test_v3_session_gains_summary_columns(tmp_path, monkeypatch):
         assert row["summary_updated_at"] == 0
 
 
+def test_v9_training_run_gains_progress_column(tmp_path, monkeypatch):
+    """v9 库升级：已有 training_run 补 progress_json，不丢历史记录。"""
+    from annotate_ag import db
+
+    cfg = _Cfg(tmp_path)
+    conn = sqlite3.connect(cfg.db_path)
+    conn.executescript(
+        """
+        CREATE TABLE training_run (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id TEXT NOT NULL,
+          class_name TEXT NOT NULL DEFAULT '*',
+          state TEXT NOT NULL DEFAULT 'queued',
+          trigger TEXT NOT NULL DEFAULT 'manual',
+          data_fingerprint TEXT NOT NULL DEFAULT '',
+          manifest_path TEXT NOT NULL DEFAULT '',
+          config_json TEXT NOT NULL DEFAULT '{}',
+          metrics_json TEXT NOT NULL DEFAULT '{}',
+          model_id TEXT NOT NULL DEFAULT '',
+          gate_passed INTEGER NOT NULL DEFAULT 0,
+          error TEXT NOT NULL DEFAULT '',
+          created_at REAL NOT NULL,
+          started_at REAL,
+          finished_at REAL
+        );
+        INSERT INTO training_run (project_id, state, created_at)
+        VALUES ('p1', 'done', 1);
+        """
+    )
+    conn.execute("PRAGMA user_version = 9")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(db, "get_config", lambda: cfg)
+    db.init_db()
+    db.init_db()
+
+    with db.connect(readonly=True) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(training_run)")}
+        assert {"classes_json", "progress_json"} <= cols
+        row = conn.execute(
+            "SELECT state, progress_json FROM training_run WHERE project_id='p1'"
+        ).fetchone()
+        assert row["state"] == "done" and row["progress_json"] == "{}"
+
+
 def test_newer_db_version_is_rejected(tmp_path, monkeypatch):
     from annotate_ag import db
 

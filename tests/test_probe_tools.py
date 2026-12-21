@@ -249,6 +249,39 @@ def test_create_task_carries_review_calibration(monkeypatch):
     assert "expected_absence_rate" in review
 
 
+def test_create_task_carries_offset_tail_selection(monkeypatch):
+    payload = {
+        "presence": 0.9,
+        "detections": [
+            {"bbox": [0, 0, 20, 20], "score": 0.50, "mask_index": -1},
+        ],
+        "masks": [],
+    }
+    _patch_probe(monkeypatch, payload)
+    ctx = ToolContext(project_id="p1")
+    ctx.draft_spec = {"images": {"source": "/tmp"}}
+    reg = ToolRegistry(ctx)
+    assert reg.execute("probe_prompt", {
+        "prompt": "x", "n": 1, "confidence": 0.35, "thresholds": [0.35, 0.5],
+    })["ok"] is True
+
+    monkeypatch.setattr(
+        tools_module.task_service, "resolve_image_ids", lambda pid, spec: [2, 3],
+    )
+    monkeypatch.setattr(tools_module.repo, "count_images", lambda pid: 5)
+    out = reg.execute("create_task", {
+        "prompt": "x", "class_name": "x", "confidence": 0.5, "tiling": False,
+        "tail": True, "offset": 1, "limit": 2,
+    })
+    assert out["ok"] is True
+    assert out["spec"]["images"]["tail"] is True
+    assert out["spec"]["images"]["offset"] == 1
+    assert out["spec"]["images"]["limit"] == 2
+    assert out["preview"]["image_count"] == 2
+    assert out["preview"]["selection"]["total_images"] == 5
+    assert out["preview"]["selection"]["tail"] is True
+
+
 def test_restore_probe_cache_from_tool_messages(monkeypatch):
     from annotate_ag.agent import loop as loop_module
 

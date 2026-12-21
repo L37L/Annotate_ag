@@ -1,5 +1,6 @@
 import { api, errorText } from '../api/client'
 import type { Task } from '../api/types'
+import ProgressPanel, { type ProgressItem } from './ProgressPanel'
 
 const STATE_LABEL: Record<Task['state'], string> = {
   pending: '等待中',
@@ -38,47 +39,38 @@ export default function TaskProgress({ tasks, onChanged }: TaskProgressProps) {
     }
   }
 
-  return (
-    <div className="task-panel">
-      <div className="panel-title">任务</div>
-      {activeTasks.slice(0, 4).map((t) => {
-        const p = t.progress ?? { total: t.total, done: t.done, failed: t.failed, running: 0 }
-        const finished = p.done + p.failed
-        const pct = p.total ? Math.round((finished / p.total) * 100) : 0
-        const active = t.state === 'running' || t.state === 'pending'
-        return (
-          <div key={t.id} className="task-row">
-            <div className="task-head">
-              <span className="task-name" title={t.name}>
-                {t.name || t.id}
-              </span>
-              <span className={`task-state s-${t.state}`}>{STATE_LABEL[t.state]}</span>
-            </div>
-            <div className="progress-bar">
-              <div
-                className={`progress-fill${t.state === 'partial' || t.state === 'failed' ? ' warn' : ''}`}
-                style={{ width: `${pct}%` }}
-              />
-            </div>
-            <div className="task-meta small muted">
-              {finished}/{p.total}（{pct}%）
-              {p.failed > 0 && <span className="err-inline"> · 失败 {p.failed}</span>}
-            </div>
-            <div className="task-actions">
-              {active && (
-                <button type="button" className="btn-ghost tiny" onClick={() => void act(() => api.cancelTask(t.id))}>
-                  取消
-                </button>
-              )}
-              {p.failed > 0 && (
-                <button type="button" className="btn-ghost tiny" onClick={() => void act(() => api.retryTask(t.id))}>
-                  重跑失败项
-                </button>
-              )}
-            </div>
-          </div>
-        )
-      })}
-    </div>
-  )
+  const items: ProgressItem[] = activeTasks.map((t) => {
+    const p = t.progress ?? { total: t.total, done: t.done, failed: t.failed, running: 0 }
+    const finished = p.done + p.failed
+    const pct = p.total ? Math.round((finished / p.total) * 100) : 0
+    return {
+      key: t.id,
+      name: t.name || t.id,
+      title: t.name,
+      stateLabel: STATE_LABEL[t.state],
+      stateClass: t.state,
+      percent: pct,
+      warn: t.state === 'partial' || t.state === 'failed',
+      meta: (
+        <>
+          {finished}/{p.total}（{pct}%）
+          {p.failed > 0 && <span className="err-inline"> · 失败 {p.failed}</span>}
+        </>
+      ),
+      actions: (
+        <>
+          <button type="button" className="btn-ghost tiny" onClick={() => void act(() => api.cancelTask(t.id))}>
+            取消
+          </button>
+          {p.failed > 0 && (
+            <button type="button" className="btn-ghost tiny" onClick={() => void act(() => api.retryTask(t.id))}>
+              重跑失败项
+            </button>
+          )}
+        </>
+      ),
+    }
+  })
+
+  return <ProgressPanel title="任务" items={items} />
 }

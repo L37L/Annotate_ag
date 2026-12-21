@@ -169,6 +169,11 @@ class ImageSelection(BaseModel):
     source: str = Field(description="图片文件夹绝对路径")
     glob: str = "**/*"
     limit: int | None = None
+    # 按项目图片（id 升序）跳过前 offset 张；tail=true 时改为从末尾往前跳
+    offset: int = Field(default=0, ge=0)
+    # tail=true：从末尾开始选取。offset=0、limit=250 即「最后 250 张」；
+    # tail=true、offset=100、limit=100 即「倒数第 101~200 张」。
+    tail: bool = False
     # 若给出，则只处理这些 image_id（用于「只重跑受影响子集」）
     image_ids: list[int] | None = None
 
@@ -268,6 +273,8 @@ class TaskSpec(BaseModel):
             "precision": self.method.precision,
             "images": self.images.source if self.images else "",
             "limit": self.images.limit if self.images else None,
+            "offset": self.images.offset if self.images else 0,
+            "tail": self.images.tail if self.images else False,
             "export": self.export.format if self.export else None,
             "split": self.export.split_mode if self.export else None,
             "verification": self.verification.level,

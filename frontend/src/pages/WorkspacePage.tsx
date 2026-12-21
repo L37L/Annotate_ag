@@ -17,6 +17,7 @@ import ErrorBoundary from '../components/ErrorBoundary'
 import ImageGrid from '../components/ImageGrid'
 import SheetViewer from '../components/SheetViewer'
 import TaskProgress from '../components/TaskProgress'
+import TrainingProgress from '../components/TrainingProgress'
 import { useEditor } from '../store/editorStore'
 import { prefetchImage, prefetchImagesOnIdle } from '../utils/imageCache'
 
@@ -694,6 +695,7 @@ export default function WorkspacePage() {
 
         <aside className="col-right" style={{ width: rightWidth }}>
           {tasks.length > 0 && <TaskProgress tasks={tasks} />}
+          <TrainingProgress projectId={projectId} />
           <ErrorBoundary label="Agent 面板">
             <AgentPanel
               projectId={projectId}
