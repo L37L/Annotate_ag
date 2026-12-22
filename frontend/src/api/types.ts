@@ -160,6 +160,57 @@ export interface VideoFrameAnnotation {
   has_mask: boolean
 }
 
+export interface VideoFrameEditorAnnotation {
+  id: number
+  track_id: number
+  class_id: number
+  class_name?: string
+  class_color?: string
+  bbox: [number, number, number, number]
+  polygon: number[][]
+  mask_index: number
+  score: number
+  source: AnnotationSource
+  verified?: boolean
+  version?: number
+  track_start_frame?: number
+  track_end_frame?: number
+  track_frame_count?: number
+  track_prompt?: string
+  track_key?: string
+}
+
+export interface VideoFrameEditorPayload {
+  video_id: number
+  project_id: string
+  frame_index: number
+  timestamp: number
+  orig_frame_index: number
+  frame_count: number
+  width: number
+  height: number
+  source_width: number
+  source_height: number
+  image_url: string
+  classes: ClassLabel[]
+  annotations: VideoFrameEditorAnnotation[]
+  masks: Record<string, Rle>
+  fingerprint: string
+}
+
+export interface VideoFrameEditResult {
+  ok: boolean
+  changed: boolean
+  unchanged?: boolean
+  updated: number
+  created: number
+  deleted: number
+  created_track_ids?: number[]
+  changed_track_ids?: number[]
+  emptied_track_ids?: number[]
+  fingerprint: string
+}
+
 export interface VideoOverlayAnnotation {
   track_id: number
   frame_index: number
@@ -205,10 +256,15 @@ export interface VideoJob {
 
 export interface TrainingHint {
   project_id: string
+  media_type?: 'image' | 'video'
+  confirmed_unit?: string
   ready: boolean
   confirmed_images: number
+  confirmed_frames?: number
+  confirmed_tracks?: number
   min_manual_images: number
   min_images: number
+  max_video_frames?: number
   covered_classes: string[]
   can_manual: boolean
   already_trained: boolean
@@ -325,6 +381,12 @@ export interface EditAnnotation {
   version?: number
   /** 本次加载后被用户改过；保存时据此决定 auto/verified 是否降级为 edited */
   dirty?: boolean
+  /** 视频帧编辑：所属轨道信息（只读展示） */
+  trackStartFrame?: number
+  trackEndFrame?: number
+  trackFrameCount?: number
+  trackPrompt?: string
+  trackKey?: string
 }
 
 export interface AnnotationsResponse {
@@ -688,11 +750,21 @@ export interface AgentPending {
   classes?: string[]
   /** 训练确认卡片 */
   training?: {
+    media_type?: 'image' | 'video'
+    confirmed_unit?: string
     confirmed_images?: number
+    confirmed_frames?: number
+    confirmed_tracks?: number
     min_images?: number
     min_manual_images?: number
+    max_video_frames?: number
     covered_classes?: string[]
-    classes?: { class_name: string; covered?: boolean; confirmed_images?: number }[]
+    classes?: {
+      class_name: string
+      covered?: boolean
+      confirmed_images?: number
+      confirmed_frames?: number
+    }[]
     counts?: Record<string, number>
     positive_counts?: Record<string, number>
     class_counts?: Record<string, unknown>
@@ -732,7 +804,17 @@ export interface AgentSession {
   id: string
   project_id: string
   title: string
-  state: 'active' | 'awaiting_confirm' | 'done' | 'failed'
+  state:
+    | 'active'
+    | 'awaiting_confirm'
+    | 'auto_running'
+    | 'waiting_task'
+    | 'waiting_training'
+    | 'auto_resume'
+    | 'done'
+    | 'failed'
+  mode?: 'manual' | 'auto'
+  auto_wait_json?: Record<string, unknown> | null
   pending_json: AgentPending | null
   task_id: string | null
   /** 列表接口附带：该会话已有的消息数（用于跳过空会话） */

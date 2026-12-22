@@ -302,6 +302,11 @@ export default function AnnotationCanvas({
   const annotations = useEditor((s) => s.annotations)
   const masks = useEditor((s) => s.masks)
   const imageId = useEditor((s) => s.imageId)
+  const docKey = useEditor((s) => s.docKey)
+  const displayUrl = useEditor((s) => s.displayUrl)
+  const thumbnailUrl = useEditor((s) => s.thumbnailUrl)
+  const refineEnabled = useEditor((s) => s.refineEnabled)
+  const mediaKind = useEditor((s) => s.mediaKind)
   const fingerprint = useEditor((s) => s.fingerprint)
   const classes = useEditor((s) => s.classes)
   const selected = useEditor((s) => s.selected)
@@ -321,7 +326,7 @@ export default function AnnotationCanvas({
   } = useEditor()
 
   const { img, status: imageStatus } = useHtmlImage(
-    image ? api.displayUrl(image.id) : null,
+    image ? (displayUrl || api.displayUrl(image.id)) : null,
   )
 
   const [scale, setScale] = useState(1)
@@ -403,7 +408,7 @@ export default function AnnotationCanvas({
     masks,
     annotations,
     colorOf,
-    `editor:${imageId ?? 0}:${fingerprint}`,
+    `editor:${docKey ?? imageId ?? 0}:${fingerprint}`,
   )
   // SAM 预览 mask：返回的 mask 是本次新增的那一段，detection.mask_index 是绝对下标
   const samCanvases = useSamMaskCanvases(samResult)
@@ -423,7 +428,7 @@ export default function AnnotationCanvas({
 
   useEffect(() => {
     fit()
-  }, [fit, image?.id])
+  }, [fit, docKey])
 
   // 画布容器尺寸变化（拖拽左右分隔条后）时同步 Stage 尺寸。
   // 用户还没手动缩放时顺便重新适应窗口；缩放过的保留当前视角。
@@ -459,13 +464,12 @@ export default function AnnotationCanvas({
     setGestureActive(false)
     panRef.current = null
     setPanning(false)
-  }, [image?.id, tool])
+  }, [docKey, tool])
 
   /** 调用 worker 的点/框提示分割。每次点击重算，worker 侧有特征缓存。 */
   const runRefine = useCallback(
     async (points: SamPoint[], boxes: [number, number, number, number, boolean][]) => {
-      if (!image || samBusyRef.current) return
-      const imageId = image.id
+      if (!image || imageId == null || !refineEnabled || samBusyRef.current) return
       const toolAtStart = tool
       const seq = ++samSeqRef.current
       samBusyRef.current = true
@@ -500,7 +504,7 @@ export default function AnnotationCanvas({
         setSamBusy(false)
       }
     },
-    [image, showNotice, tool],
+    [image, imageId, refineEnabled, showNotice, tool],
   )
 
   /** 把 SAM 结果写成标注（mask 已由后端落盘，maskIndex 可直接保存）。 */
@@ -636,16 +640,16 @@ export default function AnnotationCanvas({
         finishPolygon()
       } else if (e.key === 'v' || e.key === 'V') setTool('select')
       else if (e.key === 'b' || e.key === 'B') {
-        // Shift+B 是 SAM 框提示，和手动画框区分开
-        setTool(e.shiftKey ? 'prompt_box' : 'box')
+        // Shift+B 是 SAM 框提示，和手动画框区分开；视频帧暂不支持 SAM 精修
+        setTool(e.shiftKey && refineEnabled ? 'prompt_box' : 'box')
       } else if (e.key === 'g' || e.key === 'G') setTool('polygon')
-      else if (e.key === 's' || e.key === 'S') setTool('point')
+      else if ((e.key === 's' || e.key === 'S') && refineEnabled) setTool('point')
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [
     adoptSam, clearSelection, deleteSelected, finishPolygon, fit, onSaved, readOnly,
-    redo, runRefine, samPoints, samResult, setTool, tool, undo,
+    redo, refineEnabled, runRefine, samPoints, samResult, setTool, tool, undo,
   ])
 
   // 松开空格 / 窗口失焦时结束平移，避免“卡在平移模式”
@@ -1243,7 +1247,7 @@ export default function AnnotationCanvas({
           {/* 缩略图先垫底：切换大图时立刻有画面，不再是一块黑 */}
           <img
             className="canvas-placeholder"
-            src={api.thumbnailUrl(image.id)}
+            src={thumbnailUrl || (image.id > 0 ? api.thumbnailUrl(image.id) : displayUrl)}
             alt=""
             aria-hidden
             onError={(e) => {
@@ -1252,12 +1256,14 @@ export default function AnnotationCanvas({
           />
           <div className="canvas-loading">
             <span className="spinner" />
-            图片加载中…
+            {mediaKind === 'video_frame' ? '分析帧加载中…' : '图片加载中…'}
           </div>
         </>
       )}
       {imageStatus === 'error' && (
-        <div className="canvas-loading err">图片加载失败</div>
+        <div className="canvas-loading err">
+          {mediaKind === 'video_frame' ? '分析帧加载失败' : '图片加载失败'}
+        </div>
       )}
 
       <div className="canvas-hud">

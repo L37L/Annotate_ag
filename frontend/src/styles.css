@@ -1285,6 +1285,45 @@ code, pre, kbd {
 }
 .video-tracks-head .panel-title { margin: 0; min-width: 0; }
 .video-tracks-head .muted { white-space: nowrap; flex: 0 0 auto; }
+.video-tracks-head-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.video-edit-ann-panel {
+  display: flex; flex-direction: column; flex: 0 0 auto; max-height: 42vh;
+  border-bottom: 1px solid var(--border); overflow: hidden;
+}
+.video-edit-ann-panel .panel { flex: 0 0 auto; max-height: 42vh; }
+.video-edit-ann-panel .panel-section { padding: 8px 12px; }
+.video-edit-ann-panel .ann-list { max-height: 24vh; }
+.video-edit-ann-panel .panel-section.sticky-bottom { padding-top: 8px; }
+
+.video-main-head-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  min-width: 0;
+}
+.video-main-head-row .ellipsis { flex: 1 1 auto; min-width: 0; }
+.video-main-mode-switch { display: flex; gap: 4px; flex: 0 0 auto; }
+.video-frame-edit-pane {
+  flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column;
+  background: var(--canvas-bg); overflow: hidden;
+}
+.video-frame-edit-pane > .editor-toolbar { flex: 0 0 auto; }
+.video-frame-edit-bar {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.video-frame-edit-hint { margin-left: auto; }
+.video-frame-editor-wrap {
+  flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column;
+  position: relative; background: var(--canvas-bg);
+}
+.video-frame-editor-wrap > .canvas-wrap { flex: 1 1 auto; min-height: 0; }
+.video-frame-editor-wrap > .canvas-empty { flex: 1 1 auto; }
+.video-class-modal { width: min(440px, 92vw); }
+.video-class-modal-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.video-class-modal-head h2 { margin: 0; }
+.video-class-modal .class-list { max-height: 42vh; }
 .video-interactive-box,
 .video-current-frame-box {
   padding: 10px 12px; border-bottom: 1px solid var(--border); flex: 0 0 auto;
@@ -1351,6 +1390,11 @@ code, pre, kbd {
 .video-source-badge.s-edited { color: var(--warn); border-color: #fcd34d; }
 .video-track-row-meta { line-height: 1.4; }
 .video-track-row-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+
+.frame-jump-input {
+  width: 64px; height: 28px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--panel); padding: 2px 6px; font-size: 12px; color: var(--text);
+}
 
 /* 视频导出页 */
 .video-kind-hint { display: block; margin-top: 2px; line-height: 1.4; }
@@ -1431,3 +1475,12 @@ label.check input[type="checkbox"] { width: auto; padding: 0; margin: 0; flex: 0
 .project-video-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
 .project-video-meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .video-task-sample ul { margin: 4px 0 0; padding-left: 18px; }
+
+/* Agent 自动模式：会话级模式切换、自动状态条与系统回执 */
+.agent-mode-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; flex: 0 0 auto; }
+.agent-mode-switch button { border: 0; background: transparent; color: var(--text-dim); font-size: 11px; padding: 1px 8px; cursor: pointer; }
+.agent-mode-switch button.active { background: var(--accent); color: #fff; }
+.agent-mode-switch button:disabled { opacity: 0.55; cursor: not-allowed; }
+.chat-auto-status { border-top: 1px solid var(--border); padding-top: 5px; }
+.chat-auto-note { display: flex; align-items: flex-start; gap: 6px; font-size: 11.5px; color: var(--text-dim); background: var(--panel-2); border: 1px dashed var(--border); border-radius: 6px; padding: 4px 8px; align-self: stretch; white-space: pre-wrap; }
+.chat-auto-note-tag { flex: 0 0 auto; color: var(--accent); font-weight: 600; }

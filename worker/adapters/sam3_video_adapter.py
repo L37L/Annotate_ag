@@ -71,6 +71,8 @@ class Sam3VideoAdapter(Adapter):
         gpus_to_use: Sequence[int] | None = None,
         vram_gb: float = 12.0,
         predictor_factory: Callable[..., Any] | None = None,
+        registry_root: str | Path | None = None,
+        base_model_id: str = "base-sam3",
     ):
         super().__init__(device=device, dtype=dtype)
         self.repo_path = Path(repo_path)
@@ -79,7 +81,13 @@ class Sam3VideoAdapter(Adapter):
         self.gpus_to_use = list(gpus_to_use) if gpus_to_use is not None else None
         self.vram_gb = float(vram_gb)
         self._predictor_factory = predictor_factory
+        self.registry_root = Path(registry_root) if registry_root else None
+        self.base_model_id = base_model_id
+        self.active_model_id = base_model_id
+        self._active_manifest: dict[str, Any] | None = None
         self.predictor: Any | None = None
+        self._detector: Any | None = None
+        self._base_state: dict[str, Any] = {}
         self._lock = threading.RLock()
         self._active_sessions: set[str] = set()
 
@@ -130,8 +138,143 @@ class Sam3VideoAdapter(Adapter):
             bpe_path=bpe,
             async_loading_frames=False,
         )
+        self._detector = self._find_detector(self.predictor)
+        self._snapshot_base()
         self._loaded = True
+        self.active_model_id = self.base_model_id
+        self._active_manifest = None
+        if self.registry_root is not None:
+            from annotate_ag.services import model_registry as mr
+
+            if self._detector is not None:
+                base = mr.ensure_base_manifest(
+                    self.registry_root, self.checkpoint, resolution=1008,
+                )
+                if mr.sha256_file(self.checkpoint) != base.get("sha256"):
+                    raise mr.ModelRegistryError("本地基座权重与注册表 sha256 不一致")
         logger.info("SAM3 视频模型加载完成（%.1fs）", time.time() - t0)
+
+    # ------------------------------------------------------------------ #
+    # 模型记忆：视频检测器 delta 热切换（单 GPU 预测器）
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _find_detector(predictor: Any) -> Any | None:
+        """定位视频预测器里的图像检测器模块（参数名与图片 SAM3 一致）。"""
+        model = getattr(predictor, "model", None)
+        candidates = []
+        if model is not None:
+            candidates.append(getattr(model, "detector", None))
+        candidates.append(getattr(predictor, "detector", None))
+        for det in candidates:
+            if det is not None and callable(getattr(det, "named_parameters", None)):
+                return det
+        return None
+
+    def _snapshot_base(self) -> None:
+        """保存检测器非 backbone 基座参数快照（与图片适配器同一口径）。"""
+        self._base_state = {}
+        det = self._detector
+        if det is None:
+            return
+        for key, param in det.named_parameters():
+            if key.startswith("backbone."):
+                continue
+            self._base_state[key] = param.detach().cpu().clone()
+
+    def _restore_base_params_locked(self) -> None:
+        self.active_model_id = self.base_model_id
+        self._active_manifest = None
+        det = self._detector
+        if det is None or not self._base_state:
+            return
+        import torch
+
+        params = dict(det.named_parameters())
+        with torch.no_grad():
+            for key, tensor in self._base_state.items():
+                param = params.get(key)
+                if param is not None:
+                    param.copy_(tensor.to(device=param.device, dtype=param.dtype))
+
+    def switch_model(self, model_id: str | None) -> str:
+        """切换到指定 delta；失败时恢复基座并抛错（由调用方决定是否回退）。"""
+        from annotate_ag.services import model_registry as mr
+
+        target = (model_id or "").strip() or self.base_model_id
+        with self._lock:
+            if not self._loaded:
+                self.load()
+            if target == self.active_model_id:
+                return target
+            if self.registry_root is None:
+                logger.warning("未配置 registry_root，视频模型 %s 无法加载，保持基座", target)
+                if self.active_model_id != self.base_model_id:
+                    self._restore_base_params_locked()
+                return self.active_model_id
+            if target == self.base_model_id:
+                self._restore_base_params_locked()
+                return self.active_model_id
+            world_size = int(getattr(self.predictor, "world_size", 1) or 1)
+            if world_size > 1:
+                raise mr.ModelRegistryError(
+                    f"视频预测器使用 {world_size} 张 GPU，暂不支持 delta 热切换"
+                )
+            det = self._detector or self._find_detector(self.predictor)
+            if det is None:
+                raise mr.ModelRegistryError("视频预测器缺少 detector 模块，无法加载 delta")
+            self._detector = det
+            if not self._base_state:
+                self._snapshot_base()
+            manifest = mr.load_manifest(self.registry_root, target)
+            if manifest.get("status") == "retired":
+                raise mr.ModelRegistryError(f"模型已退役: {target}")
+            tensors = mr.load_delta_tensors(self.registry_root, manifest)
+            params = dict(det.named_parameters())
+            mapped: dict[str, Any] = {}
+            for key, tensor in tensors.items():
+                if key.startswith("backbone."):
+                    raise mr.ModelRegistryError(
+                        f"视频模型 delta 不支持修改冻结 backbone: {key}"
+                    )
+                param_key = key if key in params else None
+                if param_key is None and key.startswith("detector."):
+                    cand = key[len("detector."):]
+                    if cand in params:
+                        param_key = cand
+                if param_key is None:
+                    raise mr.ModelRegistryError(f"delta key 不存在于视频模型: {key}")
+                if tuple(params[param_key].shape) != tuple(tensor.shape):
+                    raise mr.ModelRegistryError(
+                        f"delta 形状不匹配 {key}: {tuple(tensor.shape)} vs "
+                        f"{tuple(params[param_key].shape)}"
+                    )
+                mapped[param_key] = tensor
+            import torch
+
+            try:
+                with torch.no_grad():
+                    if self.active_model_id != self.base_model_id:
+                        # 切到另一个 delta 前先恢复基座，避免残留参数
+                        for key, tensor in self._base_state.items():
+                            param = params.get(key)
+                            if param is not None:
+                                param.copy_(tensor.to(device=param.device,
+                                                      dtype=param.dtype))
+                    for key, tensor in mapped.items():
+                        param = params[key]
+                        param.copy_(tensor.to(device=param.device, dtype=param.dtype))
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("视频 delta 应用失败，恢复基座: %s", target)
+                try:
+                    self._restore_base_params_locked()
+                except Exception:  # noqa: BLE001
+                    logger.exception("恢复视频基座参数失败")
+                raise mr.ModelRegistryError(f"delta 应用失败: {exc}") from exc
+            self.active_model_id = target
+            self._active_manifest = manifest
+            logger.info("SAM3 视频模型切换: %s", target)
+            return target
 
     def unload(self) -> None:
         with self._lock:
@@ -152,6 +295,10 @@ class Sam3VideoAdapter(Adapter):
                     pass
                 self.predictor = None
             self._loaded = False
+            self._detector = None
+            self._base_state = {}
+            self._active_manifest = None
+            self.active_model_id = self.base_model_id
             try:
                 import torch
 
@@ -163,7 +310,10 @@ class Sam3VideoAdapter(Adapter):
 
     def health(self) -> dict[str, Any]:
         data = super().health()
-        data.update({"sessions": len(self._active_sessions), "vram_gb": self.vram_gb})
+        data.update({
+            "sessions": len(self._active_sessions), "vram_gb": self.vram_gb,
+            "model_id": self.active_model_id,
+        })
         return data
 
     # ------------------------------------------------------------------ #
@@ -449,7 +599,8 @@ class Sam3VideoAdapter(Adapter):
             "prompt_frame": pf,
             "direction": direction,
             "seconds": round(time.time() - t0, 3),
-            "model": "sam3-video",
+            "model": self.active_model_id,
+            "model_id": self.active_model_id,
         }
 
     # ------------------------------------------------------------------ #

@@ -23,7 +23,11 @@ export default function AnnotationList({ classes }: AnnotationListProps) {
   const deleteSelected = useEditor((s) => s.deleteSelected)
   const clearAll = useEditor((s) => s.clearAll)
   const imageId = useEditor((s) => s.imageId)
+  const refineEnabled = useEditor((s) => s.refineEnabled)
+  const mediaKind = useEditor((s) => s.mediaKind)
   const updateAnnotation = useEditor((s) => s.updateAnnotation)
+  const isVideoFrame = mediaKind === 'video_frame'
+  const targetLabel = isVideoFrame ? '本帧标注' : '本图标注'
 
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
@@ -33,7 +37,7 @@ export default function AnnotationList({ classes }: AnnotationListProps) {
 
   /** 用当前框作为正样本提示，让 SAM 重新分割这条标注（改善边缘）。 */
   const refineSelected = async () => {
-    if (imageId == null || selected.length !== 1 || busy) return
+    if (!refineEnabled || imageId == null || selected.length !== 1 || busy) return
     const target = annotations.find((a) => a.uid === selected[0])
     if (!target) return
     setBusy(true)
@@ -77,8 +81,12 @@ export default function AnnotationList({ classes }: AnnotationListProps) {
     return (
       <div className="panel">
         <div className="panel-section">
-          <div className="panel-title">本图标注</div>
-          <div className="empty-hint small">这张图还没有标注。用画框工具或让 Agent 标注。</div>
+          <div className="panel-title">{targetLabel}</div>
+          <div className="empty-hint small">
+            {isVideoFrame
+              ? '这一帧还没有标注。用画框或多边形工具添加，保存后生成单帧人工轨道。'
+              : '这张图还没有标注。用画框工具或让 Agent 标注。'}
+          </div>
         </div>
       </div>
     )
@@ -88,7 +96,7 @@ export default function AnnotationList({ classes }: AnnotationListProps) {
     <div className="panel annotation-panel">
       <div className="panel-section grow">
         <div className="panel-title">
-          本图标注 <span className="muted">{annotations.length} 个</span>
+          {targetLabel} <span className="muted">{annotations.length} 个</span>
         </div>
         <div className="ann-list">
           {annotations.map((a) => {
@@ -127,7 +135,7 @@ export default function AnnotationList({ classes }: AnnotationListProps) {
 
       <div className="panel-section sticky-bottom">
         <div className="tool-row">
-          {selected.length === 1 && (
+          {refineEnabled && selected.length === 1 && (
             <button
               type="button"
               className="btn-ghost"

@@ -36,6 +36,11 @@ router = APIRouter()
 
 class SessionIn(BaseModel):
     title: str = ""
+    mode: str = ""
+
+
+class ModeIn(BaseModel):
+    mode: str = Field(description="manual | auto")
 
 
 class MessageIn(BaseModel):
@@ -57,9 +62,40 @@ class ConfirmIn(BaseModel):
 def create_session(project_id: str, body: SessionIn | None = None) -> dict:
     if repo.get_project(project_id) is None:
         raise HTTPException(status_code=404, detail="项目不存在")
-    session = repo.create_session(project_id=project_id,
-                                 title=(body.title if body else "") or "新对话")
-    return {"session": session}
+    mode = str((body.mode if body else "") or "manual").strip().lower()
+    if mode not in ("manual", "auto"):
+        raise HTTPException(status_code=400, detail="mode 只能是 manual 或 auto")
+    session = repo.create_session(
+        project_id=project_id,
+        title=(body.title if body else "") or "新对话",
+        mode=mode,
+    )
+    return {"session": _session_for_client(session)}
+
+
+@router.put("/agent/sessions/{session_id}/mode")
+def set_session_mode(session_id: str, body: ModeIn) -> dict:
+    """切换会话的手动/自动模式；自动模式只影响后续动作，不自动确认已有卡片。"""
+    mode = str(body.mode or "").strip().lower()
+    if mode not in ("manual", "auto"):
+        raise HTTPException(status_code=400, detail="mode 只能是 manual 或 auto")
+    session = repo.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if session.get("state") in ("auto_running", "waiting_task",
+                                "waiting_training", "auto_resume"):
+        raise HTTPException(status_code=409,
+                            detail="自动流程正在执行或等待中，请先停止再切换模式")
+    try:
+        lease = acquire_session_guard(session_id)
+    except AgentBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
+        repo.update_session(session_id, mode=mode)
+        current = repo.get_session(session_id)
+    finally:
+        lease.release()
+    return {"ok": True, "session": _session_for_client(current)}
 
 
 _PROBE_PENDING_FIELDS = ("probe_sheet_url", "probe_stats", "probe_context")
@@ -183,14 +219,44 @@ def agent_health() -> dict:
 
 @router.post("/agent/sessions/{session_id}/cancel")
 def cancel_session(session_id: str) -> dict:
-    """请求停止当前会话正在跑的这一轮。
+    """请求停止当前会话正在跑的这一轮；等待后台任务时停止自动续跑。
 
     取消信号在「工具轮次之间」和 probe 的逐图循环里生效；已经发出的 LLM
     请求通常无法中断，会等它返回后再停。不会删除已经产生的消息。
+    自动模式处于后台任务/训练等待态时，清除等待并回到 active；后台任务本身
+    不在这里取消（用户可在任务卡或任务 API 单独取消）。
     """
-    if repo.get_session(session_id) is None:
+    session = repo.get_session(session_id)
+    if session is None:
         raise HTTPException(status_code=404, detail="会话不存在")
     request_cancel(session_id)
+    if session.get("state") in ("waiting_task", "waiting_training", "auto_resume"):
+        try:
+            lease = acquire_session_guard(session_id)
+        except AgentBusy:
+            # 正在续跑的瞬间：取消事件已设置，续跑器下一轮也会看到状态变化
+            return {"ok": True, "message": "已请求停止；当前步骤结束后生效"}
+        try:
+            current = repo.get_session(session_id)
+            if current and current.get("state") in (
+                "waiting_task", "waiting_training", "auto_resume",
+            ):
+                wait = current.get("auto_wait_json") or {}
+                kind = str(wait.get("kind") or "") if isinstance(wait, dict) else ""
+                suffix = (
+                    "后台训练任务仍在运行" if kind == "training"
+                    else "后台任务仍在运行" if kind == "task"
+                    else "自动流程已停止"
+                )
+                repo.append_message(
+                    session_id, "system",
+                    content=f"自动模式已停止等待后续自动执行；{suffix}，可在任务/训练进度中查看或单独取消。",
+                    name="auto",
+                )
+                repo.update_session(session_id, state="active",
+                                    pending=None, auto_wait=None)
+        finally:
+            lease.release()
     return {"ok": True, "message": "已请求停止；当前步骤结束后生效"}
 
 
@@ -251,11 +317,24 @@ def reset_agent_memories(project_id: str) -> dict:
     return {"ok": memory.reset(user_id=memory_user_id(project_id))}
 
 
+_AUTO_ACTIVE_STATES = ("auto_running", "waiting_task", "waiting_training", "auto_resume")
+
+
+def _ensure_not_auto_busy(session: dict | None) -> None:
+    if session is not None and session.get("state") in _AUTO_ACTIVE_STATES:
+        raise HTTPException(
+            status_code=409,
+            detail="自动模式正在执行或等待后台任务，请先停止或等待完成后再发送新消息",
+        )
+
+
 @router.post("/agent/sessions/{session_id}/messages")
 def send_message(session_id: str, body: MessageIn) -> dict:
     """发一条消息，跑到 Agent 停下（说完 或 挂起等确认）。"""
-    if repo.get_session(session_id) is None:
+    session = repo.get_session(session_id)
+    if session is None:
         raise HTTPException(status_code=404, detail="会话不存在")
+    _ensure_not_auto_busy(session)
 
     try:
         loop = AgentLoop(session_id)
@@ -462,8 +541,10 @@ def _start_agent_stream(
 @router.post("/agent/sessions/{session_id}/messages/stream")
 def send_message_stream(session_id: str, body: MessageIn) -> StreamingResponse:
     """发一条消息并以 SSE 流式返回模型增量与工具进度；最终事件 done 带完整结果。"""
-    if repo.get_session(session_id) is None:
+    session = repo.get_session(session_id)
+    if session is None:
         raise HTTPException(status_code=404, detail="会话不存在")
+    _ensure_not_auto_busy(session)
     return _start_agent_stream(
         session_id,
         lambda loop: loop.send(body.content),

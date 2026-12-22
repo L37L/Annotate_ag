@@ -901,7 +901,8 @@ def tool_schemas() -> list[dict[str, Any]]:
         tool_schema(
             "get_model_state",
             "查看项目当前标注使用的模型（含来源说明）以及可选模型、自动化开关、"
-            "模型训练状态（已确认图片、覆盖类别、train/val/gate 计数、最近训练任务）。"
+            "模型训练状态（已确认图片/视频确认帧数、覆盖类别、train/val/gate 计数、"
+            "最近训练任务）。视频项目按人工确认轨道帧统计与训练。"
             "讨论切换模型、回滚、微调训练前先调用本工具，不要凭记忆猜模型 id。",
             {},
         ),
@@ -919,9 +920,10 @@ def tool_schemas() -> list[dict[str, Any]]:
         tool_schema(
             "start_training",
             "提交项目级多类模型微调训练（必须经用户确认后才会入队）。"
-            "使用项目内整图已确认的全部类别标注训练一个模型；受已确认图片数、"
-            "train/val/gate 最少样本、数据指纹去重与单并发限制。训练完成后按类别闸门评估，"
-            "通过类别在自动绑定开启时自动上线。不要用它重跑标注任务。",
+            "图片项目使用整图已确认的全部类别标注；视频项目使用人工确认（verified/manual/"
+            "edited/imported）轨道在规范分析帧上的 bbox。一次训练一个模型；"
+            "受已确认图片/帧数、train/val/gate 最少样本、数据指纹去重与单并发限制。"
+            "训练完成后按类别闸门评估，通过类别在自动绑定开启时自动上线。不要用它重跑标注任务。",
             {
                 "reason": {
                     "type": "string",
@@ -1803,6 +1805,15 @@ class ToolRegistry:
             "counts": video_store.video_track_counts(int(video["id"])),
         }
 
+    def _notify_video_training(self) -> None:
+        """视频轨道人工确认/修改后检查自动训练（模型记忆同步）。"""
+        try:
+            from ..services import video_tasks
+
+            video_tasks.notify_track_change(self.ctx.project_id)
+        except Exception:  # noqa: BLE001 - 不阻断轨道操作
+            pass
+
     def _verify_tracks(self, track_ids: list[int], verified: bool = True) -> dict[str, Any]:
         from .. import db
         from ..services import video_store
@@ -1826,6 +1837,7 @@ class ToolRegistry:
                 db.emit_event("video_track_updated", {
                     "video_id": int(tr["video_id"]), "track_id": int(tid),
                 })
+        self._notify_video_training()
         return {
             "ok": True,
             "verified": bool(verified),
@@ -1860,6 +1872,7 @@ class ToolRegistry:
             })
         if not updated:
             raise ToolError("这些轨道不存在或不属于当前项目")
+        self._notify_video_training()
         return {
             "ok": True,
             "class_id": int(cls["id"]),
@@ -1904,6 +1917,8 @@ class ToolRegistry:
                 continue
             if video_store.soft_delete_track(int(tid)):
                 deleted.append(int(tid))
+        if deleted:
+            self._notify_video_training()
         return {
             "ok": True,
             "deleted": len(deleted),
@@ -1928,6 +1943,7 @@ class ToolRegistry:
                 restored.append(tid)
         if not restored:
             raise ToolError("这些轨道不存在或没有处于已删除状态")
+        self._notify_video_training()
         return {
             "ok": True,
             "restored": len(restored),
@@ -3869,11 +3885,18 @@ class ToolRegistry:
             "training": {
                 "status": training.get("status"),
                 "reason": training.get("reason") or "",
+                "media_type": training.get("media_type") or self.media_type,
+                "confirmed_unit": training.get("confirmed_unit") or (
+                    "帧" if self.is_video else "张"),
                 "can_manual": bool(training.get("can_manual")),
                 "manual_reason": training.get("manual_reason") or "",
                 "confirmed_images": training.get("confirmed_images"),
+                "confirmed_frames": training.get("confirmed_frames",
+                                                 training.get("confirmed_images")),
+                "confirmed_tracks": training.get("confirmed_tracks", 0),
                 "min_images": training.get("min_images"),
                 "min_manual_images": training.get("min_manual_images"),
+                "max_video_frames": training.get("max_video_frames", 0),
                 "covered_classes": training.get("covered_classes") or [],
                 "counts": training.get("counts") or {},
                 "positive_counts": training.get("positive_counts") or {},
@@ -3936,9 +3959,16 @@ class ToolRegistry:
             raise ToolError("当前已确认数据（相同数据指纹）已经训练过，无需重复提交；"
                             "补充或修正已确认标注后再训练。")
         training_payload = {
+            "media_type": state.get("media_type") or self.media_type,
+            "confirmed_unit": state.get("confirmed_unit") or (
+                "帧" if self.is_video else "张"),
             "confirmed_images": state.get("confirmed_images"),
+            "confirmed_frames": state.get("confirmed_frames",
+                                          state.get("confirmed_images")),
+            "confirmed_tracks": state.get("confirmed_tracks", 0),
             "min_images": state.get("min_images"),
             "min_manual_images": state.get("min_manual_images"),
+            "max_video_frames": state.get("max_video_frames", 0),
             "covered_classes": state.get("covered_classes") or [],
             "classes": state.get("classes") or [],
             "counts": state.get("counts") or {},
@@ -3953,6 +3983,7 @@ class ToolRegistry:
         return {
             "needs_confirmation": True,
             "action": "start_training",
+            "media_type": state.get("media_type") or self.media_type,
             "training": training_payload,
             "note": "已生成训练确认卡片，等待用户确认。确认前不要声称已提交训练；"
                     "训练是一个项目级多类模型，完成后按类别闸门评估，不会自动重跑标注。",

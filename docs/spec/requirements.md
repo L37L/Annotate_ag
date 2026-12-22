@@ -1,6 +1,6 @@
 # Annotate_ag 需求文档
 
-> 版本：0.2.22（2026-12-21）
+> 版本：0.2.25（2026-12-22）
 > 一句话：用自然语言驱动 SAM3，完成图像检测/分割标注、复核与导出的视觉标注工作台。
 
 ---
@@ -202,12 +202,31 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | R71 | 视频导出三形态与预览/历史（单视频不划分） | `VideoExportSpec`/`VideoExportIn` 支持 `kind=coco-video / frame-dataset / overlay-mp4`、帧选择（`frame_start/frame_end/frame_stride/only_annotated_frames`）、`only_verified/include_empty`、`video_mode=symlink / copy / none`、`segmentation_format=rle / polygon`、`frame_size/frame_max_side`、`image_format`、`overlay_fps/burn_score`、`materialize_frames`、`output_name/class_names`；移除 split_mode/ratios/seed/stratified，`VideoExportIn.video_ids` 最多一个 id。`POST /api/projects/{pid}/export/preview` 返回视频/帧/轨道/标注计数、类别分布、警告、输出目录与产物树（不写盘、无 split 字段）；执行生成：COCO-Video JSON（`videos/images/annotations`，固定 `split=all`、`annotations/instances_all.json`）、抽帧数据集（复用 YOLO detect/segment、COCO、VOC、LabelMe 导出器，`SplitOptions(mode="none")`，帧图按 `video_stem_<frame>.jpg/png` 落盘）、叠加预览 MP4（H.264 yuv420p，mask/框/类别/轨道号/可选分数）。`dataset_stats.json` 与导出历史带 `media_type`/`export_kind`；`ExportCard` 泛化为媒体感知，视频分支实时预览视频/帧/轨道/标注并确认执行；`ExportPage` 的 `VideoExportPanel` 同步移除切分设置 |
 | R72 | 视频 Agent 对话流程（与图片复用） | 视频项目与图片共用 `AgentPanel`、SSE、确认卡片、幂等与会话恢复协议；`ToolRegistry` 按 `project.media_type` 分派并拒绝跨媒体工具：`folder_stats`/`list_images_sample` 返回唯一视频/抽样分析帧；`probe_prompt` 抽取最多 8 个规范分析帧复用图片 SAM3 探测内核/统计/拼图（`media_type=video`、`probe_mode=sampled_analysis_frames`、拒绝 tiling/compare_tiling/probe_variants）；`create_task` 强制先有同 prompt 的视频 probe 缓存并生成 `action=create_task/media_type=video` 计划卡（提示帧/置信度/最小轨道帧数/传播方向/替换自动轨道）；新增 `list_tracks`/`verify_tracks`/`change_track_class`/`delete_tracks`（`action=delete_tracks` 确认卡）/`restore_tracks`，均做项目归属校验与软删除/恢复；`export_dataset` 生成视频导出卡（拒绝 split_mode/ratios）；`list_exports` 带媒体类型。`AgentLoop` 按媒体组装提示词（`prompts/video.md`）与项目上下文，确认分支调用 `services/media.py` 统一任务/导出入口，`_resolve_delete_tracks` 确认后软删除并触发前端刷新。前端 `AgentPanel` 按 `mediaType` 分派 `VideoPlanCard`（无图片 tiling/precision/NMS/张数控件）、`DeleteCard` 轨道模式、`TaskResultCard` 视频轨道/帧统计、`ExportCard` 视频分支；流式草稿独立 `AgentStreamDraft` 组件（约 20fps、仅局部重绘）且历史 `ChatBubble` memo 化，Agent 思考/回复期间不阻塞视频播放；工作台右侧 `AgentPanel` 的 `onDataChanged` 刷新项目/视频/轨道/当前帧 |
 
+### 3.21 视频模型记忆与微调同步（2026-12-21）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R73 | 视频训练数据口径与自动触发 | `services/video_training_data.py` 提供 `confirmed_video_counts` / `select_video_dataset` / `build_video_dataset`，`services/training_data.py::select_project_dataset` 等按 `project.media_type` 分派。仅人工确认轨道（`verified/manual/edited/imported`，纯 `auto` 轨道排除）的轨道帧进入训练；按帧去重并合并同帧多轨，源视频像素 bbox 换算/clamp 到规范分析帧坐标，帧上缺失的覆盖类别作为负样本；多类 COCO prompt 取 `name_en`（缺失用中文名并记录 warning，重复 prompt 明确报错）；最多 `model_memory.training.max_video_frames`（默认 200）帧均匀抽样；按连续时间段 `video_group_frames`（默认 8）分组划分 train/val/gate，整组不跨集合且 gate/val 至少满足 `min_gate_images`/`min_val_images` 帧；`build_video_dataset` 从分析帧缓存硬链接/复制实际帧并生成多类 COCO、`manifest.json`/`dataset_manifest.json`（含 `media_type=video`、轨道/视频/帧号/分组）。轨道确认、改类、删除、恢复、人工新增后调用 `video_tasks.notify_track_change` → `model_training.maybe_enqueue_on_labels`，按已确认帧数门槛、数据指纹、冷却/配额/单并发与开关自动触发训练并写 `training_run.config_json.media_type=video`；`training_state`/`training_hint` 与 Agent `get_model_state`/`start_training` 返回帧口径字段（`confirmed_unit`、`confirmed_frames`、`confirmed_tracks`、`max_video_frames`），确认卡片/提示显示“已确认 N 帧”、视频最多抽样帧数与已确认轨道数 |
+| R74 | 训练产物媒体隔离与视频任务模型绑定 | 训练产物 delta `source`、manifest/metrics 与 API provenance 记录 `media_type`；`model_options`/模型状态对媒体类型与项目不一致的模型标记禁用并给出原因；共享模型匹配只允许同媒体类型，视频项目以 `video.sha1` 与 `video:{abs_path}` 重叠检测，`redacted_artifact`/`share_model_manifest_view` 保留 `media_type`；影子路由 `model_router.enqueue_async`/`process_run` 暂只处理图片项目（视频写 skipped）。`services/video_tasks.py::_resolve_task_model` 解析视频任务模型：显式 `method.model_id` > 所有类别绑定同一模型 > 基座；命中类别绑定时且请求未显式给阈值则写入绑定阈值并标 `threshold_source=binding`，结果写入 `spec.method.model_id`、payload `model_id` 与 `task.model_id`；混合绑定回退基座，异常回退基座；交互 `add_track` 通过 `_resolve_class_model_id` 将目标类绑定模型写入 `job.spec_json.model_id`；`video_tasks.summarize` 返回 `model_id`，`video_store.create_video_task` 持久化 `task.model_id` |
+| R75 | 视频 worker delta 热切换、工作台与 Agent 同步 | `Sam3VideoAdapter.switch_model` 在单 GPU 主进程 detector（`Sam3ImageOnVideoMultiGPU`）上加载 registry 校验 base manifest 与 safetensors delta（key 兼容 `detector.` 前缀、拒绝 `backbone.*` 与形状不符），应用前恢复 CPU 基座快照，失败恢复基座并报错；`world_size>1` 不支持热切换报 `ModelRegistryError`；`worker/server.py` 在 `model_memory.enabled` 时把 `registry_root` 传给视频适配器；`worker/video_pull.py::VideoJobRunner._switch_model` 在 `annotate`/`add_track` 作业执行前按 spec 的 `model_id` 切换，异常回退基座并在结果/meta 记录 `model_requested`/`model_fallback`/`model_fallback_reason`，轨道/部分结果写实际模型。前端视频工作台渲染 `ModelStateCard` 与 `TrainingProgress`，`AgentPanel` 模型操作确认卡片与训练进度按视频显示“帧/已确认帧/已确认轨道/最多抽样帧数”；`agent/prompts/video.md` 增加视频模型微调/选择/回滚说明，模型工具（`get_model_state`/`get_training_status`/`start_training`/`select_model`/`rollback_model`/`set_model_automation`）可用且遵守确认卡片与媒体匹配限制。`configs/default.yaml` 增加 `model_memory.training.max_video_frames` 与 `video_group_frames`；新增 `tests/test_video_training.py` 覆盖帧级数据/分组/抽样/建集、确认触发自动训练/闸门绑定/任务解析/API 选项隔离/Agent 工具、适配器 delta 切换恢复与回退 |
+
+### 3.22 视频逐帧/关键帧复核编辑（2026-12-21）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R76 | 视频帧级编辑（单工作台） | 不新增表、不迁移 schema，帧级修改直接落 `video_track_frame` 并维护 `video_track` 统计。`services/video_store.py` 新增 `frame_editor_payload` / `frame_editor_fingerprint` / `replace_frame_annotations` 及内部辅助：编辑器坐标统一为规范分析帧像素，服务端与源视频像素（bbox/polygon）互转；整帧 PUT 按 `track_id` diff，仅改当前帧观测，不改其他帧；原 `auto` 轨道被改框/改轮廓/删单帧/新增单帧后变 `edited`，其他来源保留并在 `meta_json.frame_edits` 记录帧号与计数审计；改类别仍按整条轨道生效；删除帧观测后重算 `start_frame/end_frame/frame_count/area_avg/score`，轨道无帧则软删除；没有 `track_id` 的新标注创建单帧 `source=manual`、`prompt='manual:frame'`、`track_key=manual:*` 轨道。mask 生命周期：几何未改保留原 mask；多边形 ≥3 点用 `utils/polygons.py::polygon_to_mask` + `utils/rle.py::encode` 生成分析分辨率 RLE 并保存源像素 polygon；仅改框清空 polygon/mask 存 bbox-only。乐观锁指纹含 `video_id/frame_index` 与当前帧观测（track/class/source/bbox/polygon/mask 摘要/尺寸），不一致返回 409。保存成功按变更发 `video_track_updated` / `video_track_deleted` 并调用 `video_tasks.notify_track_change` 触发训练检查；变化自动进入 `video_training_data.select_video_dataset` 与视频导出链路。API：`GET /api/videos/{id}/frames/{frame_index}/image`（规范分析帧 JPEG，缓存命中只读 manifest+stat，缓存生成按目录加锁）、`GET/PUT /api/videos/{id}/frames/{frame_index}/editor`（payload/整帧保存）；`video_schemas.py` 增加 `VideoFrameAnnotationIn`/`VideoFrameEditIn`；不提供独立复核队列端点。前端不设独立视频复核页：`App.tsx::ProjectReviewRoute` 对视频项目的旧 `/review` 链接重定向回工作台，`VideoWorkspacePage` 中间在「播放 / 编辑本帧」间切换，进入编辑暂停视频并复用 `EditorToolbar` + `AnnotationCanvas`，左栏当前帧标注复用 `AnnotationList`、类别管理弹窗复用 `ClassPanel`，轨道行「定位」「帧编辑」与 `?frame=` 定位，时间轴/帧导航切帧与退出前做 dirty 保存/取消，离开页面有 beforeunload 提醒，分析帧加载失败显示错误与重试；`editorStore` 扩展 `mediaKind/docKey/videoId/frameIndex/displayUrl/thumbnailUrl/refineEnabled/docMeta` 与 `loadVideoFrame`/视频帧保存分支，图片路径保持原行为，视频帧模式隐藏 SAM 点/框与 AI 精修。确认/取消确认保持轨道级并只在左侧轨道面板执行，帧保存只改当前帧几何/来源，不自动确认轨道；轨道级确认/改类/删除/恢复前若当前帧有未保存修改先保存再执行并刷新编辑器。第一版不做 tracker 重传播、轨道拆分/合并/关键帧插值、帧级独立类别或帧编辑页 SAM 精修。新增 `tests/test_video_frame_edit.py` 覆盖坐标换算/mask/帧级覆盖/清空 mask/多边形 RLE/来源与审计/乐观锁 409/删除单帧与删空软删/新增单帧轨道/训练数据指纹与导出预览联动/`notify_track_change` |
+
+### 3.23 Agent 自动模式（2026-12-22）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R77 | Agent 自动模式（自动规划→标注→导出确认） | 会话级模式 `agent_session.mode`（`manual|auto`，默认 `manual`，SSE/API 面板可切换并持久化；`auto_running/waiting_task/waiting_training/auto_resume` 期间禁止切换/发新消息）。自动模式由服务端判定权限：`AUTO_APPROVE_ACTIONS`（`create_task` 含图片/视频/对比、`delete_annotations`、`delete_tracks`、`start_training`、`select_model`、`rollback_model`、`set_model_automation`）自动执行，`EXTERNAL_CONFIRM_ACTIONS`（`export_dataset` 写盘）及未知动作保持人工确认卡片；`ask_human` 在自动模式被拒绝并回灌提示，要求模型自行采用合理默认值继续。`AgentLoop` 抽取 `_execute_pending` 供手动确认与自动执行共用；`_run` 自动执行内部动作时写回实际 tool 结果、追加 `role=system` 自动执行回执（类别/范围/结果摘要，模型上下文以系统通知前缀承载）、发 `agent_auto_approved` SSE 事件；自动模式下在 `create_task`/`start_training` 产生异步任务时闭合 tool_call、写会话 `waiting_task`/`waiting_training` 与 `auto_wait_json` 并结束本轮，不在 LLM/HTTP 线程长等。新增 `services/agent_auto.py` 后台续跑器（`agent.auto_poll_seconds` 默认 2s，API lifespan `resume_pending` 启动）：轮询等待态会话，调用 `media.task_status`/`media.summarize_task` 或 `model_training.get_run` 判定任务/训练终态，后台任务结束或失败后通过 `session_guard` 调用 `AgentLoop.continue_auto` 追加系统通知并唤醒模型继续；核心自动流程为计划文字→自动建任务→等待完成→汇总→调用 `export_dataset` 生成导出确认卡片并挂起等待用户点击确认（确认前不写盘）。API 新增 `PUT /api/agent/sessions/{id}/mode`；`/cancel` 在等待态清除等待并提示后台任务仍在运行（不取消 worker 任务本身）；启动时 `auto_running` 会话转入 `auto_resume` 并在系统提示“检查任务/标注/导出历史后再继续”，连续恢复中断超过 2 次则停下提示，避免循环。前端 `AgentPanel` 增加手动/自动切换、自动状态条（执行/等待任务进度/训练/恢复）+ 停止按钮、自动态会话轮询（刷新续跑后的消息与导出卡片）、系统自动回执紧凑样式；导出确认卡片保持原交互绝不自动点击；手动模式既有确认卡片/幂等/取消行为不变。`agent/prompts/system.md`、`video.md` 增加模式说明，上下文末尾按模式注入自动模式规则；`configs/default.yaml` 增加 `agent.auto_poll_seconds`。自动模式提示词与训练完成通知明确：用户要求「微调模型后重新标注」时，训练完成后先检查闸门/模型绑定（必要时自动切换）并创建重新标注任务，等重新标注任务完成后再生成导出确认卡片，不得训练完直接导出旧标注。新增 `tests/test_agent_auto_mode.py`（7 项）与 `tests/test_video_backend.py` 自动视频续跑用例，覆盖模式 API/持久化、手动回归、自动建任务等待/续跑/导出确认、ask_human 拒绝、内部动作白名单、导出永不自动、训练等待续跑、取消等待、启动恢复与重试上限、视频等待续跑 |
 ---
 
 ## 4. 非目标
 
 - 不做在线图片上传/云盘同步：图片必须在 API 所在机器的允许目录内；
-- 不做通用标注平台（不覆盖文本、音频；视频仅支持独立视频项目的目标跟踪/轨道复核/导出，不做图片+视频混合项目、一项目多视频、逐帧手绘、轨道精修/拆分合并；Agent 视频首版覆盖主流程与轨道复核清理，不包含 VLM 轨道复核；交互拉框/加点仍在前端画面完成）；
+- 不做通用标注平台（不覆盖文本、音频；视频仅支持独立视频项目的目标跟踪/轨道复核/导出，不做图片+视频混合项目、一项目多视频；视频支持轨道级复核与逐帧/关键帧框/多边形/单帧增删的覆盖编辑，第一版不做 tracker 重传播、轨道拆分/合并/关键帧插值、帧级独立类别或帧编辑页 SAM 精修；Agent 视频首版覆盖主流程与轨道复核清理，不包含 VLM 轨道复核；交互拉框/加点仍在前端画面完成）；
 - 不替代人工做最终确认：自动标注和视觉结论都只是「证据」；
 - 不承诺全自动零复核：低置信/遮挡/边界样本仍需要人看；
 - 模型记忆权重管理仍处于离线验证阶段：阶段 0 的模型动物园、项目套件与 oracle
@@ -242,6 +261,11 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 - 阶段 4 共享模型需显式授权，目标项目必须用自己的数据按类别重新过 probe 闸门并
   通过数据重叠检测；撤回后所有绑定回退基座；GC 仅删除无引用且超保留期的产物，
   删除前归档审计。
+- 视频模型训练仅使用人工确认轨道（`verified/manual/edited/imported`）的帧，
+  自动轨道不入训；默认最多抽样 200 帧进入训练，按连续时间段 `video_group_frames`
+  分组避免相邻帧泄漏；视频 delta 热切换仅支持单 GPU 视频 predictor，多 GPU
+  (`world_size>1`) 报错回退基座；视频项目暂不启用影子路由，跨项目共享视频模型
+  仍受媒体匹配与目标项目按类 probe 闸门约束（无视频自动 probe 链路时不会自动绑定）。
 
 ---
 

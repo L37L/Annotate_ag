@@ -196,6 +196,13 @@ def video_result(body: VideoResultIn) -> dict[str, Any]:
             "video_track_created",
             {"video_id": int(body.video_id), "track_id": track_id},
         )
+        try:
+            from ..services import video_tasks
+
+            video_tasks.notify_track_change(str(video["project_id"]))
+        except Exception:  # noqa: BLE001 - 不影响结果回传
+            logger.warning("人工新增轨道后检查自动训练失败 video=%s", body.video_id,
+                           exc_info=True)
         return {"ok": True, **out, **done}
 
     # 自动标注：允许最终消息直接携带 tracks_by_class（也兼容只走 partial_result）

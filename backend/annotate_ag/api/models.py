@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from ..db import rows_to_dicts, query_all
+from ..db import query_all, query_one, rows_to_dicts
 from ..services import model_registry as mr
 from ..services import model_router as router_mod
 from ..services import model_training as training_mod
@@ -23,6 +23,17 @@ SOURCE_LABELS = {
     "auto": "自动闸门",
     "retract": "共享撤回回退",
 }
+
+
+def _project_media_type(project_id: str) -> str:
+    row = query_one("SELECT media_type FROM project WHERE id=?", (project_id,))
+    if row is None:
+        return "image"
+    return str(row["media_type"] or "image")
+
+
+def _media_unit(media_type: str) -> str:
+    return "帧" if str(media_type or "image") == "video" else "张"
 
 
 def _source_label(source: str) -> str:
@@ -76,6 +87,7 @@ def _artifact_provenance(project_id: str, model_id: str,
             "label": "SAM3 基座模型",
             "description": "SAM3 基座预训练模型，未使用本项目数据微调",
             "classes": [], "scope": "base", "status": "base",
+            "media_type": "",
             "prompt_map": {}, "counts": {}, "positive_counts": {},
             "class_counts": {}, "data_fingerprint": "", "created_at": None,
             "gate": {},
@@ -86,7 +98,8 @@ def _artifact_provenance(project_id: str, model_id: str,
         return {
             "model_id": model_id, "kind": "missing", "label": model_id,
             "description": "模型不在注册表中", "classes": [], "scope": "",
-            "status": "missing", "prompt_map": {}, "counts": {},
+            "status": "missing", "media_type": "",
+            "prompt_map": {}, "counts": {},
             "positive_counts": {}, "class_counts": {}, "data_fingerprint": "",
             "created_at": None, "gate": {},
         }
@@ -99,6 +112,7 @@ def _artifact_provenance(project_id: str, model_id: str,
             "data_fingerprint": src.get("data_fingerprint"),
             "prompt": src.get("prompt"),
             "counts": src.get("counts"),
+            "media_type": src.get("media_type") or "image",
         }
     else:
         src_public = src
@@ -108,6 +122,8 @@ def _artifact_provenance(project_id: str, model_id: str,
             kind = "shared"
         else:
             kind = "manual"
+    media_type = str(src_public.get("media_type") or "image")
+    unit = _media_unit(media_type)
     classes = list(art.get("classes_json") or [])
     metrics = art.get("metrics_json") or {}
     gate = metrics.get("gate") or {}
@@ -130,11 +146,13 @@ def _artifact_provenance(project_id: str, model_id: str,
     class_counts = src_public.get("class_counts") or metrics.get("class_counts") or {}
     fp = str(src_public.get("data_fingerprint") or "")
     if kind == "project_train":
-        desc = (f"本项目训练 · 覆盖类别 {'、'.join(classes) or '—'} · "
-                f"训练/验证/gate 图片 {counts.get('train', 0)}/{counts.get('val', 0)}/"
+        desc = (f"本项目{'视频' if media_type == 'video' else ''}训练 · "
+                f"覆盖类别 {'、'.join(classes) or '—'} · "
+                f"训练/验证/gate {unit} {counts.get('train', 0)}/{counts.get('val', 0)}/"
                 f"{counts.get('gate', 0)} · 数据指纹 {fp[:8]}")
     elif kind == "shared":
-        desc = (f"共享模型 · 覆盖类别 {'、'.join(classes) or '—'} · "
+        desc = (f"共享模型（{'视频' if media_type == 'video' else '图片'}） · "
+                f"覆盖类别 {'、'.join(classes) or '—'} · "
                 f"数据指纹 {fp[:8] or '—'}")
     else:
         desc = f"手动导入模型 · 覆盖类别 {'、'.join(classes) or '—'}"
@@ -146,6 +164,7 @@ def _artifact_provenance(project_id: str, model_id: str,
         "classes": classes,
         "scope": scope,
         "status": art.get("status"),
+        "media_type": media_type,
         "prompt_map": art.get("prompt_map_json") or {},
         "counts": counts,
         "positive_counts": positive_counts,
@@ -158,7 +177,9 @@ def _artifact_provenance(project_id: str, model_id: str,
 
 
 def _model_options(project_id: str, project_classes: list[str],
-                   artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                   artifacts: list[dict[str, Any]],
+                   media_type: str | None = None) -> list[dict[str, Any]]:
+    project_media = str(media_type or _project_media_type(project_id) or "image")
     options: list[dict[str, Any]] = [{
         "model_id": mr.BASE_MODEL_ID,
         "label": "SAM3 基座模型",
@@ -166,6 +187,7 @@ def _model_options(project_id: str, project_classes: list[str],
         "kind": "base",
         "status": "base",
         "scope": "base",
+        "media_type": "",
         "classes": [],
         "bindable_classes": list(project_classes),
         "disabled": False,
@@ -178,6 +200,7 @@ def _model_options(project_id: str, project_classes: list[str],
         if mid == mr.BASE_MODEL_ID or art.get("status") == "retired":
             continue
         src = art.get("source_json") or {}
+        art_media = str(src.get("media_type") or "image")
         owner = str(src.get("project_id") or "")
         is_shared_cross = art.get("scope") == "shared" and owner and owner != project_id
         model_classes = {str(c).lower() for c in (art.get("classes_json") or [])}
@@ -190,7 +213,13 @@ def _model_options(project_id: str, project_classes: list[str],
         covered = [orig for low, orig in lower_project.items() if low in model_classes]
         bindable = list(covered)
         disabled_reason = ""
-        if overlap.get("overlap"):
+        if art_media != project_media:
+            disabled_reason = (
+                f"模型训练于{'视频' if art_media == 'video' else '图片'}项目，"
+                f"不能用于当前{'视频' if project_media == 'video' else '图片'}项目"
+            )
+            bindable = []
+        elif overlap.get("overlap"):
             disabled_reason = (f"与来源项目数据重叠（sha {overlap.get('sha_overlap', 0)}/"
                                f"group {overlap.get('group_overlap', 0)}），不可使用")
             bindable = []
@@ -212,6 +241,7 @@ def _model_options(project_id: str, project_classes: list[str],
             "kind": prov["kind"],
             "status": art.get("status"),
             "scope": art.get("scope"),
+            "media_type": art_media,
             "classes": list(art.get("classes_json") or []),
             "bindable_classes": bindable,
             "disabled": bool(disabled_reason),

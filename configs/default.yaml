@@ -80,6 +80,9 @@ model_memory:
     gate_gain_min: 0.02
     gate_drop_max: 0.01
     retention_days: 30
+    # 视频项目：从已确认轨道帧中最多均匀抽样多少帧训练；相邻帧按时间段分组划分
+    max_video_frames: 200
+    video_group_frames: 8
 
 storage:
   thumbnail_size: 256          # 网格缩略图边长（px）
@@ -243,6 +246,9 @@ agent:
   # 幂等占坑的 stale 回收：begin() 后进程崩溃（kill -9/重启），
   # 超过这么多秒的 running 记录允许被同一个键重新占坑。0=不回收。
   confirm_stale_seconds: 300
+
+  # 自动模式后台续跑器轮询间隔（秒）：等待中的标注任务/训练到达终态后唤醒会话。
+  auto_poll_seconds: 2
 
   # 单轮会话预算（按一条用户消息到 Agent 回复结束计）。0=不限制。
   # 超限时会干净停止：未执行的工具调用也会补齐成结构化错误，历史保持合法。

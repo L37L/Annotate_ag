@@ -49,6 +49,9 @@ DEFAULT_TRAINING = {
     "gate_gain_min": 0.02,
     "gate_drop_max": 0.01,
     "retention_days": 30,
+    # 视频项目：从已确认轨道帧中最多抽取多少帧训练；相邻帧按时间段分组划分
+    "max_video_frames": 200,
+    "video_group_frames": 8,
 }
 
 
@@ -306,12 +309,16 @@ def _already_trained(project_id: str, fingerprint: str) -> bool:
 
 def _validate_selection(selection: dict[str, Any], cfg, *, auto: bool) -> tuple[bool, str]:
     settings = training_settings(cfg)
+    is_video = str(selection.get("media_type") or "image") == "video"
+    unit = "帧" if is_video else "张"
     positives = sum(int(v) for v in selection.get("positive_counts", {}).values())
     need = int(settings["min_images"] if auto else settings["min_manual_images"])
     if not selection.get("classes"):
+        if is_video:
+            return False, "没有可训练的已确认轨道（需人工确认/导入的轨道）"
         return False, "没有可训练的已确认标注（需人工确认/导入的 bbox）"
     if positives < need:
-        return False, f"已确认图片不足：{positives} < {need}"
+        return False, f"已确认{unit}不足：{positives} < {need}"
     pc = selection.get("positive_counts", {})
     if pc.get("train", 0) <= 0 or pc.get("val", 0) <= 0:
         return False, "训练/验证集没有足够正样本，无法训练"
@@ -361,6 +368,8 @@ def request_run(
             project_id,
             min_gate=int(settings["min_gate_images"]),
             min_val=int(settings["min_val_images"]),
+            max_frames=int(settings.get("max_video_frames", 200)),
+            group_frames=int(settings.get("video_group_frames", 8)),
         )
     except ValueError as exc:
         return {"created": False, "run": None, "reason": str(exc)}
@@ -377,8 +386,10 @@ def request_run(
                 "data_fingerprint": fp}
 
     class_names = [c["name"] for c in selection["classes"]]
+    media_type = str(selection.get("media_type") or "image")
     config = {
         "prompt_source": "name_en", "modality": "bbox-only",
+        "media_type": media_type,
         "classes": class_names,
         "prompt_map": selection.get("prompts", {}),
         "min_images": int(settings["min_images"] if auto else settings["min_manual_images"]),
@@ -403,12 +414,16 @@ def request_run(
 
 
 def shared_match_for(project_id: str, class_names: list[str], cfg=None) -> list[dict[str, Any]]:
-    """目标项目可复用的共享模型：覆盖所需全部类别、未退役、无数据重叠。"""
+    """目标项目可复用的共享模型：媒体类型一致、覆盖类别、未退役、无数据重叠。"""
     required = {str(c).lower() for c in class_names if c}
     if not required:
         return []
+    project_media = td.project_media_type(project_id)
     out = []
     for art in mr.shared_models(cfg=cfg):
+        src_media = str((art.get("source_json") or {}).get("media_type") or "image")
+        if src_media != project_media:
+            continue
         cls = {str(c).lower() for c in (art.get("classes_json") or [])}
         if not required.issubset(cls):
             continue
@@ -419,7 +434,7 @@ def shared_match_for(project_id: str, class_names: list[str], cfg=None) -> list[
 
 
 def maybe_enqueue_on_labels(project_id: str, cfg=None) -> dict[str, Any]:
-    """标注/复核/导入后：已确认图片达到门槛自动排队；有共享模型时优先复用。"""
+    """标注/复核/导入/轨道确认后：已确认样本达到门槛自动排队；图片项目有共享模型时优先复用。"""
     try:
         if cfg is None:
             from ..config import get_config
@@ -430,11 +445,14 @@ def maybe_enqueue_on_labels(project_id: str, cfg=None) -> dict[str, Any]:
                 or not auto_train_allowed(project_id, cfg)):
             return {}
         counts = td.confirmed_image_counts(project_id)
+        is_video = str(counts.get("media_type") or td.project_media_type(project_id)) == "video"
+        unit = "帧" if is_video else "张"
         confirmed = int(counts["confirmed_images"])
         if confirmed < int(settings["min_images"]):
-            return {"action": "skipped", "reason": f"已确认图片 {confirmed}/{int(settings['min_images'])} 张"}
+            return {"action": "skipped", "reason": f"已确认{unit} {confirmed}/{int(settings['min_images'])} {unit}"}
         classes = [name for name, n in (counts["per_class"] or {}).items() if n > 0]
-        if shared_match_for(project_id, classes, cfg=cfg):
+        # 影子路由目前只支持图片项目；视频训练成果直接走训练闸门评估与绑定
+        if not is_video and shared_match_for(project_id, classes, cfg=cfg):
             rid = router_mod.enqueue_async(project_id, trigger="shared_reuse")
             return {"action": "reuse_shared", "routing_run_id": rid,
                     "classes": classes}
@@ -689,6 +707,8 @@ def process_run(
             project_id, work,
             min_gate=int(settings["min_gate_images"]),
             min_val=int(settings["min_val_images"]),
+            max_frames=int(settings.get("max_video_frames", 200)),
+            group_frames=int(settings.get("video_group_frames", 8)),
         )
         classes = [c["name"] for c in manifest["classes"]]
         prompt_map = dict(manifest.get("prompt_map") or {})
@@ -780,31 +800,70 @@ def process_run(
         if not best.exists():
             raise RuntimeError(f"trainer 未产出 checkpoint: {best}")
 
-        rows = db.query_all(
-            "SELECT id, sha1, rel_path FROM image WHERE project_id=?", (project_id,)
-        )
-        image_shas = sorted({str(r["sha1"]) for r in rows if r["sha1"]})
-        groups = sorted({td.group_key(str(r["rel_path"])) for r in rows})
+        media_type = str(manifest.get("media_type") or "image")
+        source_fields: dict[str, Any] = {
+            "project_id": project_id,
+            "media_type": media_type,
+            "classes": classes,
+            "class_names": classes,
+            "data_fingerprint": manifest["data_fingerprint"],
+            "training_run_id": run_id,
+            "prompt_map": prompt_map,
+            "prompt_fallback_used": bool(manifest.get("prompt_fallback_used")),
+            "counts": manifest["counts"],
+            "positive_counts": manifest["positive_counts"],
+            "class_counts": manifest["class_counts"],
+        }
+        if media_type == "video":
+            video_rows = db.query_all(
+                "SELECT id, sha1, rel_path, abs_path FROM video WHERE project_id=?",
+                (project_id,),
+            )
+            wanted_videos = set(int(v) for v in (manifest.get("video_ids") or []))
+            selected_videos = [
+                r for r in video_rows
+                if not wanted_videos or int(r["id"]) in wanted_videos
+            ]
+            video_shas = sorted({
+                str(r["sha1"]) for r in selected_videos if r["sha1"]
+            })
+            video_paths = sorted({
+                str(r["abs_path"] or r["rel_path"]) for r in selected_videos
+                if r["abs_path"] or r["rel_path"]
+            })
+            # 视频源标识加入分组：跨项目共享同一视频源即可判定数据重叠
+            groups = sorted(
+                set(manifest.get("groups") or [])
+                | {f"video:{p}" for p in video_paths}
+            )
+            # image_shas/groups 是共享重叠检测的通用字段
+            image_shas = video_shas
+            source_fields.update({
+                "video_ids": list(manifest.get("video_ids") or []),
+                "video_shas": video_shas,
+                "video_paths": video_paths,
+                "media_shas": video_shas,
+                "track_ids": list(manifest.get("track_ids") or []),
+                "frame_indices": list(manifest.get("frame_indices") or []),
+                "confirmed_frames": int(manifest.get("confirmed_frames") or 0),
+                "confirmed_tracks": int(manifest.get("confirmed_tracks") or 0),
+            })
+        else:
+            rows = db.query_all(
+                "SELECT id, sha1, rel_path FROM image WHERE project_id=?", (project_id,)
+            )
+            image_shas = sorted({str(r["sha1"]) for r in rows if r["sha1"]})
+            groups = sorted({td.group_key(str(r["rel_path"])) for r in rows})
+        source_fields.update({"image_shas": image_shas, "groups": groups})
         root = mr.registry_root_from_config(cfg)
         delta_fields = {
             "classes": classes,
             "prompt_map": prompt_map,
             "calibrated_thresholds": {},
-            "metrics": {"data_fingerprint": manifest["data_fingerprint"]},
+            "metrics": {"data_fingerprint": manifest["data_fingerprint"],
+                        "media_type": media_type},
             "status": "candidate", "scope": "project",
-            "source": {
-                "project_id": project_id,
-                "classes": classes,
-                "class_names": classes,
-                "data_fingerprint": manifest["data_fingerprint"],
-                "training_run_id": run_id,
-                "prompt_map": prompt_map,
-                "prompt_fallback_used": bool(manifest.get("prompt_fallback_used")),
-                "counts": manifest["counts"],
-                "positive_counts": manifest["positive_counts"],
-                "class_counts": manifest["class_counts"],
-                "image_shas": image_shas, "groups": groups,
-            },
+            "source": source_fields,
             "backbone_frozen": True,
         }
         if model_id == mr.BASE_MODEL_ID or (root / "models" / model_id).exists():
@@ -826,6 +885,7 @@ def process_run(
             "status": model_status,
             "calibrated_thresholds": thresholds,
             "metrics": {
+                "media_type": media_type,
                 "data_fingerprint": manifest["data_fingerprint"],
                 "gate": gate,
                 "class_gate": gate["classes"],
@@ -890,6 +950,7 @@ def process_run(
 
         metrics = {
             "gate": gate, "binding": binding_info, "eval_run_ids": eval_ids,
+            "media_type": media_type,
             "data_fingerprint": manifest["data_fingerprint"],
             "classes": classes, "prompt_map": prompt_map,
             "counts": manifest["counts"],
@@ -932,12 +993,15 @@ def process_run(
 
 
 def training_state(project_id: str, cfg=None) -> dict[str, Any]:
-    """前端模型卡片用：项目级已确认图片、覆盖类别与最近训练结果。"""
+    """前端模型卡片用：项目级已确认样本（图片张/视频帧）、覆盖类别与最近训练结果。"""
     if cfg is None:
         from ..config import get_config
 
         cfg = get_config()
     settings = training_settings(cfg)
+    media_type = td.project_media_type(project_id)
+    is_video = media_type == "video"
+    unit = "帧" if is_video else "张"
     counts = td.confirmed_image_counts(project_id)
     confirmed = int(counts["confirmed_images"])
     selection: dict[str, Any] | None = None
@@ -947,6 +1011,8 @@ def training_state(project_id: str, cfg=None) -> dict[str, Any]:
             project_id,
             min_gate=int(settings["min_gate_images"]),
             min_val=int(settings["min_val_images"]),
+            max_frames=int(settings.get("max_video_frames", 200)),
+            group_frames=int(settings.get("video_group_frames", 8)),
         )
     except ValueError as exc:
         select_error = str(exc)
@@ -960,7 +1026,7 @@ def training_state(project_id: str, cfg=None) -> dict[str, Any]:
         status, reason = "not_ready", select_error
     elif confirmed < int(settings["min_images"]):
         status = "not_ready"
-        reason = f"已确认 {confirmed}/{int(settings['min_images'])} 张"
+        reason = f"已确认 {confirmed}/{int(settings['min_images'])} {unit}"
     else:
         status = "ready"
         reason = ("达到自动训练门槛" if auto_train_allowed(project_id, cfg)
@@ -969,9 +1035,13 @@ def training_state(project_id: str, cfg=None) -> dict[str, Any]:
     if select_error:
         manual_reason = select_error
     elif selection is None or not selection.get("classes"):
-        manual_reason = "没有可训练的已确认标注"
+        manual_reason = ("没有可训练的已确认轨道" if is_video
+                         else "没有可训练的已确认标注")
     elif confirmed < int(settings["min_manual_images"]):
-        manual_reason = f"已确认 {confirmed} 张，手动训练至少需要 {int(settings['min_manual_images'])} 张"
+        manual_reason = (
+            f"已确认 {confirmed} {unit}，手动训练至少需要 "
+            f"{int(settings['min_manual_images'])} {unit}"
+        )
     else:
         ok_manual, manual_reason = _validate_selection(selection, cfg, auto=False)
     class_rows = []
@@ -981,6 +1051,7 @@ def training_state(project_id: str, cfg=None) -> dict[str, Any]:
         class_rows.append({
             "class_name": name,
             "confirmed_images": int((counts["per_class"] or {}).get(name, 0)),
+            "confirmed_frames": int((counts["per_class"] or {}).get(name, 0)),
             "covered": name in covered,
             "train_images": int(cc.get("train", 0)),
             "val_images": int(cc.get("val", 0)),
@@ -988,6 +1059,8 @@ def training_state(project_id: str, cfg=None) -> dict[str, Any]:
         })
     return {
         "project_id": project_id,
+        "media_type": media_type,
+        "confirmed_unit": unit,
         "enabled": bool(settings["enabled"]),
         "auto_train": {
             "global_enabled": global_auto_train_enabled(cfg),
@@ -995,8 +1068,12 @@ def training_state(project_id: str, cfg=None) -> dict[str, Any]:
         },
         "global_auto_route": router_mod.global_auto_route_enabled(cfg),
         "confirmed_images": confirmed,
+        "confirmed_frames": int(counts.get("confirmed_frames", confirmed)),
+        "confirmed_tracks": int(counts.get("confirmed_tracks") or 0),
         "min_images": int(settings["min_images"]),
         "min_manual_images": int(settings["min_manual_images"]),
+        "max_video_frames": int(settings.get("max_video_frames", 200)),
+        "video_group_frames": int(settings.get("video_group_frames", 8)),
         "covered_classes": covered,
         "status": status,
         "reason": reason,
@@ -1024,8 +1101,9 @@ def training_hint(project_id: str, cfg=None) -> dict[str, Any]:
     if active:
         active_compact = {"id": active.get("id"), "state": active.get("state")}
     confirmed = int(state.get("confirmed_images") or 0)
+    unit = str(state.get("confirmed_unit") or "张")
     if ready:
-        message = (f"已确认 {confirmed} 张，已达到模型微调条件，"
+        message = (f"已确认 {confirmed} {unit}，已达到模型微调条件，"
                    "可询问 Agent 开始模型微调")
     elif active:
         message = f"模型微调任务 #{active.get('id')} 正在排队/训练中"
@@ -1035,10 +1113,15 @@ def training_hint(project_id: str, cfg=None) -> dict[str, Any]:
         message = str(state.get("manual_reason") or state.get("reason") or "")
     return {
         "project_id": project_id,
+        "media_type": state.get("media_type") or "image",
+        "confirmed_unit": unit,
         "ready": ready,
         "confirmed_images": confirmed,
+        "confirmed_frames": int(state.get("confirmed_frames") or confirmed),
+        "confirmed_tracks": int(state.get("confirmed_tracks") or 0),
         "min_manual_images": int(state.get("min_manual_images") or 0),
         "min_images": int(state.get("min_images") or 0),
+        "max_video_frames": int(state.get("max_video_frames") or 0),
         "covered_classes": state.get("covered_classes") or [],
         "can_manual": bool(state.get("can_manual")),
         "already_trained": already,

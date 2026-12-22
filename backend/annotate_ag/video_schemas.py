@@ -134,5 +134,20 @@ class VideoTrackPatch(BaseModel):
     verified: bool | None = None
 
 
+class VideoFrameAnnotationIn(BaseModel):
+    """逐帧编辑器的单条标注（坐标为规范分析帧像素）。"""
+
+    track_id: int | None = None
+    class_id: int
+    bbox: list[float]
+    polygon: list[list[float]] = Field(default_factory=list)
+    score: float = 0.0
+
+
+class VideoFrameEditIn(BaseModel):
+    annotations: list[VideoFrameAnnotationIn] = Field(default_factory=list)
+    expected_fingerprint: str | None = None
+
+
 # 图片导出 spec 仍由 api.exports 使用；这里补一个兼容别名，避免循环导入
 _ = ExportSpec

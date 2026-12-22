@@ -172,6 +172,10 @@ def enqueue_async(project_id: str, trigger: str = "manual") -> int | None:
     try:
         if not mr.model_memory_enabled():
             return None
+        # 影子路由 probe 目前只支持图片项目；视频项目的模型自动绑定走训练闸门
+        row = db.query_one("SELECT media_type FROM project WHERE id=?", (project_id,))
+        if row is not None and str(row["media_type"] or "image") != "image":
+            return None
         from ..config import get_config
 
         if not _settings(get_config())["enabled"]:
@@ -556,6 +560,16 @@ def process_run(run_id: int) -> dict[str, Any]:
     if row is None:
         raise ValueError("routing_run 不存在")
     project_id = row["project_id"]
+    proj = db.query_one("SELECT media_type FROM project WHERE id=?", (project_id,))
+    if proj is not None and str(proj["media_type"] or "image") != "image":
+        result = {"project_id": project_id, "binding_changed": False,
+                  "skipped": "shadow_router_image_only"}
+        db.execute(
+            "UPDATE routing_run SET state='done', stage='skipped', result_json=?, "
+            "finished_at=? WHERE id=?",
+            (json.dumps(result, ensure_ascii=False), db.now(), run_id),
+        )
+        return result
     db.execute("UPDATE routing_run SET state='running', started_at=?, stage='start' WHERE id=?",
                (db.now(), run_id))
     result: dict[str, Any] = {"project_id": project_id, "binding_changed": False}

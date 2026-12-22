@@ -72,6 +72,34 @@ port_listener_pid() {
     | head -n1
 }
 
+# 进程当前监听的所有端口（逗号分隔）
+pid_listen_ports() {
+  local pid="${1:-}"
+  [ -n "$pid" ] || return 0
+  ss -lntp 2>/dev/null | awk -v p="pid=$pid" '
+    index($0, p ",") || index($0, p ")") {
+      n = split($4, a, ":")
+      if (n > 1) print a[n]
+    }' | sort -u | paste -sd ',' -
+}
+
+pid_is_repo_root() {
+  local pid="${1:-}" cwd
+  cwd="$(pid_cwd "$pid")"
+  [ -n "$cwd" ] && [ "$cwd" = "$(readlink -f "$ROOT")" ]
+}
+
+report_port_mismatch() {
+  local name="$1" pid="$2" ports="$3" port="$4" env_name="$5" default_port="$6"
+  echo "  ✗ $name 进程 $pid 正在监听 :$ports，但当前脚本期待 :$port"
+  if [ "$port" != "$default_port" ]; then
+    echo "    检测到环境变量 $env_name=$port（默认 $default_port），可能来自旧终端/旧工作区；"
+    echo "    如非有意指定，请先 unset $env_name 再重试（或先执行 $0 stop）"
+  else
+    echo "    请检查端口占用或先执行 $0 stop"
+  fi
+}
+
 pid_cwd() {
   [ -n "${1:-}" ] && readlink -f "/proc/$1/cwd" 2>/dev/null || true
 }
@@ -133,13 +161,29 @@ wait_http() {
 }
 
 start_api() {
-  if is_running "$API_PID"; then
-    echo "  · API 已在运行（pid $(cat "$API_PID")）"
+  if curl -sf --max-time 1 "http://127.0.0.1:$API_PORT/health" >/dev/null 2>&1; then
+    if is_running "$API_PID"; then
+      echo "  · API 已在运行（pid $(cat "$API_PID")）"
+    else
+      echo "  · API 已在运行（端口 $API_PORT，未记录 PID）"
+    fi
     return 0
   fi
-  if curl -sf --max-time 1 "http://127.0.0.1:$API_PORT/health" >/dev/null 2>&1; then
-    echo "  · API 已在运行（端口 $API_PORT，未记录 PID）"
-    return 0
+  if is_running "$API_PID"; then
+    local pid ports
+    pid="$(cat "$API_PID")"
+    if ! pid_is_repo_root "$pid"; then
+      echo "  ! API pidfile 指向其它目录的进程（pid $pid，cwd=$(pid_cwd "$pid")），忽略并重新启动"
+      rm -f "$API_PID"
+    else
+      ports="$(pid_listen_ports "$pid")"
+      if [ -n "$ports" ] && [[ ",$ports," != *",$API_PORT,"* ]]; then
+        report_port_mismatch "API" "$pid" "$ports" "$API_PORT" "API_PORT" "8010"
+        return 1
+      fi
+      echo "  · API 已在启动中（pid $pid），等待端口 $API_PORT 就绪"
+      return 0
+    fi
   fi
   echo "  · 启动 API（Python import 约 10~15 秒）"
   PORT="$API_PORT" nohup "$ROOT/scripts/start_api.sh" \
@@ -148,13 +192,29 @@ start_api() {
 }
 
 start_worker() {
-  if is_running "$WORKER_PID"; then
-    echo "  · Worker 已在运行（pid $(cat "$WORKER_PID")）"
+  if curl -sf --max-time 1 "http://127.0.0.1:$WORKER_PORT/health" >/dev/null 2>&1; then
+    if is_running "$WORKER_PID"; then
+      echo "  · Worker 已在运行（pid $(cat "$WORKER_PID")）"
+    else
+      echo "  · Worker 已在运行（端口 $WORKER_PORT，未记录 PID）"
+    fi
     return 0
   fi
-  if curl -sf --max-time 1 "http://127.0.0.1:$WORKER_PORT/health" >/dev/null 2>&1; then
-    echo "  · Worker 已在运行（端口 $WORKER_PORT，未记录 PID）"
-    return 0
+  if is_running "$WORKER_PID"; then
+    local pid ports
+    pid="$(cat "$WORKER_PID")"
+    if ! pid_is_repo_root "$pid"; then
+      echo "  ! Worker pidfile 指向其它目录的进程（pid $pid，cwd=$(pid_cwd "$pid")），忽略并重新启动"
+      rm -f "$WORKER_PID"
+    else
+      ports="$(pid_listen_ports "$pid")"
+      if [ -n "$ports" ] && [[ ",$ports," != *",$WORKER_PORT,"* ]]; then
+        report_port_mismatch "Worker" "$pid" "$ports" "$WORKER_PORT" "WORKER_PORT" "9101"
+        return 1
+      fi
+      echo "  · Worker 已在启动中（pid $pid），等待端口 $WORKER_PORT 就绪"
+      return 0
+    fi
   fi
   echo "  · 启动 Worker（Python import 约 10~15 秒）"
   nohup "$ROOT/scripts/start_worker.sh" --port "$WORKER_PORT" \
@@ -167,13 +227,29 @@ start_vision() {
     echo "  · 视觉服务已禁用（VISION_ENABLED=$VISION_ENABLED）"
     return 0
   fi
-  if is_running "$VISION_PID"; then
-    echo "  · 视觉服务已在运行（pid $(cat "$VISION_PID")）"
+  if curl -sf --max-time 1 "http://127.0.0.1:$VISION_PORT/health" >/dev/null 2>&1; then
+    if is_running "$VISION_PID"; then
+      echo "  · 视觉服务已在运行（pid $(cat "$VISION_PID")）"
+    else
+      echo "  · 视觉服务已在运行（端口 $VISION_PORT，未记录 PID）"
+    fi
     return 0
   fi
-  if curl -sf --max-time 1 "http://127.0.0.1:$VISION_PORT/health" >/dev/null 2>&1; then
-    echo "  · 视觉服务已在运行（端口 $VISION_PORT，未记录 PID）"
-    return 0
+  if is_running "$VISION_PID"; then
+    local pid ports
+    pid="$(cat "$VISION_PID")"
+    if ! pid_is_repo_root "$pid"; then
+      echo "  ! 视觉服务 pidfile 指向其它目录的进程（pid $pid，cwd=$(pid_cwd "$pid")），忽略并重新启动"
+      rm -f "$VISION_PID"
+    else
+      ports="$(pid_listen_ports "$pid")"
+      if [ -n "$ports" ] && [[ ",$ports," != *",$VISION_PORT,"* ]]; then
+        report_port_mismatch "视觉服务" "$pid" "$ports" "$VISION_PORT" "VISION_PORT" "9102"
+        return 1
+      fi
+      echo "  · 视觉服务已在启动中（pid $pid），等待端口 $VISION_PORT 就绪"
+      return 0
+    fi
   fi
   echo "  · 启动视觉服务（embedding 加载约 30 秒）"
   VISION_PORT="$VISION_PORT" nohup "$ROOT/scripts/start_vision.sh" \
@@ -325,20 +401,35 @@ status() {
 
 start_all() {
   echo "启动 Annotate_ag（API :$API_PORT / Worker :$WORKER_PORT / Vision :$VISION_PORT / 前端 :$WEB_PORT / Training runner）"
-  start_api
-  start_worker
-  start_vision
+  local overrides=()
+  [ "$API_PORT" != "8010" ] && overrides+=("API_PORT=$API_PORT")
+  [ "$WORKER_PORT" != "9101" ] && overrides+=("WORKER_PORT=$WORKER_PORT")
+  [ "$VISION_PORT" != "9102" ] && overrides+=("VISION_PORT=$VISION_PORT")
+  [ "$WEB_PORT" != "5173" ] && overrides+=("WEB_PORT=$WEB_PORT")
+  if [ "${#overrides[@]}" -gt 0 ]; then
+    echo "  ! 端口被环境变量覆盖：${overrides[*]}（非有意指定请先 unset 对应变量再启动）"
+  fi
+
+  local failed=0 api_ok=0 worker_ok=0 vision_ok=0 web_ok=0
+  if start_api; then api_ok=1; else failed=1; fi
+  if start_worker; then worker_ok=1; else failed=1; fi
+  if start_vision; then vision_ok=1; else failed=1; fi
   start_training_runner
-  start_web
+  if start_web; then web_ok=1; else failed=1; fi
 
   echo "等待服务就绪（并行启动；视觉服务要加载 embedding，通常 20~40 秒）…"
-  local failed=0
-  wait_http "API" "http://127.0.0.1:$API_PORT/health" 240 || failed=1
-  wait_http "Worker" "http://127.0.0.1:$WORKER_PORT/health" 240 || failed=1
-  if [ "${VISION_ENABLED:-true}" = "true" ]; then
+  if [ "$api_ok" -eq 1 ]; then
+    wait_http "API" "http://127.0.0.1:$API_PORT/health" 240 || failed=1
+  fi
+  if [ "$worker_ok" -eq 1 ]; then
+    wait_http "Worker" "http://127.0.0.1:$WORKER_PORT/health" 240 || failed=1
+  fi
+  if [ "${VISION_ENABLED:-true}" = "true" ] && [ "$vision_ok" -eq 1 ]; then
     wait_http "Vision" "http://127.0.0.1:$VISION_PORT/health" 360 || failed=1
   fi
-  wait_http "前端" "http://127.0.0.1:$WEB_PORT/" 240 || failed=1
+  if [ "$web_ok" -eq 1 ]; then
+    wait_http "前端" "http://127.0.0.1:$WEB_PORT/" 240 || failed=1
+  fi
   if ! training_pid >/dev/null; then
     echo "  ✗ Training runner 未启动"
     failed=1

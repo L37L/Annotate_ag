@@ -142,6 +142,25 @@ class VideoJobRunner(threading.Thread):
                     self.runtime.unload("sam3")
         return self.runtime.get(self.adapter_name)
 
+    @staticmethod
+    def _switch_model(adapter: Any, requested: str) -> tuple[str, bool, str]:
+        """按任务解析的 model_id 切换视频检测器；失败回退基座并返回实际模型。"""
+        default = str(getattr(adapter, "base_model_id", "base-sam3") or "base-sam3")
+        target = (requested or "").strip()
+        actual = str(getattr(adapter, "active_model_id", default) or default)
+        switch = getattr(adapter, "switch_model", None)
+        if not callable(switch):
+            return actual, False, ""
+        try:
+            return str(switch(target) or default), False, ""
+        except Exception as exc:  # noqa: BLE001 - delta 加载失败不中断任务
+            logger.warning("视频模型 %s 加载失败，回退基座: %s", target or default, exc)
+            try:
+                actual = str(switch("") or default)
+            except Exception:  # noqa: BLE001
+                actual = str(getattr(adapter, "active_model_id", default) or default)
+            return actual, bool(target and target != default), str(exc)[:300]
+
     def _prepare(self, job: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
         from annotate_ag.services import video_media
 
@@ -236,6 +255,10 @@ class VideoJobRunner(threading.Thread):
             })
 
         to_persist = {"value": None}
+        requested_model = str(
+            spec.get("model_id") or method.get("model_id") or ""
+        ).strip()
+        model_state = {"id": str(getattr(self, "_last_video_model", "") or "")}
 
         def on_class_done(payload: dict[str, Any]) -> None:
             tracks = list(payload.get("tracks") or [])
@@ -250,7 +273,7 @@ class VideoJobRunner(threading.Thread):
                 "class_id": int(payload["class_id"]),
                 "tracks": tracks,
                 "prompt": str(payload.get("prompt") or ""),
-                "model": "sam3-video",
+                "model": model_state["id"] or "sam3-video",
                 "prompt_frame": int(payload.get("prompt_frame") or prompt_frame),
                 "replace_previous": replace_auto,
                 "meta": {"task_id": task_id},
@@ -259,6 +282,11 @@ class VideoJobRunner(threading.Thread):
 
         with self.runtime.inference(), self.runtime.oom_guard():
             adapter = self._get_adapter()
+            actual_model, fallback, fallback_reason = self._switch_model(
+                adapter, requested_model,
+            )
+            model_state["id"] = actual_model
+            self._last_video_model = actual_model
             result = adapter.annotate_video(
                 frames_dir, prompts, video=video,
                 prompt_frame=prompt_frame, confidence=confidence,
@@ -283,7 +311,13 @@ class VideoJobRunner(threading.Thread):
             "prompt_frame": result.get("prompt_frame"),
             "direction": result.get("direction"),
             "seconds": result.get("seconds"),
-            "model": "sam3-video",
+            "model": actual_model,
+            "model_id": actual_model,
+            "model_requested": requested_model or str(
+                getattr(adapter, "base_model_id", actual_model) or actual_model
+            ),
+            "model_fallback": bool(fallback),
+            "model_fallback_reason": fallback_reason,
         }
         self._post("/internal/video/result", {
             "worker_id": self.worker_id,
@@ -310,8 +344,16 @@ class VideoJobRunner(threading.Thread):
             self._progress(job_id, str(info.get("stage") or "track"),
                            0.05 + 0.9 * min(1.0, done / total), info)
 
+        requested_model = str(spec.get("model_id") or "").strip()
+        actual_model = "sam3-video"
+        fallback = False
+        fallback_reason = ""
         with self.runtime.inference(), self.runtime.oom_guard():
             adapter = self._get_adapter()
+            actual_model, fallback, fallback_reason = self._switch_model(
+                adapter, requested_model,
+            )
+            self._last_video_model = actual_model
             track = adapter.add_track(
                 frames_dir, video=video, class_id=class_id,
                 frame_index=frame_index, mode=mode,
@@ -324,8 +366,13 @@ class VideoJobRunner(threading.Thread):
         track["track_key"] = f"manual:{uuid.uuid4().hex[:12]}"
         track["class_id"] = class_id
         track["prompt"] = "manual"
-        track["model"] = "sam3-video"
+        track["model"] = actual_model
         track["prompt_frame"] = frame_index
+        if fallback:
+            meta = dict(track.get("meta") or {})
+            meta["model_fallback"] = True
+            meta["model_fallback_reason"] = fallback_reason
+            track["meta"] = meta
         self._post("/internal/video/result", {
             "worker_id": self.worker_id,
             "job_id": job_id,

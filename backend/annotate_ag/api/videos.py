@@ -17,7 +17,7 @@ from ..services import storage
 from ..services import video_media
 from ..services import video_store
 from ..services import video_tasks
-from ..video_schemas import VideoPromptIn, VideoTrackPatch
+from ..video_schemas import VideoFrameEditIn, VideoPromptIn, VideoTrackPatch
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -336,6 +336,71 @@ def frame_annotations(video_id: int, frame_index: int) -> dict[str, Any]:
     }
 
 
+@router.get("/videos/{video_id}/frames/{frame_index}/image")
+def frame_image(video_id: int, frame_index: int):
+    """规范分析帧 JPEG（帧编辑器/逐帧复核画布底图）。"""
+    video = video_store.get_video(video_id)
+    if video is None:
+        raise HTTPException(status_code=404, detail="视频不存在")
+    try:
+        path = video_media.analysis_frame_file(
+            str(video["project_id"]), video, int(frame_index),
+        )
+    except video_media.VideoMediaError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
+        st = path.stat()
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="分析帧文件不可用") from exc
+    headers = {
+        "Cache-Control": "private, max-age=300",
+        "ETag": f'"{path.name}-{st.st_mtime_ns}-{st.st_size}"',
+    }
+    return FileResponse(path, media_type="image/jpeg", headers=headers)
+
+
+@router.get("/videos/{video_id}/frames/{frame_index}/editor")
+def frame_editor(video_id: int, frame_index: int) -> dict[str, Any]:
+    """当前帧编辑器数据（分析帧坐标 + mask RLE + 指纹）。"""
+    if video_store.get_video(video_id) is None:
+        raise HTTPException(status_code=404, detail="视频不存在")
+    try:
+        return video_store.frame_editor_payload(video_id, frame_index)
+    except video_store.FrameEditError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/videos/{video_id}/frames/{frame_index}/editor")
+def save_frame_editor(video_id: int, frame_index: int,
+                      body: VideoFrameEditIn) -> dict[str, Any]:
+    """整帧保存：已有轨道观测的帧级覆盖修改、删除或新增单帧 manual 轨道。"""
+    video = video_store.get_video(video_id)
+    if video is None:
+        raise HTTPException(status_code=404, detail="视频不存在")
+    try:
+        res = video_store.replace_frame_annotations(
+            video_id, frame_index,
+            [a.model_dump() for a in body.annotations],
+            expected_fingerprint=body.expected_fingerprint,
+        )
+    except video_store.FrameEditConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except video_store.FrameEditError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if res.get("changed"):
+        emptied = set(res.get("emptied_track_ids") or [])
+        for tid in res.get("changed_track_ids") or []:
+            if tid in emptied:
+                db.emit_event("video_track_deleted", {
+                    "video_id": int(video_id), "track_id": int(tid),
+                })
+            db.emit_event("video_track_updated", {
+                "video_id": int(video_id), "track_id": int(tid),
+            })
+        video_tasks.notify_track_change(str(video["project_id"]))
+    return res
+
+
 @router.get("/videos/{video_id}/overlay")
 def video_overlay(video_id: int, start_frame: int, end_frame: int,
                   include_masks: bool = True,
@@ -412,6 +477,7 @@ def patch_track(track_id: int, body: VideoTrackPatch) -> dict[str, Any]:
         "video_track_updated",
         {"video_id": int(track["video_id"]), "track_id": int(track_id)},
     )
+    video_tasks.notify_track_change(str(video["project_id"]))
     return {"track": track}
 
 
@@ -420,10 +486,13 @@ def delete_track(track_id: int) -> dict[str, Any]:
     track = video_store.get_track(track_id)
     if track is None:
         raise HTTPException(status_code=404, detail="轨道不存在")
+    video = video_store.get_video(int(track["video_id"]))
     video_store.soft_delete_track(track_id)
     db.emit_event("video_track_deleted", {
         "video_id": int(track["video_id"]), "track_id": int(track_id),
     })
+    if video is not None:
+        video_tasks.notify_track_change(str(video["project_id"]))
     return {"ok": True}
 
 
@@ -433,6 +502,9 @@ def restore_track(track_id: int) -> dict[str, Any]:
     if track is None:
         raise HTTPException(status_code=404, detail="轨道不存在")
     video_store.restore_track(track_id)
+    video = video_store.get_video(int(track["video_id"]))
+    if video is not None:
+        video_tasks.notify_track_change(str(video["project_id"]))
     return {"ok": True, "track": video_store.get_track(track_id)}
 
 

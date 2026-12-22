@@ -55,6 +55,12 @@ async def lifespan(app: FastAPI):
             logger.info("恢复 %d 个待生成视频代理", resumed)
     except Exception:  # noqa: BLE001 - 代理恢复失败不影响 API 启动
         logger.warning("恢复待生成视频代理失败（忽略）", exc_info=True)
+    try:
+        from .services import agent_auto
+
+        agent_auto.resume_pending()
+    except Exception as exc:  # noqa: BLE001 - 自动续跑恢复失败不影响 API 启动
+        logger.warning("恢复 Agent 自动续跑器失败：%s", exc)
     logger.info("Annotate_ag API 启动：data_root=%s", cfg.data_root)
     logger.info("路径白名单：%s", ", ".join(str(r) for r in cfg.allowed_roots))
     host = str(cfg.get("app.host", "127.0.0.1"))

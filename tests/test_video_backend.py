@@ -1058,3 +1058,51 @@ def test_video_agent_flow_probe_plan_tracks_export(video_env, monkeypatch):
     assert "唯一视频" in prompt_text
     assert "probe_prompt" in prompt_text
     assert "不支持分块" in prompt_text or "不要设置 `tiling=true`" in prompt_text
+
+
+def test_video_auto_mode_resumes_waiting_task_to_export_card(video_env, monkeypatch):
+    """视频任务完成后的自动续跑：系统通知写回会话并生成视频导出确认卡片。"""
+    from annotate_ag.agent import loop as loop_mod
+    from annotate_ag.agent.llm import LLMResponse, ToolCall
+    from annotate_ag.services import agent_auto
+    from annotate_ag.services import repository as repo
+
+    pid = video_env["project_id"]
+    task_id, _tid = _run_auto_task(pid)
+    sid = repo.create_session(pid, "视频自动", mode="auto")["id"]
+    repo.update_session(
+        sid, state="waiting_task", task_id=task_id,
+        auto_wait={"kind": "task", "id": task_id, "task_id": task_id,
+                   "action": "create_task"},
+    )
+
+    class _Provider:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, messages, **kwargs):
+            self.calls += 1
+            return LLMResponse(
+                content="任务完成，准备导出。",
+                tool_calls=[ToolCall(
+                    "c1", "export_dataset",
+                    {"kind": "coco-video", "materialize_frames": False},
+                )],
+            )
+
+    provider = _Provider()
+    monkeypatch.setattr(loop_mod, "get_provider", lambda: provider)
+    monkeypatch.setattr(loop_mod, "get_memory_if_ready", lambda: None)
+    monkeypatch.setattr(loop_mod.session_summary, "maybe_schedule", lambda *a, **k: None)
+
+    assert agent_auto.step() == 1
+    assert provider.calls == 1
+    cur = repo.get_session(sid)
+    assert cur["state"] == "awaiting_confirm"
+    pending = cur["pending_json"]
+    assert pending["action"] == "export_dataset"
+    assert pending["media_type"] == "video"
+    assert "视频" in pending["note"] or pending["export_kind"] == "coco-video"
+    messages = repo.list_messages(sid, limit=200)
+    assert any(m["role"] == "system" and "后台任务已结束" in m["content"] for m in messages)
+    assert not Path(pending["export_preview"].get("out_dir") or pending["output_dir"]).exists()

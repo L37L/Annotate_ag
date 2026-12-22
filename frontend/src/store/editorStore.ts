@@ -5,6 +5,17 @@ import type { ClassLabel, EditAnnotation, ImageRow, Rle } from '../api/types'
 import { nextUid } from '../utils/format'
 
 export type ToolMode = 'select' | 'box' | 'polygon' | 'point' | 'prompt_box'
+export type EditorMediaKind = 'image' | 'video_frame'
+
+export interface VideoFrameDocMeta {
+  videoId: number
+  frameIndex: number
+  timestamp: number
+  origFrameIndex: number
+  frameCount: number
+  sourceWidth: number
+  sourceHeight: number
+}
 
 /** 切图时可以先传的最小底图信息（复核队列项也够用）。 */
 export type ImageHint = Pick<ImageRow, 'id' | 'rel_path' | 'width' | 'height'>
@@ -42,8 +53,19 @@ function sparseMasks(map: Record<string, Rle>): (Rle | undefined)[] {
 
 interface EditorState {
   projectId: string | null
+  mediaKind: EditorMediaKind
+  /** 当前文档的唯一键（image:ID / video:VID:frame），用于画布重置与 mask 缓存命名 */
+  docKey: string | null
   imageId: number | null
+  videoId: number | null
+  frameIndex: number | null
   image: ImageRow | null
+  /** 画布底图与占位缩略图 URL（图片模式走 /display、/thumbnail；视频帧走分析帧接口） */
+  displayUrl: string
+  thumbnailUrl: string
+  /** 当前媒体是否支持图片 SAM 点/框精修 */
+  refineEnabled: boolean
+  docMeta: VideoFrameDocMeta | null
   classes: ClassLabel[]
   annotations: EditAnnotation[]
   /** 稀疏数组：只加载当前标注引用的 mask，未加载/无 mask 的下标可能是 undefined */
@@ -80,6 +102,8 @@ interface EditorState {
    * 才换图，供保存后 reload 使用）。
    */
   loadImage: (imageId: number, imageRow?: ImageHint) => Promise<void>
+  /** 加载视频项目某一规范分析帧的逐帧编辑数据（轨道观测的帧级覆盖编辑）。 */
+  loadVideoFrame: (videoId: number, frameIndex: number) => Promise<void>
   reload: () => Promise<void>
   setClasses: (classes: ClassLabel[]) => void
 
@@ -135,8 +159,16 @@ function snapshot(state: EditorState): EditAnnotation[] {
 
 export const useEditor = create<EditorState>((set, get) => ({
   projectId: null,
+  mediaKind: 'image',
+  docKey: null,
   imageId: null,
+  videoId: null,
+  frameIndex: null,
   image: null,
+  displayUrl: '',
+  thumbnailUrl: '',
+  refineEnabled: true,
+  docMeta: null,
   classes: [],
   annotations: [],
   masks: [],
@@ -175,6 +207,14 @@ export const useEditor = create<EditorState>((set, get) => ({
       loading: true,
       masksLoading: false,
       error: '',
+      mediaKind: 'image',
+      docKey: `image:${imageId}`,
+      videoId: null,
+      frameIndex: null,
+      displayUrl: api.displayUrl(imageId),
+      thumbnailUrl: api.thumbnailUrl(imageId),
+      refineEnabled: true,
+      docMeta: null,
       ...(imageRow
         ? {
             imageId,
@@ -203,7 +243,15 @@ export const useEditor = create<EditorState>((set, get) => ({
       if (token !== loadToken) return
       const fingerprint = data.fingerprint ?? ''
       set({
+        mediaKind: 'image',
+        docKey: `image:${imageId}`,
         imageId,
+        videoId: null,
+        frameIndex: null,
+        docMeta: null,
+        displayUrl: api.displayUrl(data.image.id),
+        thumbnailUrl: api.thumbnailUrl(data.image.id),
+        refineEnabled: true,
         image: data.image,
         classes: data.classes.length ? data.classes : get().classes,
         masks: [],
@@ -283,9 +331,120 @@ export const useEditor = create<EditorState>((set, get) => ({
     }
   },
 
+  loadVideoFrame: async (videoId, frameIndex) => {
+    const token = ++loadToken
+    const frameUrl = api.videoFrameImageUrl(videoId, frameIndex)
+    set({
+      loading: true,
+      masksLoading: false,
+      error: '',
+      mediaKind: 'video_frame',
+      docKey: `video:${videoId}:${frameIndex}`,
+      imageId: null,
+      videoId,
+      frameIndex,
+      displayUrl: frameUrl,
+      thumbnailUrl: frameUrl,
+      refineEnabled: false,
+      docMeta: null,
+      image: null,
+      annotations: [],
+      masks: [],
+      selected: [],
+      dirty: false,
+      past: [],
+      future: [],
+      transientSnapshot: null,
+      tool: 'select',
+    })
+    try {
+      const data = await api.getVideoFrameEditor(videoId, frameIndex)
+      if (token !== loadToken) return
+      if (get().videoId !== videoId || get().frameIndex !== frameIndex) return
+      const classes = data.classes.length ? data.classes : get().classes
+      const active =
+        get().activeClassId && classes.some((c) => c.id === get().activeClassId)
+          ? get().activeClassId
+          : (classes[0]?.id ?? null)
+      set({
+        mediaKind: 'video_frame',
+        docKey: `video:${videoId}:${frameIndex}`,
+        imageId: null,
+        videoId,
+        frameIndex,
+        image: {
+          id: 0,
+          project_id: data.project_id,
+          rel_path: `video #${videoId} · frame ${frameIndex}`,
+          abs_path: '',
+          width: data.width,
+          height: data.height,
+          thumb_path: '',
+          split: '',
+          status: 'unlabeled',
+          review_score: 0,
+        },
+        displayUrl: data.image_url || frameUrl,
+        thumbnailUrl: data.image_url || frameUrl,
+        refineEnabled: false,
+        docMeta: {
+          videoId,
+          frameIndex,
+          timestamp: data.timestamp,
+          origFrameIndex: data.orig_frame_index,
+          frameCount: data.frame_count,
+          sourceWidth: data.source_width,
+          sourceHeight: data.source_height,
+        },
+        classes,
+        annotations: data.annotations.map((a) => ({
+          uid: nextUid('srv'),
+          id: a.track_id,
+          classId: a.class_id,
+          bbox: [...a.bbox] as [number, number, number, number],
+          polygon: a.polygon.map((p) => [...p]),
+          maskIndex: a.mask_index,
+          score: a.score,
+          source: a.source,
+          version: a.version,
+          dirty: false,
+          trackStartFrame: a.track_start_frame,
+          trackEndFrame: a.track_end_frame,
+          trackFrameCount: a.track_frame_count,
+          trackPrompt: a.track_prompt,
+          trackKey: a.track_key,
+        })),
+        masks: sparseMasks(data.masks || {}),
+        fingerprint: data.fingerprint ?? '',
+        selected: [],
+        dirty: false,
+        past: [],
+        future: [],
+        transientSnapshot: null,
+        loading: false,
+        activeClassId: active,
+      })
+    } catch (err) {
+      if (token === loadToken) {
+        set({
+          loading: false,
+          masksLoading: false,
+          error: errorText(err),
+        })
+      }
+    }
+  },
+
   reload: async () => {
-    const id = get().imageId
-    if (id != null) await get().loadImage(id)
+    const state = get()
+    if (state.mediaKind === 'video_frame') {
+      if (state.videoId != null && state.frameIndex != null) {
+        await state.loadVideoFrame(state.videoId, state.frameIndex)
+      }
+      return
+    }
+    const id = state.imageId
+    if (id != null) await state.loadImage(id)
   },
 
   // ------------------------------------------------------------------ //
@@ -449,7 +608,38 @@ export const useEditor = create<EditorState>((set, get) => ({
   // ------------------------------------------------------------------ //
 
   save: async (reload = true) => {
-    const { imageId, annotations, fingerprint } = get()
+    const {
+      mediaKind, imageId, videoId, frameIndex, annotations, fingerprint,
+    } = get()
+    if (mediaKind === 'video_frame') {
+      if (videoId == null || frameIndex == null) {
+        set({ error: '帧尚未加载完成，无法保存' })
+        return false
+      }
+      set({ saving: true, error: '' })
+      try {
+        const r = await api.saveVideoFrameEditor(videoId, frameIndex, {
+          annotations: annotations.map((a) => ({
+            track_id: a.id,
+            class_id: a.classId,
+            bbox: a.bbox,
+            polygon: a.polygon,
+            score: a.score,
+          })),
+          expected_fingerprint: fingerprint || null,
+        })
+        if (reload) {
+          await get().loadVideoFrame(videoId, frameIndex)
+        } else if (r.fingerprint) {
+          set({ fingerprint: r.fingerprint })
+        }
+        set({ saving: false, dirty: false })
+        return true
+      } catch (err) {
+        set({ saving: false, error: errorText(err) })
+        return false
+      }
+    }
     if (imageId == null) {
       // 调用方（保存按钮/离开页面）需要一条明确的失败原因，不能静默返回 false。
       set({ error: '图片尚未加载完成，无法保存' })

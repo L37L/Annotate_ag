@@ -8,7 +8,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { api, errorText } from '../api/client'
 import type {
@@ -20,14 +20,21 @@ import type {
   VideoRow,
   VideoTrack,
 } from '../api/types'
+import AnnotationList from '../components/AnnotationList'
+import AnnotationCanvas from '../components/Canvas/AnnotationCanvas'
+import ClassPanel from '../components/ClassPanel'
+import EditorToolbar from '../components/EditorToolbar'
 import ErrorBoundary from '../components/ErrorBoundary'
+import ModelStateCard from '../components/ModelStateCard'
 import SheetViewer from '../components/SheetViewer'
 import TaskProgress from '../components/TaskProgress'
+import TrainingProgress from '../components/TrainingProgress'
 import VideoStage, {
   type InteractivePromptPayload,
   type VideoStageHandle,
 } from '../components/VideoStage'
 import VideoTimeline from '../components/VideoTimeline'
+import { useEditor } from '../store/editorStore'
 import { formatBytes } from '../utils/format'
 
 // Agent 面板依赖 react-markdown、各类卡片和流式组件，单独懒加载，
@@ -61,6 +68,7 @@ const RIGHT_MIN = 280
 const RIGHT_MAX = 760
 const RIGHT_DEFAULT = 400
 type ResizeSide = 'left' | 'right'
+type CenterMode = 'play' | 'edit'
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
@@ -77,11 +85,17 @@ function readStoredWidth(key: string, fallback: number, min: number, max: number
 
 export default function VideoWorkspacePage() {
   const { projectId = '' } = useParams()
+  const nav = useNavigate()
+  const [searchParams] = useSearchParams()
+  const frameQuery = searchParams.get('frame') || ''
   const [project, setProject] = useState<Project | null>(null)
   const [classes, setClasses] = useState<ClassLabel[]>([])
   const [video, setVideo] = useState<VideoRow | null>(null)
   const [ready, setReady] = useState(false)
   const [viewerUrl, setViewerUrl] = useState<string | null>(null)
+  const [centerMode, setCenterMode] = useState<CenterMode>('play')
+  const [classDialogOpen, setClassDialogOpen] = useState(false)
+  const [frameJumpInput, setFrameJumpInput] = useState('0')
 
   const [frameIndex, setFrameIndex] = useState(0)
   const [annotations, setAnnotations] = useState<VideoFrameAnnotation[]>([])
@@ -99,10 +113,24 @@ export default function VideoWorkspacePage() {
   const [promptOpId, setPromptOpId] = useState<number | null>(null)
   const [promptOp, setPromptOp] = useState<VideoOperation | null>(null)
   const [playing, setPlaying] = useState(false)
+  const promptBusy = promptOpId != null
 
   const [tasks, setTasks] = useState<Task[]>([])
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+
+  // 帧编辑复用图片编辑内核（editorStore + AnnotationCanvas/EditorToolbar/AnnotationList）。
+  const editorMediaKind = useEditor((s) => s.mediaKind)
+  const editorDocMeta = useEditor((s) => s.docMeta)
+  const editorLoading = useEditor((s) => s.loading)
+  const editorSaving = useEditor((s) => s.saving)
+  const editorError = useEditor((s) => s.error)
+  const editorDirty = useEditor((s) => s.dirty)
+  const editorAnnotations = useEditor((s) => s.annotations)
+  const editorSelected = useEditor((s) => s.selected)
+  const loadVideoFrame = useEditor((s) => s.loadVideoFrame)
+  const setEditorClasses = useEditor((s) => s.setClasses)
+  const selectEditor = useEditor((s) => s.select)
 
   // ---- 三栏宽度（可拖拽，localStorage 记忆）----
   const [leftWidth, setLeftWidth] = useState(() =>
@@ -123,10 +151,16 @@ export default function VideoWorkspacePage() {
   const videoIdRef = useRef<number | null>(null)
   const prevTaskSigRef = useRef<string>('')
   const promptDoneRef = useRef<(op: VideoOperation) => void>(() => undefined)
+  const pendingSelectTrackRef = useRef<number | null>(null)
+  const selectedTrackIdRef = useRef<number | null>(null)
 
   useEffect(() => {
     videoIdRef.current = videoId
   }, [videoId])
+
+  useEffect(() => {
+    selectedTrackIdRef.current = selectedTrackId
+  }, [selectedTrackId])
 
   useEffect(() => {
     widthsRef.current = { left: leftWidth, right: rightWidth }
@@ -309,9 +343,10 @@ export default function VideoWorkspacePage() {
     }
   }, [videoId, video?.proxy_state])
 
-  // 切换视频时清空帧/轨道/交互/操作状态
+  // 切换视频时清空帧/轨道/交互/操作状态；支持 ?frame= 定位
   useEffect(() => {
-    setFrameIndex(0)
+    const parsed = frameQuery !== '' ? Number(frameQuery) : NaN
+    setFrameIndex(Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0)
     setAnnotations([])
     setAnnotationsFrame(null)
     setTracks([])
@@ -320,11 +355,14 @@ export default function VideoWorkspacePage() {
     setPromptOpId(null)
     setPromptOp(null)
     setPlaying(false)
+    setCenterMode('play')
+    setClassDialogOpen(false)
+    pendingSelectTrackRef.current = null
     setError('')
     frameReqRef.current += 1
     frameAbortRef.current?.abort()
     frameAbortRef.current = null
-  }, [videoId])
+  }, [videoId, frameQuery])
 
   // 默认交互类别
   useEffect(() => {
@@ -332,11 +370,62 @@ export default function VideoWorkspacePage() {
     setPromptClassId(classes[0]?.id ?? null)
   }, [classes, promptClassId])
 
+  // 工作台类别列表作为编辑器共享类别源（ClassPanel/EditorToolbar/AnnotationList 共用）
+  useEffect(() => {
+    setEditorClasses(classes)
+  }, [classes, setEditorClasses])
+
   const maxFrame = video
     ? Math.max(0, Number(video.analysis_frame_count || 1) - 1)
     : 0
   const safeFrame = Math.max(0, Math.min(frameIndex, maxFrame))
   const analysisFrameCount = Number(video?.analysis_frame_count || 0)
+
+  useEffect(() => {
+    setFrameJumpInput(String(safeFrame))
+  }, [safeFrame])
+
+  const editorFrameReady = Boolean(
+    centerMode === 'edit' && videoId != null && video
+    && editorMediaKind === 'video_frame' && editorDocMeta
+    && editorDocMeta.videoId === videoId
+    && editorDocMeta.frameIndex === safeFrame,
+  )
+
+  // 进入编辑模式或切帧后加载当前规范分析帧（loadToken 在 store 内防止旧响应覆盖）
+  useEffect(() => {
+    if (centerMode !== 'edit' || videoId == null) return
+    if (analysisFrameCount > 0 && (safeFrame < 0 || safeFrame >= analysisFrameCount)) return
+    void loadVideoFrame(videoId, safeFrame)
+  }, [centerMode, videoId, safeFrame, analysisFrameCount, loadVideoFrame])
+
+  // 进入帧编辑/轨道定位后，帧数据就绪时选中目标轨道
+  useEffect(() => {
+    if (!editorFrameReady || editorLoading) return
+    const tid = pendingSelectTrackRef.current
+    if (tid == null) return
+    pendingSelectTrackRef.current = null
+    const target = editorAnnotations.find((a) => a.id === tid)
+    if (target) selectEditor([target.uid])
+  }, [editorAnnotations, editorFrameReady, editorLoading, selectEditor])
+
+  // 画布/标注列表选中的轨道同步高亮到左侧轨道列表
+  useEffect(() => {
+    if (centerMode !== 'edit' || editorSelected.length !== 1) return
+    const target = editorAnnotations.find((a) => a.uid === editorSelected[0])
+    if (target?.id != null) setSelectedTrackId(target.id)
+  }, [centerMode, editorAnnotations, editorSelected])
+
+  // 未保存帧编辑离开页面提醒
+  useEffect(() => {
+    if (!editorDirty) return
+    const handler = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handler)
+    return () => window.removeEventListener('beforeunload', handler)
+  }, [editorDirty])
 
   // 轨道列表
   const loadTracks = useCallback(async () => {
@@ -398,9 +487,18 @@ export default function VideoWorkspacePage() {
   // 轮询当前帧 annotations（远程访问时每轮请求都会排队并触发重新渲染）；
   // 暂停/结束/定位后 playing 变 false，立即拉取精确当前帧标注。
   useEffect(() => {
-    if (playing) return
+    if (playing || centerMode === 'edit') return
     void loadAnnotations()
-  }, [playing, loadAnnotations])
+  }, [playing, centerMode, loadAnnotations])
+
+  const refreshClasses = useCallback(async () => {
+    try {
+      const cls = await api.listClasses(projectId)
+      setClasses(cls.classes)
+    } catch (e) {
+      setError(errorText(e))
+    }
+  }, [projectId])
 
   // 任务列表轮询；任务状态/完成数变化时刷新轨道、视频状态
   const loadTasks = useCallback(async () => {
@@ -537,28 +635,165 @@ export default function VideoWorkspacePage() {
     [videoId, promptClassId, safeFrame],
   )
 
-  const seekFrame = useCallback((fi: number, keepPlaying = false) => {
-    stageRef.current?.seekFrame(fi, keepPlaying)
+  /** 帧编辑有未保存修改时先保存；promptText 用于切换帧/退出编辑等可取消动作。 */
+  const saveEditorIfDirty = useCallback(async (promptText?: string): Promise<boolean> => {
+    const state = useEditor.getState()
+    if (centerMode !== 'edit' || !state.dirty) return true
+    if (promptText && !window.confirm(promptText)) return false
+    const ok = await state.save(false)
+    if (!ok) {
+      setError(useEditor.getState().error || '当前帧保存失败，请重试')
+      return false
+    }
+    setError('')
+    setNotice('当前帧标注已保存')
+    setRefreshTick((v) => v + 1)
+    return true
+  }, [centerMode])
+
+  /** 轨道级操作（确认/改类/删除/恢复）后刷新编辑器里的当前帧数据。 */
+  const refreshEditorFrameIfNeeded = useCallback(async (
+    preserveTrackId?: number | null,
+  ) => {
+    if (centerMode !== 'edit' || videoId == null) return
+    await loadVideoFrame(videoId, safeFrame)
+    const tid = preserveTrackId === undefined
+      ? selectedTrackIdRef.current
+      : preserveTrackId
+    if (tid == null) return
+    const st = useEditor.getState()
+    const target = st.annotations.find((a) => a.id === tid)
+    if (target) st.select([target.uid])
+  }, [centerMode, videoId, safeFrame, loadVideoFrame])
+
+  const handleEditorSaved = useCallback(() => {
+    setError('')
+    setNotice('当前帧标注已保存')
+    setRefreshTick((v) => v + 1)
+    const tid = selectedTrackIdRef.current
+    if (tid == null) return
+    const st = useEditor.getState()
+    const target = st.annotations.find((a) => a.id === tid)
+    if (target) st.select([target.uid])
   }, [])
 
+  const enterFrameEdit = useCallback(async (
+    targetFrame?: number,
+    trackId?: number | null,
+  ) => {
+    if (videoId == null || !video) return
+    if (promptBusy) {
+      setError('交互新增轨道进行中，请等待完成后再编辑当前帧')
+      return
+    }
+    const raw = targetFrame ?? safeFrame
+    const fi = Math.max(0, Math.min(maxFrame, Math.floor(raw)))
+    if (!Number.isFinite(fi)) return
+    if (centerMode === 'edit') {
+      if (fi !== safeFrame) {
+        if (!(await saveEditorIfDirty('当前帧有未保存修改，是否保存后切换帧？'))) return
+        pendingSelectTrackRef.current = trackId ?? selectedTrackIdRef.current ?? null
+        setFrameIndex(fi)
+        return
+      }
+      if (trackId != null) {
+        setSelectedTrackId(trackId)
+        const st = useEditor.getState()
+        if (
+          st.mediaKind === 'video_frame' && st.docMeta
+          && st.docMeta.videoId === videoId && st.docMeta.frameIndex === fi
+        ) {
+          const target = st.annotations.find((a) => a.id === trackId)
+          if (target) st.select([target.uid])
+        }
+      }
+      return
+    }
+    stageRef.current?.pause()
+    setPlaying(false)
+    if (promptMode) setPromptMode(null)
+    setError('')
+    setNotice('')
+    pendingSelectTrackRef.current = trackId ?? selectedTrackIdRef.current ?? null
+    setCenterMode('edit')
+    if (fi !== safeFrame) setFrameIndex(fi)
+  }, [videoId, video, promptBusy, safeFrame, maxFrame, centerMode, saveEditorIfDirty, promptMode])
+
+  const exitFrameEdit = useCallback(async () => {
+    if (centerMode !== 'edit') return
+    if (!(await saveEditorIfDirty('当前帧有未保存修改，是否保存后返回播放？'))) return
+    pendingSelectTrackRef.current = null
+    setCenterMode('play')
+  }, [centerMode, saveEditorIfDirty])
+
+  const goToEditFrame = useCallback(async (target: number) => {
+    const fi = Math.max(0, Math.min(maxFrame, Math.floor(target)))
+    if (!Number.isFinite(fi) || fi === safeFrame) return
+    if (!(await saveEditorIfDirty('当前帧有未保存修改，是否保存后切换帧？'))) return
+    pendingSelectTrackRef.current = selectedTrackIdRef.current
+    setNotice('')
+    setFrameIndex(fi)
+  }, [maxFrame, safeFrame, saveEditorIfDirty])
+
+  const seekFrame = useCallback((fi: number, keepPlaying = false) => {
+    if (centerMode === 'edit') {
+      void goToEditFrame(fi)
+      return
+    }
+    stageRef.current?.seekFrame(fi, keepPlaying)
+  }, [centerMode, goToEditFrame])
+
   const seekFromTimeline = useCallback((fi: number) => {
+    if (centerMode === 'edit') {
+      void goToEditFrame(fi)
+      return
+    }
     stageRef.current?.seekFrame(fi, true)
-  }, [])
+  }, [centerMode, goToEditFrame])
+
+  const jumpToFrameInput = useCallback(() => {
+    const n = Number(frameJumpInput)
+    if (!Number.isFinite(n)) return
+    if (centerMode === 'edit') void goToEditFrame(n)
+    else stageRef.current?.seekFrame(n)
+  }, [frameJumpInput, centerMode, goToEditFrame])
+
+  const handleSelectTrack = useCallback((trackId: number) => {
+    setSelectedTrackId(trackId)
+    if (centerMode !== 'edit') return
+    const st = useEditor.getState()
+    if (
+      st.mediaKind !== 'video_frame' || !st.docMeta
+      || st.docMeta.videoId !== videoId || st.docMeta.frameIndex !== safeFrame
+    ) return
+    const target = st.annotations.find((a) => a.id === trackId)
+    if (target) st.select([target.uid])
+    else st.clearSelection()
+  }, [centerMode, videoId, safeFrame])
+
+  const leaveWorkspace = useCallback(async (path: string) => {
+    if (!(await saveEditorIfDirty('当前帧有未保存修改，是否保存后离开？'))) return
+    nav(path)
+  }, [nav, saveEditorIfDirty])
 
   const changeTrackClass = async (track: VideoTrack, classId: number) => {
     if (classId === track.class_id) return
+    if (!(await saveEditorIfDirty('当前帧有未保存修改，是否保存后再修改轨道类别？'))) return
     try {
       await api.patchVideoTrack(track.id, { class_id: classId })
       setRefreshTick((v) => v + 1)
+      await refreshEditorFrameIfNeeded(track.id)
     } catch (e) {
       setError(errorText(e))
     }
   }
 
   const toggleVerify = async (track: VideoTrack) => {
+    if (!(await saveEditorIfDirty('当前帧有未保存修改，是否保存后再确认轨道？'))) return
     try {
       await api.patchVideoTrack(track.id, { verified: track.source !== 'verified' })
       setRefreshTick((v) => v + 1)
+      await refreshEditorFrameIfNeeded(track.id)
     } catch (e) {
       setError(errorText(e))
     }
@@ -568,19 +803,23 @@ export default function VideoWorkspacePage() {
     if (!window.confirm(`删除轨道 #${track.id}「${track.class_name || ''}」？可在“显示已删除”里恢复。`)) {
       return
     }
+    if (!(await saveEditorIfDirty('当前帧有未保存修改，是否保存后再删除轨道？'))) return
     try {
       await api.deleteVideoTrack(track.id)
-      if (selectedTrackId === track.id) setSelectedTrackId(null)
+      if (selectedTrackIdRef.current === track.id) setSelectedTrackId(null)
       setRefreshTick((v) => v + 1)
+      await refreshEditorFrameIfNeeded(null)
     } catch (e) {
       setError(errorText(e))
     }
   }
 
   const restoreTrack = async (track: VideoTrack) => {
+    if (!(await saveEditorIfDirty('当前帧有未保存修改，是否保存后再恢复轨道？'))) return
     try {
       await api.restoreVideoTrack(track.id)
       setRefreshTick((v) => v + 1)
+      await refreshEditorFrameIfNeeded()
     } catch (e) {
       setError(errorText(e))
     }
@@ -625,24 +864,40 @@ export default function VideoWorkspacePage() {
   }, [tracks, visibleTracks.length])
 
   const promptClass = classes.find((c) => c.id === promptClassId) ?? null
-  const promptBusy = promptOpId != null
 
   return (
     <div className="workspace video-workspace">
       <header className="topbar">
         <div className="topbar-left">
-          <Link to="/" className="brand">
+          <Link
+            to="/"
+            className="brand"
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return
+              e.preventDefault()
+              void leaveWorkspace('/')
+            }}
+          >
             Annotate_ag
           </Link>
           <span className="project-title">{project?.name ?? '…'}</span>
           <span className="media-badge">视频</span>
         </div>
         <div className="topbar-right">
-          <Link className="btn-ghost" to={`/p/${projectId}/export`}>
+          <Link
+            className="btn-ghost"
+            to={`/p/${projectId}/export`}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return
+              e.preventDefault()
+              void leaveWorkspace(`/p/${projectId}/export`)
+            }}
+          >
             导出数据
           </Link>
         </div>
       </header>
+      <ModelStateCard projectId={projectId} />
 
       {error && (
         <div className="err top-err">
@@ -669,83 +924,101 @@ export default function VideoWorkspacePage() {
         >
           <div className="video-tracks-head">
             <div className="panel-title">轨道</div>
-            <span className="muted small">
-              {trackStats.total} 条
-              {trackStats.verified > 0 ? ` · 已确认 ${trackStats.verified}` : ''}
-            </span>
+            <div className="video-tracks-head-actions">
+              <span className="muted small">
+                {trackStats.total} 条
+                {trackStats.verified > 0 ? ` · 已确认 ${trackStats.verified}` : ''}
+              </span>
+              <button
+                type="button"
+                className="btn-ghost tiny"
+                onClick={() => setClassDialogOpen(true)}
+                title="管理类别"
+              >
+                类别
+              </button>
+            </div>
           </div>
 
           {video && (
             <>
-              <div className="video-interactive-box">
-                <div className="video-section-title">交互新增轨道</div>
-                <div className="video-interactive-row">
-                  <select
-                    value={promptClassId ?? ''}
-                    onChange={(e) => setPromptClassId(Number(e.target.value) || null)}
-                    disabled={promptBusy || classes.length === 0}
-                    aria-label="交互新增类别"
-                  >
-                    {classes.length === 0 && <option value="">请先添加类别</option>}
-                    {classes.map((c) => (
-                      <option key={c.id} value={c.id}>{c.name}</option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    className={`btn-ghost tiny${promptMode === 'box' ? ' active' : ''}`}
-                    disabled={promptBusy || classes.length === 0}
-                    onClick={() => {
-                      stageRef.current?.pause()
-                      setSelectedTrackId(null)
-                      setPromptMode(promptMode === 'box' ? null : 'box')
-                    }}
-                  >
-                    框选新增
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn-ghost tiny${promptMode === 'points' ? ' active' : ''}`}
-                    disabled={promptBusy || classes.length === 0}
-                    onClick={() => {
-                      stageRef.current?.pause()
-                      setSelectedTrackId(null)
-                      setPromptMode(promptMode === 'points' ? null : 'points')
-                    }}
-                  >
-                    点选新增
-                  </button>
-                </div>
-                <p className="muted small">
-                  在暂停画面框选目标或点选正/负点，SAM3 会从当前帧向两侧传播为一条人工轨道。
-                </p>
-              </div>
-
-              <div className="video-current-frame-box">
-                <div className="video-section-title">
-                  当前帧 {safeFrame}
-                  <span className="muted small"> · {annotations.length} 个目标</span>
-                </div>
-                {annotations.length === 0 ? (
-                  <div className="muted small video-empty-line">当前帧没有轨道观测</div>
-                ) : (
-                  <div className="video-current-targets">
-                    {annotations.map((a) => (
-                      <button
-                        key={`${a.track_id}:${a.frame_index}`}
-                        type="button"
-                        className={`video-target-row${a.track_id === selectedTrackId ? ' selected' : ''}`}
-                        onClick={() => setSelectedTrackId(a.track_id)}
-                      >
-                        <span className="dot" style={{ background: a.class_color || '#22d3ee' }} />
-                        <span className="ellipsis">{a.class_name || `类${a.class_id}`}</span>
-                        <span className="muted">#{a.track_id}</span>
-                        <span className="muted small">{Number(a.score || 0).toFixed(2)}</span>
-                      </button>
-                    ))}
+              {centerMode === 'play' && (
+                <div className="video-interactive-box">
+                  <div className="video-section-title">交互新增轨道</div>
+                  <div className="video-interactive-row">
+                    <select
+                      value={promptClassId ?? ''}
+                      onChange={(e) => setPromptClassId(Number(e.target.value) || null)}
+                      disabled={promptBusy || classes.length === 0}
+                      aria-label="交互新增类别"
+                    >
+                      {classes.length === 0 && <option value="">请先添加类别</option>}
+                      {classes.map((c) => (
+                        <option key={c.id} value={c.id}>{c.name}</option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className={`btn-ghost tiny${promptMode === 'box' ? ' active' : ''}`}
+                      disabled={promptBusy || classes.length === 0}
+                      onClick={() => {
+                        stageRef.current?.pause()
+                        setSelectedTrackId(null)
+                        setPromptMode(promptMode === 'box' ? null : 'box')
+                      }}
+                    >
+                      框选新增
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn-ghost tiny${promptMode === 'points' ? ' active' : ''}`}
+                      disabled={promptBusy || classes.length === 0}
+                      onClick={() => {
+                        stageRef.current?.pause()
+                        setSelectedTrackId(null)
+                        setPromptMode(promptMode === 'points' ? null : 'points')
+                      }}
+                    >
+                      点选新增
+                    </button>
                   </div>
-                )}
-              </div>
+                  <p className="muted small">
+                    在暂停画面框选目标或点选正/负点，SAM3 会从当前帧向两侧传播为一条人工轨道。
+                  </p>
+                </div>
+              )}
+
+              {centerMode === 'edit' ? (
+                <div className="video-edit-ann-panel">
+                  <AnnotationList classes={classes} />
+                </div>
+              ) : (
+                <div className="video-current-frame-box">
+                  <div className="video-section-title">
+                    当前帧 {safeFrame}
+                    <span className="muted small"> · {annotations.length} 个目标</span>
+                  </div>
+                  {annotations.length === 0 ? (
+                    <div className="muted small video-empty-line">当前帧没有轨道观测</div>
+                  ) : (
+                    <div className="video-current-targets">
+                      {annotations.map((a) => (
+                        <button
+                          key={`${a.track_id}:${a.frame_index}`}
+                          type="button"
+                          className={`video-target-row${a.track_id === selectedTrackId ? ' selected' : ''}`}
+                          onClick={() => handleSelectTrack(a.track_id)}
+                        >
+                          <span className="dot" style={{ background: a.class_color || '#22d3ee' }} />
+                          <span className="ellipsis">{a.class_name || `类${a.class_id}`}</span>
+                          <span className="muted">#{a.track_id}</span>
+                          <span className="muted small">{Number(a.score || 0).toFixed(2)}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="video-track-filters">
                 <select
@@ -795,11 +1068,11 @@ export default function VideoWorkspacePage() {
                       <div
                         key={t.id}
                         className={`video-track-row${selected ? ' selected' : ''}${deleted ? ' deleted' : ''}`}
-                        onClick={() => !deleted && setSelectedTrackId(t.id)}
+                        onClick={() => !deleted && handleSelectTrack(t.id)}
                         role="button"
                         tabIndex={0}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !deleted) setSelectedTrackId(t.id)
+                          if (e.key === 'Enter' && !deleted) handleSelectTrack(t.id)
                         }}
                       >
                         <div className="video-track-row-top">
@@ -839,12 +1112,30 @@ export default function VideoWorkspacePage() {
                             disabled={deleted}
                             onClick={(e) => {
                               e.stopPropagation()
-                              setSelectedTrackId(t.id)
-                              seekFrame(t.start_frame)
+                              if (centerMode === 'edit') {
+                                void enterFrameEdit(t.start_frame, t.id)
+                              } else {
+                                setSelectedTrackId(t.id)
+                                seekFrame(t.start_frame)
+                              }
                             }}
                           >
                             定位
                           </button>
+                          {!deleted && (
+                            <button
+                              type="button"
+                              className="btn-ghost tiny"
+                              disabled={promptBusy}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void enterFrameEdit(t.start_frame, t.id)
+                              }}
+                              title="在工作台编辑当前帧标注并定位此轨道"
+                            >
+                              帧编辑
+                            </button>
+                          )}
                           {!deleted && (
                             <button
                               type="button"
@@ -912,8 +1203,34 @@ export default function VideoWorkspacePage() {
           ) : (
             <>
               <div className="video-main-head">
-                <div className="ellipsis" title={video.abs_path || video.rel_path}>
-                  <strong>{video.rel_path}</strong>
+                <div className="video-main-head-row">
+                  <div className="ellipsis" title={video.abs_path || video.rel_path}>
+                    <strong>{video.rel_path}</strong>
+                  </div>
+                  <div className="video-main-mode-switch" role="group" aria-label="中间区域模式">
+                    <button
+                      type="button"
+                      className={`btn-ghost tiny${centerMode === 'play' ? ' active' : ''}`}
+                      disabled={centerMode === 'edit' && editorSaving}
+                      onClick={() => {
+                        if (centerMode === 'play') return
+                        void exitFrameEdit()
+                      }}
+                    >
+                      播放
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn-ghost tiny${centerMode === 'edit' ? ' active' : ''}`}
+                      disabled={(centerMode === 'play' && promptBusy) || editorSaving}
+                      onClick={() => {
+                        if (centerMode === 'edit') return
+                        void enterFrameEdit(safeFrame, selectedTrackId)
+                      }}
+                    >
+                      编辑本帧
+                    </button>
+                  </div>
                 </div>
                 <div className="muted small video-main-meta">
                   {video.width}×{video.height} · 源 {Number(video.fps).toFixed(2)} fps ·{' '}
@@ -923,32 +1240,109 @@ export default function VideoWorkspacePage() {
                 </div>
               </div>
 
-              <VideoStage
-                key={video.id}
-                onProxyStarted={() => setRefreshTick((v) => v + 1)}
-                ref={stageRef}
-                video={video}
-                frameIndex={safeFrame}
-                onFrameChange={setFrameIndex}
-                onPlayingChange={setPlaying}
-                overlayRevision={refreshTick}
-                annotations={annotations}
-                annotationsFrame={annotationsFrame}
-                selectedTrackId={selectedTrackId}
-                onSelectTrack={setSelectedTrackId}
-                promptMode={promptMode}
-                promptLabel={
-                  promptClass
-                    ? `${promptClass.name} · ${promptMode === 'box' ? '框选新增' : '点选新增'}`
-                    : '交互新增'
-                }
-                submittingPrompt={promptBusy}
-                onSubmitPrompt={(payload) => void submitPrompt(payload)}
-                onCancelPrompt={() => {
-                  if (promptBusy) return
-                  setPromptMode(null)
-                }}
-              />
+              {centerMode === 'edit' ? (
+                <div className="video-frame-edit-pane">
+                  <div className="video-frame-edit-bar">
+                    <button
+                      type="button"
+                      className="btn-ghost tiny"
+                      disabled={safeFrame <= 0 || editorSaving}
+                      onClick={() => void goToEditFrame(safeFrame - 1)}
+                    >
+                      ← 上一帧
+                    </button>
+                    <span className="muted small">
+                      帧 <strong>{safeFrame}</strong> / {maxFrame}
+                    </span>
+                    <input
+                      className="frame-jump-input"
+                      type="number"
+                      min={0}
+                      max={maxFrame}
+                      value={frameJumpInput}
+                      aria-label="跳转帧号"
+                      onChange={(e) => setFrameJumpInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') jumpToFrameInput()
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn-ghost tiny"
+                      disabled={editorSaving}
+                      onClick={jumpToFrameInput}
+                    >
+                      跳转
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost tiny"
+                      disabled={safeFrame >= maxFrame || editorSaving}
+                      onClick={() => void goToEditFrame(safeFrame + 1)}
+                    >
+                      下一帧 →
+                    </button>
+                    <span className="muted small video-frame-edit-hint">
+                      改框/轮廓/增删仅保存当前帧；确认在左侧按整条轨道执行
+                    </span>
+                  </div>
+                  <EditorToolbar onSaved={handleEditorSaved} />
+                  <div className="video-frame-editor-wrap">
+                    {editorFrameReady ? (
+                      <AnnotationCanvas onSaved={handleEditorSaved} />
+                    ) : editorError ? (
+                      <div className="canvas-loading interactive">
+                        <span>分析帧加载失败：{editorError}</span>
+                        <button
+                          type="button"
+                          className="btn-ghost tiny"
+                          onClick={() => {
+                            useEditor.setState({ error: '' })
+                            if (videoId != null) void loadVideoFrame(videoId, safeFrame)
+                          }}
+                        >
+                          重新加载当前帧
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="canvas-loading">
+                        <span className="spinner" />
+                        分析帧与标注加载中…
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <VideoStage
+                  key={video.id}
+                  onProxyStarted={() => setRefreshTick((v) => v + 1)}
+                  ref={stageRef}
+                  video={video}
+                  frameIndex={safeFrame}
+                  onFrameChange={setFrameIndex}
+                  onPlayingChange={setPlaying}
+                  overlayRevision={refreshTick}
+                  annotations={annotations}
+                  annotationsFrame={annotationsFrame}
+                  selectedTrackId={selectedTrackId}
+                  onSelectTrack={(trackId) => {
+                    if (trackId == null) setSelectedTrackId(null)
+                    else handleSelectTrack(trackId)
+                  }}
+                  promptMode={promptMode}
+                  promptLabel={
+                    promptClass
+                      ? `${promptClass.name} · ${promptMode === 'box' ? '框选新增' : '点选新增'}`
+                      : '交互新增'
+                  }
+                  submittingPrompt={promptBusy}
+                  onSubmitPrompt={(payload) => void submitPrompt(payload)}
+                  onCancelPrompt={() => {
+                    if (promptBusy) return
+                    setPromptMode(null)
+                  }}
+                />
+              )}
 
               <VideoTimeline
                 video={video}
@@ -956,7 +1350,7 @@ export default function VideoWorkspacePage() {
                 tracks={visibleTracks}
                 selectedTrackId={selectedTrackId}
                 onSeek={seekFromTimeline}
-                onSelectTrack={setSelectedTrackId}
+                onSelectTrack={handleSelectTrack}
               />
 
               {(promptOp && promptBusy) && (
@@ -1001,6 +1395,7 @@ export default function VideoWorkspacePage() {
               onChanged={handleTasksChanged}
             />
           )}
+          <TrainingProgress projectId={projectId} />
           <ErrorBoundary label="Agent 面板">
             <Suspense fallback={<div className="empty-hint">正在加载 Agent 面板…</div>}>
               <AgentPanel
@@ -1014,6 +1409,31 @@ export default function VideoWorkspacePage() {
           </ErrorBoundary>
         </aside>
       </div>
+
+      {classDialogOpen && (
+        <div className="modal-backdrop" onClick={() => setClassDialogOpen(false)}>
+          <div
+            className="modal video-class-modal"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="video-class-modal-head">
+              <h2>类别管理</h2>
+              <button
+                type="button"
+                className="btn-ghost tiny"
+                onClick={() => setClassDialogOpen(false)}
+              >
+                关闭
+              </button>
+            </div>
+            <ClassPanel
+              projectId={projectId}
+              classes={classes}
+              onClassesChanged={() => void refreshClasses()}
+            />
+          </div>
+        </div>
+      )}
     </div>
   )
 }

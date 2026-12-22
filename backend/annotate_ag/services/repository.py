@@ -1897,12 +1897,15 @@ def review_counts(project_id: str) -> dict[str, int]:
 # Agent 会话
 # --------------------------------------------------------------------------- #
 
-def create_session(project_id: str | None = None, title: str = "") -> dict[str, Any]:
+def create_session(project_id: str | None = None, title: str = "",
+                   mode: str = "manual") -> dict[str, Any]:
     sid = uuid.uuid4().hex[:12]
     ts = db.now()
+    mode = "auto" if str(mode or "").strip().lower() == "auto" else "manual"
     db.insert("agent_session", {
         "id": sid, "project_id": project_id, "title": title,
-        "state": "active", "spec_json": "{}", "created_at": ts, "updated_at": ts,
+        "state": "active", "mode": mode, "spec_json": "{}",
+        "created_at": ts, "updated_at": ts,
     })
     return get_session(sid)  # type: ignore[return-value]
 
@@ -1910,18 +1913,19 @@ def create_session(project_id: str | None = None, title: str = "") -> dict[str, 
 def get_session(session_id: str) -> dict[str, Any] | None:
     return db.row_to_dict(
         db.query_one("SELECT * FROM agent_session WHERE id = ?", (session_id,)),
-        json_fields=["spec_json", "pending_json"],
+        json_fields=["spec_json", "pending_json", "auto_wait_json"],
     )
 
 
 def update_session(session_id: str, **fields: Any) -> None:
-    allowed = {"state", "title", "task_id", "spec_json", "pending_json"}
+    allowed = {"state", "title", "task_id", "mode", "spec_json",
+               "pending_json", "auto_wait_json"}
     values: dict[str, Any] = {}
     for k, v in fields.items():
         if k not in allowed:
             continue
         values[k] = json.dumps(v, ensure_ascii=False) if k.endswith("_json") else v
-    # 允许直接传 spec / pending
+    # 允许直接传 spec / pending / auto_wait
     if "spec" in fields:
         values["spec_json"] = json.dumps(fields["spec"], ensure_ascii=False)
     if "pending" in fields:
@@ -1929,9 +1933,33 @@ def update_session(session_id: str, **fields: Any) -> None:
             None if fields["pending"] is None
             else json.dumps(fields["pending"], ensure_ascii=False)
         )
+    if "auto_wait" in fields:
+        values["auto_wait_json"] = (
+            None if fields["auto_wait"] is None
+            else json.dumps(fields["auto_wait"], ensure_ascii=False)
+        )
     if values:
         values["updated_at"] = db.now()
         db.update("agent_session", values, "id = ?", (session_id,))
+
+
+def list_sessions_by_state(states: Sequence[str], *,
+                           mode: str | None = None) -> list[dict[str, Any]]:
+    """按状态列出会话（后台自动续跑器用）。"""
+    states = [str(s) for s in states if s]
+    if not states:
+        return []
+    marks = ",".join("?" for _ in states)
+    sql = f"SELECT * FROM agent_session WHERE state IN ({marks})"
+    params: list[Any] = list(states)
+    if mode:
+        sql += " AND mode = ?"
+        params.append(mode)
+    sql += " ORDER BY updated_at ASC, id ASC"
+    rows = db.query_all(sql, params)
+    return db.rows_to_dicts(
+        rows, json_fields=["spec_json", "pending_json", "auto_wait_json"],
+    )
 
 
 def claim_pending(session_id: str) -> dict[str, Any] | None:
@@ -2067,4 +2095,4 @@ def list_sessions(project_id: str | None = None, limit: int = 50) -> list[dict[s
         )
     else:
         rows = db.query_all(sql + "ORDER BY s.updated_at DESC LIMIT ?", (limit,))
-    return db.rows_to_dicts(rows, json_fields=["spec_json", "pending_json"])
+    return db.rows_to_dicts(rows, json_fields=["spec_json", "pending_json", "auto_wait_json"])

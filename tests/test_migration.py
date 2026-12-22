@@ -142,13 +142,16 @@ def test_v3_session_gains_summary_columns(tmp_path, monkeypatch):
 
     with db.connect(readonly=True) as conn:
         row = conn.execute(
-            "SELECT title, summary_text, summary_upto_id, summary_updated_at "
+            "SELECT title, summary_text, summary_upto_id, summary_updated_at, "
+            "mode, auto_wait_json "
             "FROM agent_session WHERE id = 'old-session'"
         ).fetchone()
         assert row["title"] == "旧会话"
         assert row["summary_text"] == ""
         assert row["summary_upto_id"] == 0
         assert row["summary_updated_at"] == 0
+        assert row["mode"] == "manual"
+        assert row["auto_wait_json"] is None
 
 
 def test_v9_training_run_gains_progress_column(tmp_path, monkeypatch):

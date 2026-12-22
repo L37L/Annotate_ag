@@ -1,6 +1,6 @@
 # Annotate_ag 功能与测试文档
 
-> 版本：0.2.22（2026-12-21）
+> 版本：0.2.25（2026-12-22）
 > 本文同时回答两个问题：**现在有什么功能**、**怎么验证它没坏**。
 
 ---
@@ -16,6 +16,7 @@
 | 任务完成提醒 | 运行中显示进度条；完成后改为一次性可关闭提醒 | 工作台 | ✅ |
 | 批量标注 | 文本提示、tiling、precision、同义词兜底 | 任务 / Agent | ✅ |
 | Agent | 自然语言规划、探测、计划卡片、建任务、汇报；LLM 支持 DeepSeek 或本地 OpenAI 兼容服务（vLLM 等） | 工作台右侧 Agent 面板 | ✅ |
+| Agent 自动模式 | 会话级「手动/自动」切换（默认手动、随会话持久化）；自动模式内部动作（建任务/删除/训练/模型操作/自动化设置）自动批准，`ask_human` 不等待；标注任务/训练完成后后台续跑器唤醒 Agent 汇总并生成导出确认卡片；导出写盘等外部边界仍必须用户点击确认 | Agent 面板标题切换 | ✅（导出/导入等外部边界不自动；等待中可停止；API 重启恢复 auto_running） |
 | 视觉能力 | embedding 打分、VLM 描述/命名/查验 | Agent 工具 | ✅（需 Vision 服务） |
 | 长期记忆 | Mem0 跨会话召回/写入 | Agent 自动 | ✅（可降级） |
 | 复核 | 低置信、零检出、极小、异常长宽比 | 复核页 | ✅ |
@@ -23,9 +24,11 @@
 | 导入标签 | COCO、YOLO detect/segment，类别映射、负样本统计、批次替换 | 工作台「导入标签」 | ✅ |
 | 对比复核 | Agent 发起对比任务、逐实例采用/保留/两者都留/删原 | Agent 对话 → 复核队列 | ✅ |
 | 导出 | YOLO detect/segment、COCO、VOC、LabelMe | 导出页 / Agent 导出卡片 | ✅ |
-| 视频项目 | 一视频一独立项目（文件夹内单选一个视频 + 分析网格/代理参数）；代理生成中显示占位、就绪后自动播放；播放时框与掩码逐帧同步；工作台 = 左侧轨道复核 + 中间播放器/时间轴 + 右侧 `TaskProgress`/`AgentPanel`；交互框/点新增轨道；SAM3 原生视频跟踪任务仅由 Agent 对话创建 | 首页视频项目卡片 / 视频工作台 | ✅（第一阶段：轨道级复核，不做逐帧手绘） |
+| 视频项目 | 一视频一独立项目（文件夹内单选一个视频 + 分析网格/代理参数）；代理生成中显示占位、就绪后自动播放；播放时框与掩码逐帧同步；工作台 = 左侧轨道复核 + 中间播放器/时间轴 + 右侧 `TaskProgress`/`AgentPanel`；交互框/点新增轨道；SAM3 原生视频跟踪任务仅由 Agent 对话创建 | 首页视频项目卡片 / 视频工作台 | ✅（轨道级复核 + 逐帧/关键帧复核编辑；不含 tracker 重传播/拆分合并） |
 | 视频 Agent | 与图片一致的对话流程：抽样分析帧探测 → 视频计划卡 → 任务/进度/结果 → 轨道查询/筛选/确认/改类/删除恢复 → 导出卡片；复用媒体分派服务与卡片组件 | 视频工作台右侧 Agent 面板 | ✅（VLM 轨道复核不在首版） |
 | 视频导出 | 单视频不划分（`split=all`）：COCO-Video JSON、帧图像数据集（复用图片导出器）、叠加预览 MP4；媒体感知 `ExportCard` 预览/执行/历史 | Agent 导出卡片 / 视频导出页 | ✅ |
+| 视频模型微调 | 已确认轨道帧构建帧级多类训练集（时间段分组、上限抽样、gate/val 分离）、自动触发训练与按类闸门绑定、视频任务模型/绑定阈值解析、单 GPU 视频 detector delta 热切换与失败回退、工作台模型状态卡/训练进度/提示、Agent 模型工具（确认卡片） | 视频工作台 / Agent | ✅（图片/视频模型按媒体隔离；多 GPU 视频热切换暂不支持） |
+| 视频帧级编辑 | 在工作台中间「播放 / 编辑本帧」切换，复用图片编辑内核：选定帧/跳帧、已有轨道单帧框/轮廓覆盖、单帧删除、单帧新增手动轨道、保存状态与 dirty 拦截、乐观锁冲突；确认仍按整条轨道在左侧执行；保存自动进入训练/导出 | 视频工作台「编辑本帧」/ 轨道「帧编辑」 | ✅（不做重传播/拆分合并/帧级独立类别/帧编辑页 SAM 精修） |
 | Agent 导出 | 对话生成可编辑导出确认卡片（实时预览），确认后直接导出，结果卡片与历史查询 | Agent 面板 | ✅ |
 | 多类别 | 任务 spec 支持多个类别，每类独立提示词/同义词/负向词及 confidence/NMS；多类任务复用 image encoder | Agent 计划卡片 / API | ✅（每类需 probe；参数留空继承任务级） |
 | 跨任务复用 | 同一项目中同时排队的任务按图片交错执行，同图 job 共享独立 job 特征池；文本 embedding 按 prompt 缓存 | 自动 | ✅（前一个任务已跑完再建的任务不复用） |
@@ -136,6 +139,14 @@ Agent 面板在模型服务不可用或会话尚未建立时每 4 秒自动重�
 （提示帧/置信度/最小轨道帧数/传播方向/替换自动轨道）→ 确认建视频任务 → 统一
 `TaskProgress`/`TaskResultCard` → 轨道查询/确认/改类/删除确认卡/恢复 → 视频 `ExportCard`
 （无 split）确认导出；交互拉框/加点仍由工作台画面完成。
+
+**Agent 自动模式（2026-12-22，会话级）**
+
+- 入口与权限：Agent 面板标题提供「手动 / 自动」切换，`PUT /api/agent/sessions/{id}/mode` 持久化到 `agent_session.mode`（默认 `manual`，新会话默认手动）；`auto_running/waiting_task/waiting_training/auto_resume` 期间禁止切换/发新消息。服务端策略 `AUTO_APPROVE_ACTIONS` 自动批准项目内部动作（`create_task` 含图片/视频/对比、`delete_annotations`、`delete_tracks`、`start_training`、`select_model`、`rollback_model`、`set_model_automation`）；`EXTERNAL_CONFIRM_ACTIONS`（`export_dataset` 写盘）与未知动作仍生成确认卡片；自动模式调用 `ask_human` 会被拒绝并提示模型自行采用合理默认值，不挂起。
+- 计划与执行：模型先在回复文字中说明计划，再调用 `create_task`；系统自动执行内部动作，把真实执行结果写入 tool 消息并追加系统回执（类别/范围/结果摘要，`role=system`、`name=auto`），发送 `agent_auto_approved` SSE 事件。创建任务/提交训练后会话进入 `waiting_task/waiting_training` 并记录 `auto_wait_json`，不在 LLM/HTTP 线程长时间等待。
+- 后台续跑与导出确认：`services/agent_auto.py` daemon 线程按 `agent.auto_poll_seconds`（默认 2s）检查等待会话，用 `media.task_status/summarize_task` 或 `model_training.get_run` 等任务/训练到达终态后，通过会话锁调用 `AgentLoop.continue_auto` 写入系统完成通知并继续自动流程；任务完成后模型检查结果并调用 `export_dataset` 生成导出确认卡片，**导出确认卡片仍由用户点击确认后才写盘**。用户点击导出确认后现有 `confirm` 流程继续并汇报最终结果；自动模式不自动点击导出卡片。
+- 微调后重新标注：自动模式下 `start_training` 自动执行并进入 `waiting_training`；训练完成通知要求模型先查闸门/当前绑定（必要时自动 `select_model`），再按用户指令 probe + `create_task` 创建重新标注任务，重新标注任务完成后再生成导出确认卡片，不直接导出旧标注；若用户只要求训练则只汇报训练结果。
+- 前端与恢复：自动模式后台执行/等待期间 AgentPanel 轮询会话（每 2s），显示自动状态条（等待任务进度/训练/恢复）与「停止自动流程」按钮，输入框禁用；恢复/刷新后从 `session.mode/state/task_id` 恢复状态与任务进度。等待态停止调用 `/cancel` 清等待并写系统通知，后台 worker 任务继续运行（可在任务卡单独取消）。API 启动时 `auto_running` 会话转入 `auto_resume`，提示模型先核对任务/标注/导出历史避免重复执行，连续恢复中断超过 2 次则停下提示；手动模式原有确认卡片/幂等/取消/SSE 行为不变。
 
 导出：`export_dataset` 只生成导出确认卡片（与导出页相同的参数、共享预览与导出实现），确认前不写盘；
 卡片上可编辑格式、划分比例、种子、图片处理、筛选、类别名覆盖和输出目录名，并实时刷新预览；
@@ -377,6 +388,18 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 - 交互框提示在适配器内转换为框中心正点，走 `Sam3VideoInferenceWithInstanceInteractivity` 的 tracker point 路径（`points` + `point_labels` 1/0，`rel_coordinates=True`）；前端 1/-1 归一化为 1/0。
 - Worker `VideoJobRunner` 独立拉取 `/internal/video/*` 作业，心跳/续租/取消标志/进度/部分结果/最终结果；适配器加载在 runtime 推理锁与 OOM 保护内，建议视频模型使用独立 GPU/worker（`worker.video.*`）。
 
+**视频模型记忆与微调（2026-12-21，与图片模型记忆同步）**
+
+- 训练数据（`services/video_training_data.py` + `services/training_data.py::select_project_dataset`）：仅人工确认轨道（`verified/manual/edited/imported`，纯 `auto` 排除）的轨道帧入训；按帧去重多轨合并，bbox 从源视频像素换算到规范分析帧坐标，缺失覆盖类作负样本；多类 prompt 取 `name_en`（缺失回退中文名并 warning，重复拒绝）；最多抽样 `model_memory.training.max_video_frames`（默认 200）帧，按连续时间段 `video_group_frames`（默认 8）组划分 train/val/gate 且整组不跨集合；`build_video_dataset` 从分析帧缓存硬链接/复制实际帧并写 `media_type=video` manifest。`training_state`/`training_hint` 与 Agent 工具返回 `confirmed_frames/confirmed_tracks/confirmed_unit/max_video_frames`，提示文案用“帧”。
+- 触发与绑定：轨道确认/改类/删除/恢复/人工新增后调用 `video_tasks.notify_track_change` → `model_training.maybe_enqueue_on_labels`；项目可微调/自动触发条件与图片一致（已确认帧数达到门槛、无活动任务、数据指纹未训练、冷却/配额/开关）。训练产物 `source/manifest/metrics` 带 `media_type`，`model_options` 禁用跨媒体模型；共享模型只匹配同媒体并以视频 sha1/路径做重叠检测；影子路由暂只支持图片项目。训练完成按类 gate 通过后按现有 `auto_route` 规则绑定。
+- 任务执行：`video_tasks._resolve_task_model` 按“显式 `method.model_id` > 全部类别同绑模型 > 基座”解析，命中类别绑定且请求未显式给阈值时采用绑定阈值并标 `threshold_source=binding`；写 `task.model_id` 与 spec/payload；混合绑定回退基座。交互 `add_track` 按目标类别绑定写 `job.spec_json.model_id`。`worker/adapters/sam3_video_adapter.py::switch_model` 在单 GPU 主进程 detector 上加载并校验 safetensors delta（兼容 `detector.` 前缀、拒绝 `backbone.*` 与形状不符、保存/恢复 CPU 基座快照），多 GPU (`world_size>1`) 不支持并回退基座；`VideoJobRunner._switch_model` 切换失败自动回基座并记录 `model_fallback/model_fallback_reason`。
+- 工作台与 Agent：视频工作台显示 `ModelStateCard` 与 `TrainingProgress`，模型操作确认卡片/进度面板按视频显示“帧”、已确认轨道与最多抽样帧数；`prompts/video.md` 增加视频模型微调/选择/回滚流程；Agent 模型工具在视频项目可用（确认卡片、模型 id 仅取 `get_model_state` 选项、媒体匹配限制）。
+
+**视频帧级编辑（单工作台，2026-12-21）**
+
+- 数据与 API：不新增表，直接覆盖 `video_track_frame` 并维护 `video_track` 统计。`video_store.frame_editor_payload` 返回当前帧编辑器数据（坐标统一为规范分析帧像素，服务端与源像素 bbox/polygon 互转，mask 为分析分辨率 RLE）；`video_store.replace_frame_annotations` 在单个 immediate 事务内按 `track_id` 做整帧 diff：未出现旧观测删除、几何/类别变更更新当前帧、无 `track_id` 的新标注创建单帧 `source=manual` 轨道（`prompt='manual:frame'`）；原 `auto` 轨道被帧级修改转 `edited`，其他来源保留并在 `meta_json.frame_edits` 记录帧号/次数；改类别仍作用于整条轨道；删除帧后重算起止/帧数/面积/置信度，无帧轨道软删除；几何未改保留 mask，多边形 ≥3 点由 `utils.polygons.polygon_to_mask` + `utils/rle.encode` 重生成分析 RLE 并保存源像素 polygon，仅改框清空 polygon/mask。帧指纹含 `video_id/frame_index` 与观测内容，PUT 不一致返回 409；保存成功发 `video_track_updated`/`video_track_deleted` 并调用 `video_tasks.notify_track_change`，训练集与导出自动使用新几何/来源。新增 API：`GET /videos/{id}/frames/{fi}/image`（分析帧 JPEG，缓存命中只读 manifest+stat，生成按缓存目录加锁）、`GET/PUT /videos/{id}/frames/{fi}/editor`；独立复核队列端点已移除。
+- 前端：不设独立视频复核页；旧 `/p/:projectId/review` 视频项目链接重定向回工作台。`VideoWorkspacePage` 中间在「播放 / 编辑本帧」间切换：进入编辑暂停视频并按当前帧 `loadVideoFrame`，复用 `EditorToolbar` + `AnnotationCanvas`；左侧保留轨道列表（改类/确认/取消确认/删除/恢复，确认仍为轨道级），编辑模式当前帧标注复用 `AnnotationList`，类别管理弹窗复用 `ClassPanel`；支持上一帧/下一帧/跳帧、时间轴切帧、dirty 保存/取消确认、离开页面提醒，分析帧加载失败显示错误与「重新加载当前帧」；轨道行「定位」「帧编辑」进入对应帧并选中轨道，保存后刷新轨道/时间轴/播放叠层。`editorStore` 以 `mediaKind/docKey/videoId/frameIndex/displayUrl/thumbnailUrl/refineEnabled/docMeta` 区分图片与视频帧后端，新增 `loadVideoFrame` 与视频帧保存分支，图片路径保持原行为；视频帧模式隐藏 SAM 点/框与 AI 精修。第一版不做 tracker 重传播、拆分/合并/插值、帧级独立类别和帧编辑页 SAM 精修。
+
 **视频导出（单视频不划分）**
 
 | 类型 | 产物 |
@@ -387,7 +410,7 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 
 - 公共参数：`frame_start/frame_end/frame_stride/only_annotated_frames`、`only_verified/include_empty`、`video_mode=symlink|copy|none`（帧数据集仅用 copy/none）、`materialize_frames`、`image_format`、`overlay_fps/burn_score`、`output_name/class_names`。
 - `VideoExportSpec` 移除了 split 划分字段/选项，后端校验拒绝 split/ratio/stratified 字段与多 `video_ids`；`VideoExportPanel` 页面同步移除切分设置；导出预览不创建目录，执行复用共享幂等键/快照/安全输出目录；`video_export.py` 已清理旧的 split 统计死代码，`dataset_stats.json` 与 `/api/exports` 历史带 `media_type/export_kind`。
-- 第一阶段限制：不做逐帧 mask 手绘、已有轨道精修/拆分/合并、图片+视频混合项目、音频/字幕/跨视频重识别、VLM 轨道复核；自动任务每类仅在一个提示帧检测后传播，后出现目标用交互新增轨道处理。
+- 第一阶段限制：支持逐帧/关键帧框/多边形覆盖与单帧增删（复用帧编辑页），但第一版不做 tracker 重传播、已有轨道拆分/合并/关键帧插值、帧级独立类别、图片+视频混合项目、音频/字幕/跨视频重识别、VLM 轨道复核；自动任务每类仅在一个提示帧检测后传播，后出现目标用交互新增轨道处理。
 
 **2026-12-17 验证（隔离配置/数据目录、独立 API 8011/worker 9103/Vite 5174，未触碰原仓库/原 DB/线上服务）**
 
@@ -436,11 +459,14 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 | `test_result_write_path.py` | 结果落库合并：批量标注单事务回滚与只清 auto 保留人工、mask 单次读写、类别缺失才新建/修色、`submit_result` 任务收尾与 progress 事件节流、无 mask 不读文件、`release_job` 退回/attempts 回退/幂等、取消任务不被完成覆盖 |
 | `test_bench_plan.py` | 回归流程：抽样确定性、Agent 计划校验与回答规则、任务复用按图片集匹配、基线状态比较、复核策略版本/设备差异、历史行、复核按 task 过滤 |
 | `test_plan_policy.py` | probe 驱动的阈值/分块/复核校准纯函数（无类别常量）；大目标分块否决、期望每图均值取最近阈值档 |
-| `test_video_backend.py` | 一视频一项目创建/单视频校验/多视频与追加索引 400/项目视频摘要、导入参数校验、分析帧缓存与网格、播放流状态（待代理/失败 409 no-store、可播源回退、Range/HEAD/416、代理 schedule 去重与恢复、`stream_version`）、播放区间叠层（`/overlay` bbox+RLE、`include_masks=0` 与缺失帧）、视频任务创建/worker claim/心跳/结果回传/取消/重试/幂等、统一任务摘要、轨道 API（改类别/确认/软删除/恢复）、交互 `add_track` 操作、单视频三种导出（COCO-Video `instances_all.json` `split=all`/帧数据集/overlay）与 split 拒绝、视频 Agent 流程（`folder_stats`/抽样帧探测/无探测拒绝/计划卡 spec/确认建任务/轨道工具与删除确认卡/恢复/导出确认卡执行/历史字段/视频提示词）、fake predictor 多类别会话/坐标缩放/RLE 与适配器框→中心正点/点标签归一化 |
+| `test_video_backend.py` | 一视频一项目创建/单视频校验/多视频与追加索引 400/项目视频摘要、导入参数校验、分析帧缓存与网格、播放流状态（待代理/失败 409 no-store、可播源回退、Range/HEAD/416、代理 schedule 去重与恢复、`stream_version`）、播放区间叠层（`/overlay` bbox+RLE、`include_masks=0` 与缺失帧）、视频任务创建/worker claim/心跳/结果回传/取消/重试/幂等、统一任务摘要、轨道 API（改类别/确认/软删除/恢复）、交互 `add_track` 操作、单视频三种导出（COCO-Video `instances_all.json` `split=all`/帧数据集/overlay）与 split 拒绝、视频 Agent 流程（`folder_stats`/抽样帧探测/无探测拒绝/计划卡 spec/确认建任务/轨道工具与删除确认卡/恢复/导出确认卡执行/历史字段/视频提示词）、fake predictor 多类别会话/坐标缩放/RLE 与适配器框→中心正点/点标签归一化；视频任务自动模式等待续跑到视频导出确认卡片 |
+| `test_video_training.py` | 视频模型微调：自动轨道排除、确认轨道帧计数/每类计数、源像素→分析帧坐标换算、缺失类负样本、按连续时间段分组不泄漏、上限抽样与指纹变化、确认/取消 auto 轨道触发自动训练、`build_dataset` 实际帧/多类 COCO/gate 文件；`training_state`/`training_hint`/Agent 模型工具帧口径与确认卡；patch verify 触发 `label_growth` 自动训练；假 trainer+gate 注册视频模型/绑定 person、模型 API provenance/选项、跨媒体禁用、视频任务 `model_id` 与绑定阈值、混合绑定回退基座、交互 prompt 带 `model_id`；真实 torch 小 detector 的 safetensors delta 切换/恢复/backbone 不变/坏形状拒绝，`VideoJobRunner._switch_model` 失败回退基座标记 |
+| `test_video_frame_edit.py` | 视频帧级编辑：分析帧 editor payload/mask/坐标换算、帧图像端点、修改单帧 bbox 只影响该帧并清 mask、保留其他帧与未改 mask、多边形编辑生成源像素 polygon 与分析 RLE、auto→edited 审计且进入已确认统计、无变化 no-op；指纹冲突 409、未知轨道 400、删除单帧重算轨道统计并触发 `notify_track_change`、删空软删除、新增框/多边形生成单帧 manual 轨道、训练集选择/指纹变化与导出预览联动 |
 | `test_probe_tools.py` | probe threshold_scan、compare_tiling、recommend_params、create_task 附带 verification.review；协议强制（无 probe/无 compare_tiling 拒绝、缺省用推荐值、偏离给警告）；多类别计划（逐类 probe、重复类名拒绝、混合分块建议关闭、复核校准聚合、逐类 confidence/NMS 写入与任务级继承）；probe_variants 选优与 negatives |
 | `test_class_params.py` | `ClassSpec` 逐类参数回退 method；worker 主调用与同义词兜底都使用逐类值、timings 记录 class_params；`basic_signals_by_class` 单类等价、多类取最大分、逐类灰区/零检出校准 |
 | `test_class_rename.py` | 类别改名同步属性/旧名进 synonyms、重名拒绝、pending 任务 spec 同步、PATCH 跨项目 404、导出 class_names 覆盖 preview 与 classes.txt |
 | `test_agent_budget.py` | token / 工具调用数 / 墙钟预算触发后停止并给 stop_reason；未执行 tool_call 全部补齐；收尾回复落库且正常最终回复不重复；无 usage 不误触发 token 预算；同一查询翻页超过 3 次触发 `tool_loop` 停止且历史闭合 |
+| `test_agent_auto_mode.py` | 会话级自动模式：默认手动/切换持久化/等待态拒绝消息与切换；手动模式仍挂起计划卡；自动模式 create_task 不挂起直接建任务并进入 waiting_task、系统回执与 tool_call 闭合、模型上下文注入自动模式规则；任务 pending 不唤醒、done 后 runner 续跑生成导出确认卡片（确认前不写盘）、确认后导出并回到 active；ask_human 被拒绝继续、内部删除自动执行并写系统回执；AUTO_APPROVE_ACTIONS 全部分派且 export_dataset 永不自动；训练 waiting_training 终态续跑；取消等待清 auto_wait 回 active；auto_running 启动恢复 auto_resume 与连续中断重试上限 |
 | `test_subset_selection.py` | `list_project_image_ids` 头/尾偏移与 limit、`resolve_image_ids` 的 offset/tail 选图、`TaskSpec.summary` 范围字段、`create_task` 工具 schema 暴露 offset/tail 且 `list_annotations` 说明禁止枚举图片 |
 | `test_data_boundary.py` | Agent 外部目录工具（folder_stats/list_images_sample/read_annotation_file）拒绝项目外路径、项目根允许；probe/create_task 拒绝外部 source；`_resolve_image_ref` 拒绝外部 image_path；无显式 source 默认项目根；export_dataset 生成确认卡片时不写盘，确认后才导出 |
 | `test_context_guard.py` | 上下文窗口充足时原样发送（零拷贝/零裁剪）；超窗时旧工具结果占位并保持 tool_call 成对、最近工具结果保留、超长工具结果截断、按完整 user 轮次丢旧历史；AgentLoop 仅在窗口不足时压缩，数据库历史不被修改 |
@@ -458,7 +484,7 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 | `test_agent_probe_context.py` | 待确认卡片的探测拼图上下文：ask_human / 导出 / 删除 / 对比卡片不继承历史旧拼图；计划卡片仍按 prompt/tiling 恢复匹配拼图；同一轮探测后的 ask_human 保留本轮拼图；API 读取旧 pending 时清理不相关拼图字段并移除内部标记 |
 | `test_reliability.py` | 确认幂等键重放、stale running 回收（超时后可重新占坑、未过期仍 409）、pending 原子认领、job 最大尝试次数与手动重试归零、中断的 tool_call 自动补结果且不误伤等待确认的卡片 |
 | `test_session_summary.py` | `list_messages` 返回最近 N 条、摘要按 user 边界切窗、合并旧摘要、失败/空回复保留旧摘要、阈值与限频、同会话并发去重、摘要注入顺序、截止点后 tool_call 成对保留 |
-| `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、v3 会话补摘要字段、v9 训练任务补 `progress_json`、拒绝更高版本库 |
+| `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、v3 会话补摘要字段与 v12 `mode/auto_wait_json` 默认值、v9 训练任务补 `progress_json`、拒绝更高版本库 |
 | `test_llm_provider.py` | 本地 provider 无 key 可用、云端强制 key、JSON 模式开关、tool_choice、extra_body、dict 工具参数、缓存用量解析、探测缓存、Mem0 跟随主 provider |
 
 ### 3.2 冒烟与端到端
@@ -503,7 +529,7 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q`（drop 环境同；当前用 `PYTHONPATH=backend /home/ddc/miniconda3/envs/drop/bin/python -m pytest -q` 在仓库根目录运行） | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/多类别计划/分层抽样/耗时聚合/多来源索引/VOC GT/标注读取拆分/SSE 流式/图像资产加速/Agent 导出卡片/卡片探测拼图隔离/视频一视频一项目/播放状态与代理/视频项目与 SAM3 视频适配器/单视频导出/视频 Agent 全流程 | **451 通过 / 0 失败**（2026-12-21；drop 环境，合并视频与模型记忆分支后全量含 `test_e2e.py`） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q`（drop 环境同；当前用 `PYTHONPATH=backend /home/ddc/miniconda3/envs/drop/bin/python -m pytest -q` 在仓库根目录运行） | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/多类别计划/分层抽样/耗时聚合/多来源索引/VOC GT/标注读取拆分/SSE 流式/图像资产加速/Agent 导出卡片/卡片探测拼图隔离/Agent 自动模式/视频一视频一项目/播放状态与代理/视频项目与 SAM3 视频适配器/单视频导出/视频 Agent 全流程/视频逐帧编辑 | **464 通过 / 0 失败**（2026-12-22；drop 环境，含 Agent 自动模式 7 项与视频自动续跑 1 项；`test_migration` 补 v12 列检查） |
 | 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-12-02） |
 | 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 38/38（2026-12-03，需离线模型缓存） |
 | 工具 | `python scripts/smoke_tools.py` | 32 工具（当前）、探测、复核、删除、对比工具定义 | 42/42（2026-11-24 历史记录；2026-12-17 工具 schema 断言 32 个通过 `test_vlm_review.py`） |
@@ -807,6 +833,26 @@ Agent 路径工具增加项目级根目录守卫（`root_dir` + 已登记来源�
 `tests/test_data_boundary.py` 覆盖外部目录拒绝、外部 source 拒绝、外部 image_path 拒绝、
 项目根默认 source、导出预览不落盘；冒烟脚本项目根改为被测目录。
 
+视频模型微调同步（2026-12-21）：新增 `tests/test_video_training.py` 3 项覆盖视频确认轨道帧训练集
+（自动轨道排除、分组防泄漏、上限抽样、坐标换算、实际帧与多类 COCO/gate 构建）、训练状态/hint
+与 Agent `get_model_state`/`start_training` 帧口径及确认卡、轨道确认触发自动训练、假 trainer+gate
+注册视频模型并绑定 person、视频模型 API provenance/跨媒体禁用、视频任务 `model_id`/绑定阈值/混合
+绑定回退基座/交互 prompt 绑定、真实 torch 小 detector 的 delta 热切换/恢复/backbone 不变/坏形状
+拒绝以及 `VideoJobRunner._switch_model` 失败回退基座；全量后端 pytest `454 passed`，前端
+`tsc --noEmit` 与 `npm run build` 通过。真实 GPU 视频 predictor delta 加载与完整训练 runner 尚未在
+本次自动化中执行（专项测试使用假 trainer/gate/detector 与真实 safetensors 参数切换）。
+
+Agent 自动模式（2026-12-22）：新增 `tests/test_agent_auto_mode.py` 7 项与 `tests/test_video_backend.py::test_video_auto_mode_resumes_waiting_task_to_export_card`；覆盖会话模式 API/持久化、手动回归、自动建任务→waiting_task→runner 续跑→导出确认卡片、确认前不写盘与确认后导出、ask_human 拒绝、内部动作白名单与导出永不自动、训练 training wait 续跑、等待取消/启动恢复与重试上限、视频任务续跑；后端全量 pytest `464 passed`，前端 `tsc --noEmit` 与 `npm run build` 通过（`npm run build` 结果见本轮验证记录）。未启动真实 GPU 手工走浏览器自动模式端到端。
+
+视频帧级编辑（单工作台整合，2026-12-21）：独立 `VideoReviewPage` 与前端/后端 review-queue
+链路已移除，旧视频 `/review` 路由重定向回工作台；帧编辑模式、轨道确认、类别管理、dirty 守卫与
+错误重试统一在 `VideoWorkspacePage` 内复用 `EditorToolbar`/`AnnotationCanvas`/`AnnotationList`/
+`ClassPanel`/`editorStore`。新增 `tests/test_video_frame_edit.py` 2 项覆盖分析帧 editor/图像端点、
+坐标换算与 mask RLE、单帧 bbox 覆盖/清空 mask/保留其他帧、多边形编辑生成 RLE、auto→edited 与
+`frame_edits` 审计、无变化 no-op、指纹冲突 409、未知轨道 400、删除单帧/删空软删、新增单帧 manual
+轨道、训练选择指纹变化与导出预览、`notify_track_change` 触发；全量后端 pytest `456 passed`，
+前端 `tsc --noEmit` 与 `npm run build` 通过。未在自动化中启动真实 GPU/浏览器做手工逐帧拖动冒烟。
+
 ---
 
 ## 4. 回归清单
@@ -817,15 +863,16 @@ Agent 路径工具增加项目级根目录守卫（`root_dir` + 已登记来源�
 |---|---|
 | Agent 工具/提示词 | `smoke_agent.py` + `smoke_tools.py` |
 | Agent 回答/确认卡片/模型加载/SSE 流式 | `pytest tests/test_agent_stream.py` + `npm run typecheck` + `npm run build` + `smoke_agent.py`；纯文本问答后确认 worker/vision 日志没有 SAM3/VLM 加载；需要预热时 `POST /api/agent/warmup` |
+| Agent 自动模式/后台续跑 | `pytest tests/test_agent_auto_mode.py tests/test_agent_export.py tests/test_video_backend.py -k "auto_mode or agent or export"` + `npm run typecheck` + `npm run build` + 隔离 API/worker/Vite 下切自动模式下达指令：自动计划/建任务→等待完成→生成导出确认卡片→确认前无导出目录→确认后导出；检查停止等待、刷新恢复、手动模式回归 |
 | Agent 导出/导出卡片 | `pytest tests/test_agent_export.py tests/test_exporters.py tests/test_export_roundtrip.py` + `npm run typecheck` + `npm run build` + 手工走导出卡片编辑/预览/确认/历史 |
-| 视频项目/视频导出/视频 Agent | `pytest tests/test_video_backend.py tests/test_vlm_review.py` + `npm run typecheck` + `npm run build` + 隔离 API/worker/Vite 下走单选视频导入→待代理占位/就绪自动播放→工作台左侧轨道/中间播放器/右侧 Agent→Agent 探测/计划卡/确认任务→轨道清理确认→视频导出确认卡/产物；真实 GPU 用短视频冒烟 SAM3 视频模型加载/传播/交互（确认无 OOM、不干扰图片 worker） |
+| 视频项目/视频导出/视频 Agent/视频模型微调/帧编辑 | `pytest tests/test_video_backend.py tests/test_video_training.py tests/test_video_frame_edit.py tests/test_training.py tests/test_model_registry.py tests/test_vlm_review.py` + `npm run typecheck` + `npm run build` + 隔离 API/worker/Vite 下走单选视频导入→待代理占位/就绪自动播放→工作台左侧轨道/中间播放器/右侧 Agent→「编辑本帧」改框/改多边形/新增/删除/保存/确认轨道→Agent 探测/计划卡/确认任务→轨道清理确认→视频导出确认卡/产物；真实 GPU 用短视频冒烟 SAM3 视频模型加载/传播/交互（确认无 OOM、不干扰图片 worker） |
 | 长会话/摘要/迁移 | `pytest tests/test_session_summary.py tests/test_migration.py tests/test_reliability.py`；真实长会话对比摘要前后 prompt tokens |
 | 图库性能/网络定位 | `python scripts/perf_probe.py`（直连/代理/隧道）+ 浏览器 Network 看 `Server-Timing`/TTFB |
 | worker / SAM3 | `smoke_sam3.sh` + `e2e_test.py`（小样本） |
 | 视觉工具 | `smoke_vision.py` + `test_vision.py` |
 | 导出器 | `pytest tests/test_exporters.py tests/test_split.py` |
 | 前端画布/交互/标注读取 | `pytest tests/test_annotations_read.py tests/test_image_assets.py` + `npm run typecheck` + `npm run build` + `smoke_frontend.py` + 手动冒烟 |
-| 启动脚本/端口 | `./scripts/start_all.sh status` + 确认 5173 监听进程 cwd 为当前工作区 |
+| 启动脚本/端口 | `./scripts/start_all.sh status` + 确认 5173 监听进程 cwd 为当前工作区；端口环境变量与运行中 API/Worker/Vision 监听端口不一致时 `start_all.sh` 应立即报错并提示 `unset` 而不是等待超时（回归：`env API_PORT=8011 WORKER_PORT=9103 ./scripts/start_all.sh`） |
 | 部署/网络 | `/health`、`/api/config`、WebSocket、一张自动标注 |
 | 数据模型 | `pytest tests/test_quality.py tests/test_rle.py` + e2e |
 | 索引/目录浏览 | `pytest tests/test_sandbox.py` + 在一个 1000+ 图目录上测 `/api/browse` 与建项目耗时 |

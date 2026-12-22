@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { lazy, Suspense, useEffect, useState } from 'react'
-import { BrowserRouter, Navigate, Route, Routes, useParams } from 'react-router-dom'
+import { BrowserRouter, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom'
 
 import { api, errorText } from './api/client'
 import ProjectsPage from './pages/ProjectsPage'
@@ -60,13 +60,20 @@ function ProjectWorkspaceRoute() {
   return <WorkspacePage />
 }
 
+/** 视频项目不再有独立复核页：旧链接回工作台，保留 frame/track 等查询参数。 */
+function VideoReviewRedirect() {
+  const { projectId = '' } = useParams()
+  const location = useLocation()
+  return <Navigate to={`/p/${projectId}${location.search}`} replace />
+}
+
 function ProjectReviewRoute() {
   const { projectId = '' } = useParams()
   const { loading, media, error } = useProjectMedia(projectId)
   if (loading) return <div className="page"><div className="empty-hint">加载中…</div></div>
   if (error) return <div className="page"><div className="err">{error}</div></div>
-  // 视频项目的复核在视频工作台内按轨道完成，避免误入图片复核页
-  if (media === 'video') return <Navigate to={`/p/${projectId}`} replace />
+  // 图片项目保留独立复核页；视频项目统一回工作台（逐帧编辑在工作台内切换）。
+  if (media === 'video') return <VideoReviewRedirect />
   return <ReviewPage />
 }
 

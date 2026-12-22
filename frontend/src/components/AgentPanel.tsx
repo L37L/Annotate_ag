@@ -308,6 +308,7 @@ function AgentPanel({
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [stopping, setStopping] = useState(false)
+  const [modeChanging, setModeChanging] = useState(false)
   const [error, setError] = useState('')
   const [available, setAvailable] = useState<boolean | null>(null)
   const [healthNote, setHealthNote] = useState('')
@@ -331,6 +332,13 @@ function AgentPanel({
   const streamDraftRef = useRef<AgentStreamDraftHandle | null>(null)
   const streamRoundRef = useRef(0)
   const streamActiveRef = useRef(false)
+  const sessionMode: 'manual' | 'auto' = session?.mode === 'auto' ? 'auto' : 'manual'
+  const autoActive = Boolean(
+    session
+    && sessionMode === 'auto'
+    && ['auto_running', 'waiting_task', 'waiting_training', 'auto_resume']
+      .includes(session.state),
+  )
 
   const listRef = useRef<HTMLDivElement | null>(null)
   const stickToBottomRef = useRef(true)
@@ -547,6 +555,34 @@ function AgentPanel({
     return data
   }, [applySessionData, session])
 
+  // ---- 自动模式：后台执行/等待任务期间轮询会话，自动续跑后的消息与导出卡片通过这里出现 ----
+  useEffect(() => {
+    const sid = session?.id
+    const mode = session?.mode ?? 'manual'
+    const state = session?.state
+    if (!sid || mode !== 'auto') return
+    if (!state || !['auto_running', 'waiting_task', 'waiting_training', 'auto_resume']
+      .includes(state)) return
+    let cancelled = false
+    let timer: number | null = null
+    const tick = async () => {
+      if (!streamActiveRef.current) {
+        try {
+          const data = await api.getSession(sid)
+          if (!cancelled) applySessionData(data)
+        } catch {
+          /* 瞬时读取失败忽略，下轮再试 */
+        }
+      }
+      if (!cancelled) timer = window.setTimeout(() => void tick(), 2000)
+    }
+    timer = window.setTimeout(() => void tick(), 1500)
+    return () => {
+      cancelled = true
+      if (timer != null) window.clearTimeout(timer)
+    }
+  }, [session?.id, session?.mode, session?.state, applySessionData])
+
   const resetStream = useCallback(() => {
     streamRoundRef.current += 1
     streamDraftRef.current?.reset()
@@ -607,8 +643,17 @@ function AgentPanel({
     }
     if (event === 'tool_result') {
       const tool = typeof obj.tool === 'string' ? obj.tool : ''
-      setStreamStep(tool ? `已完成 ${tool}` : '工具已返回结果')
+      setStreamStep(
+        obj.auto_approved
+          ? `自动模式已执行 ${tool || '动作'}`
+          : tool ? `已完成 ${tool}` : '工具已返回结果',
+      )
       syncAfterReveal(streamRoundRef.current)
+      return
+    }
+    if (event === 'auto_approved') {
+      const receipt = typeof obj.receipt === 'string' ? obj.receipt : ''
+      setStreamStep(receipt || '自动模式已自动执行内部动作')
       return
     }
     if (event === 'done') {
@@ -699,9 +744,34 @@ function AgentPanel({
     setStopping(true)
     try {
       await api.cancelAgentSession(session.id)
+      if (!busy) {
+        // 等待后台任务时没有本地 SSE 的 finally 收尾：主动刷新会话状态
+        setStopping(false)
+        try {
+          const data = await api.getSession(session.id)
+          applySessionData(data)
+        } catch {
+          /* 下轮轮询兜底 */
+        }
+      }
     } catch (e) {
       setStopping(false)
       setError(errorText(e))
+    }
+  }
+
+  const changeMode = async (next: 'manual' | 'auto') => {
+    if (!session || busy || autoActive || modeChanging) return
+    if (sessionMode === next) return
+    setModeChanging(true)
+    setError('')
+    try {
+      const res = await api.setSessionMode(session.id, next)
+      setSession(res.session)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setModeChanging(false)
     }
   }
 
@@ -813,7 +883,7 @@ function AgentPanel({
   }
 
   // 工具消息不再按长度丢弃：探测统计里带着拼图 URL，正是用户要看的
-  const visible = useMemo(() => messages.filter((m) => m.role !== 'system'), [messages])
+  const visible = useMemo(() => messages, [messages])
 
   // 处理中显示当前步骤：最新一条 assistant 的工具调用或刚返回的工具结果。
   const lastStep = useMemo(() => {
@@ -838,6 +908,11 @@ function AgentPanel({
     () => /probe_prompt|compare_tiling|vlm_review_task|inspect_image|verify_annotation|name_crop|score_crop/.test(activeStep),
     [activeStep],
   )
+  const autoTaskProgress = taskInfo?.progress
+    ? `${taskInfo.progress.done + taskInfo.progress.failed}/${taskInfo.progress.total}`
+    : taskInfo && taskInfo.total > 0
+      ? `${taskInfo.done + taskInfo.failed}/${taskInfo.total}`
+      : ''
 
   const isLocal = health?.auth_required === false
   const offlineHint =
@@ -883,8 +958,33 @@ function AgentPanel({
   return (
     <div className="agent-panel">
       <div className="panel-title">
-        Agent
-        {healthLabel && <span className="muted small">{healthLabel}</span>}
+        <span>
+          Agent
+          {healthLabel && <span className="muted small"> {healthLabel}</span>}
+        </span>
+        {session && (
+          <span
+            className="agent-mode-switch"
+            title="自动模式：系统自动执行内部动作；导出/导入等外部边界操作仍需用户确认"
+          >
+            <button
+              type="button"
+              className={sessionMode === 'manual' ? 'active' : ''}
+              disabled={busy || autoActive || modeChanging}
+              onClick={() => void changeMode('manual')}
+            >
+              手动
+            </button>
+            <button
+              type="button"
+              className={sessionMode === 'auto' ? 'active' : ''}
+              disabled={busy || autoActive || modeChanging}
+              onClick={() => void changeMode('auto')}
+            >
+              自动
+            </button>
+          </span>
+        )}
       </div>
 
       {reachableWarning && <div className="warn small pad">{reachableWarning}</div>}
@@ -938,6 +1038,36 @@ function AgentPanel({
                   ? '首次探测/视觉工具要加载 SAM3 或 VLM，冷启动通常 1~2 分钟；加载后会复用。处理期间可以继续看图库或复核页。'
                   : '模型正在生成回复。本地模型处理长上下文时通常需要几十秒，不是 SAM3 在加载。'}
               </div>
+            )}
+          </div>
+        )}
+        {autoActive && !busy && (
+          <div className="chat-busy chat-auto-status">
+            <div className="chat-busy-head">
+              <span>
+                自动模式：
+                {session?.state === 'waiting_task'
+                  ? (autoTaskProgress
+                    ? `等待任务完成（${autoTaskProgress}）`
+                    : '等待后台标注任务完成…')
+                  : session?.state === 'waiting_training'
+                    ? '等待模型训练完成…'
+                    : session?.state === 'auto_resume'
+                      ? '正在恢复自动流程…'
+                      : '正在自动执行…'}
+              </span>
+              <button
+                type="button"
+                className="btn-ghost tiny"
+                disabled={stopping}
+                onClick={() => void stopAgent()}
+                title="停止后续自动执行；已启动的后台任务可在任务卡中单独取消"
+              >
+                {stopping ? '正在停止…' : '停止自动流程'}
+              </button>
+            </div>
+            {session?.state === 'waiting_task' && (
+              <div className="muted small">任务完成后会自动继续检查结果并生成导出确认卡片。</div>
             )}
           </div>
         )}
@@ -1055,9 +1185,15 @@ function AgentPanel({
       <div className="chat-input">
         <textarea
           rows={2}
-          placeholder="描述你的标注需求…（Enter 发送，Shift+Enter 换行）"
+          placeholder={
+            autoActive
+              ? '自动模式正在执行或等待后台任务…可点击上方“停止自动流程”'
+              : sessionMode === 'auto'
+                ? '自动模式：描述需求，系统将自主完成计划、标注并生成导出确认卡片…（Enter 发送）'
+                : '描述你的标注需求…（Enter 发送，Shift+Enter 换行）'
+          }
           value={input}
-          disabled={busy || !session}
+          disabled={busy || !session || autoActive}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -1066,7 +1202,12 @@ function AgentPanel({
             }
           }}
         />
-        <button type="button" className="btn-primary" onClick={() => void send()} disabled={busy || !input.trim()}>
+        <button
+          type="button"
+          className="btn-primary"
+          onClick={() => void send()}
+          disabled={busy || autoActive || !input.trim()}
+        >
           发送
         </button>
       </div>
@@ -1190,6 +1331,18 @@ const ChatBubble = memo(function ChatBubble({
   message: AgentMessage
   onOpenSheet?: (url: string) => void
 }) {
+  if (message.role === 'system') {
+    const content = (message.content ?? '').trim()
+    if (!content) return null
+    const isAuto = message.name === 'auto' || message.name === 'auto_recovery'
+    return (
+      <div className="chat-auto-note">
+        <span className="chat-auto-note-tag">{isAuto ? '自动模式' : '系统'}</span>
+        <span>{content}</span>
+      </div>
+    )
+  }
+
   if (message.role === 'tool') {
     // 工具结果很长（统计数字），折叠展示；但探测拼图要露出来给人看
     let data: Record<string, unknown> | null = null
@@ -2267,6 +2420,8 @@ function ModelActionCard({
         : '确认修改设置'
   const training = pending.training ?? {}
   const counts = training.counts ?? {}
+  const trainingUnit = training.confirmed_unit || (training.media_type === 'video' ? '帧' : '张')
+  const confirmedCount = training.confirmed_frames ?? training.confirmed_images ?? 0
   const classes = (pending.classes ?? []).filter((c) => c !== '*')
   const automationChanges = pending.automation?.changes ?? []
   const hasGlobalChange = automationChanges.some((c) => c.scope === 'global')
@@ -2286,16 +2441,26 @@ function ModelActionCard({
           {action === 'start_training' && (
             <div className="plan-meta">
               <div>
-                已确认图片：<strong>{training.confirmed_images ?? 0}</strong> 张
+                {training.media_type === 'video' ? '已确认帧' : '已确认图片'}：
+                <strong>{confirmedCount}</strong> {trainingUnit}
                 （手动训练门槛 {training.min_manual_images ?? '—'}，
-                自动门槛 {training.min_images ?? '—'}）
+                自动门槛 {training.min_images ?? '—'}{trainingUnit}）
               </div>
+              {training.media_type === 'video' && (
+                <div>
+                  已确认轨道：<strong>{training.confirmed_tracks ?? 0}</strong> 条
+                  {training.max_video_frames
+                    ? `（最多抽样 ${training.max_video_frames} 帧训练）`
+                    : ''}
+                </div>
+              )}
               <div>
                 覆盖类别：<strong>{(training.covered_classes ?? []).join('、') || '—'}</strong>
               </div>
               <div>
                 训练/验证/gate：
-                <strong>{counts.train ?? 0}/{counts.val ?? 0}/{counts.gate ?? 0}</strong> 张
+                <strong>{counts.train ?? 0}/{counts.val ?? 0}/{counts.gate ?? 0}</strong>{' '}
+                {trainingUnit}
               </div>
               <div>
                 数据指纹：<code>{training.data_fingerprint || '—'}</code>

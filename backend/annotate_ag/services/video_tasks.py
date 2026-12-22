@@ -51,6 +51,42 @@ def _resolve_classes(project_id: str, spec: VideoTaskSpec) -> list[dict[str, Any
     return resolved
 
 
+def _resolve_task_model(
+    project_id: str,
+    spec: VideoTaskSpec,
+    resolved_classes: list[dict[str, Any]],
+) -> str:
+    """解析视频任务模型（显式 > 项目/类别绑定 > 基座）并按绑定阈值填充类别置信度。"""
+    explicit = str(spec.method.model_id or "").strip()
+    selected = ""
+    try:
+        from . import model_registry as mr
+
+        if not mr.model_memory_enabled():
+            return ""
+        if explicit:
+            if explicit != mr.BASE_MODEL_ID:
+                mr.load_manifest(mr.registry_root_from_config(), explicit)
+            selected = explicit
+        else:
+            names = [str(c["name"]) for c in resolved_classes] or ["*"]
+            by_cls = mr.bindings_for_task(project_id, names)
+            chosen = set(by_cls.values())
+            selected = chosen.pop() if len(chosen) == 1 else mr.BASE_MODEL_ID
+        if selected and selected != mr.BASE_MODEL_ID:
+            for rc in resolved_classes:
+                binding = (mr.get_binding(project_id, str(rc["name"]))
+                           or mr.get_binding(project_id, "*"))
+                if binding and binding.get("model_id") == selected:
+                    if rc.get("confidence") is None:
+                        rc["confidence"] = float(binding["threshold"])
+                    rc["threshold_source"] = "binding"
+    except Exception as exc:  # noqa: BLE001 - 注册表异常不阻塞建任务，回退基座
+        logger.warning("解析视频任务模型版本失败，回退基座: %s", exc)
+        selected = ""
+    return selected
+
+
 def create_video_task(
     project_id: str,
     spec: VideoTaskSpec | dict[str, Any],
@@ -78,12 +114,15 @@ def create_video_task(
         raise VideoTaskError("项目里还没有视频，请先导入视频")
     ids = [int(v["id"]) for v in videos]
     resolved_classes = _resolve_classes(project_id, spec)
+    model_id = _resolve_task_model(project_id, spec, resolved_classes)
+    spec.method.model_id = model_id
     try:
         repo.normalize_class_colors(project_id)
     except Exception:  # noqa: BLE001
         pass
 
     payload = spec.model_dump(mode="json")
+    payload["model_id"] = model_id
     payload["resolved_classes"] = resolved_classes
     payload["video_ids"] = ids
     payload["project_id"] = project_id
@@ -92,7 +131,7 @@ def create_video_task(
         f"{Path(str(videos[0].get('rel_path') or '视频')).name}"
     )
     task = video_store.create_video_task(
-        project_id, payload, ids, name=name or default_name,
+        project_id, payload, ids, name=name or default_name, model_id=model_id,
     )
     db.emit_event(
         "task_created", {"task_id": task["id"], "total": len(ids), "media_type": "video"},
@@ -269,6 +308,7 @@ def summarize(task_id: str) -> dict[str, Any]:
         "task_kind": "video",
         "media_type": "video",
         "state": task["state"],
+        "model_id": task.get("model_id") or spec.get("model_id") or "",
         "classes": classes,
         "prompt": (spec.get("method") or {}).get("prompt") if isinstance(spec.get("method"), dict) else None,
         "confidence": (spec.get("method") or {}).get("confidence") if isinstance(spec.get("method"), dict) else None,
@@ -286,6 +326,32 @@ def summarize(task_id: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # 交互新增轨道操作
 # --------------------------------------------------------------------------- #
+
+def _resolve_class_model_id(project_id: str, class_name: str) -> str:
+    """交互新增轨道使用当前类别绑定模型；注册表不可用时回退基座。"""
+    try:
+        from . import model_registry as mr
+
+        if not mr.model_memory_enabled():
+            return ""
+        binding = (mr.get_binding(project_id, class_name)
+                   or mr.get_binding(project_id, "*"))
+        return str(binding.get("model_id") or mr.BASE_MODEL_ID) if binding else mr.BASE_MODEL_ID
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("解析交互轨道模型失败，回退基座: %s", exc)
+        return ""
+
+
+def notify_track_change(project_id: str) -> dict[str, Any]:
+    """轨道确认/改类/删除/恢复/新增后检查自动训练（异常不影响主流程）。"""
+    try:
+        from . import model_training
+
+        return model_training.maybe_enqueue_on_labels(project_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("视频轨道变更后检查自动训练失败 project=%s", project_id, exc_info=True)
+        return {}
+
 
 def create_prompt_operation(video_id: int, body: VideoPromptIn) -> dict[str, Any]:
     video = video_store.get_video(int(video_id))
@@ -313,6 +379,7 @@ def create_prompt_operation(video_id: int, body: VideoPromptIn) -> dict[str, Any
             if "x" not in p or "y" not in p:
                 raise VideoTaskError("points 每项需要 x/y")
     spec = body.model_dump(mode="json")
+    spec["model_id"] = _resolve_class_model_id(project_id, str(cls["name"]))
     job = video_store.create_interactive_job(int(video_id), spec)
     db.emit_event(
         "video_operation_created",

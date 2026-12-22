@@ -29,6 +29,14 @@ SEED = 42
 DECISION_VERSION = "train-data-multiclass-v2"
 
 
+def project_media_type(project_id: str) -> str:
+    """项目媒体类型：image（默认）或 video。"""
+    row = db.query_one("SELECT media_type FROM project WHERE id=?", (project_id,))
+    if row is None:
+        return "image"
+    return str(row["media_type"] or "image")
+
+
 def group_key(rel_path: str) -> str:
     p = Path(rel_path)
     stem = p.stem
@@ -113,7 +121,18 @@ def _confirmed_images(project_id: str) -> tuple[dict[int, dict], dict[int, list[
 
 
 def select_project_dataset(project_id: str, *, min_gate: int = 20,
-                           min_val: int = 10) -> dict[str, Any]:
+                           min_val: int = 10,
+                           max_frames: int | None = None,
+                           group_frames: int | None = None) -> dict[str, Any]:
+    if project_media_type(project_id) == "video":
+        from . import video_training_data as vtd
+
+        kwargs: dict[str, Any] = {"min_gate": min_gate, "min_val": min_val}
+        if max_frames is not None:
+            kwargs["max_frames"] = int(max_frames)
+        if group_frames is not None:
+            kwargs["group_frames"] = int(group_frames)
+        return vtd.select_video_dataset(project_id, **kwargs)
     classes = _project_classes(project_id)
     images, boxes_by_img, confirmed_ids, stats = _confirmed_images(project_id)
     positive_ids = sorted(iid for iid in confirmed_ids if boxes_by_img.get(iid))
@@ -179,7 +198,8 @@ def select_project_dataset(project_id: str, *, min_gate: int = 20,
     covered_set = set(covered)
     if not covered:
         return {
-            "project_id": project_id, "classes": [], "class_order": [],
+            "project_id": project_id, "media_type": "image",
+            "classes": [], "class_order": [],
             "prompts": {}, "images": [],
             "counts": {"train": 0, "val": 0, "gate": 0},
             "positive_counts": {"train": 0, "val": 0, "gate": 0},
@@ -295,7 +315,8 @@ def select_project_dataset(project_id: str, *, min_gate: int = 20,
     }
     fp = hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:24]
     return {
-        "project_id": project_id, "classes": class_order,
+        "project_id": project_id, "media_type": "image",
+        "classes": class_order,
         "class_order": class_order,
         "prompts": {c["name"]: c["prompt"] for c in class_order},
         "images": records, "counts": counts, "positive_counts": positive_counts,
@@ -321,8 +342,19 @@ def _link_or_copy(src: str, dst: Path) -> None:
 
 
 def build_dataset(project_id: str, work: Path, *,
-                  min_gate: int = 20, min_val: int = 10) -> dict[str, Any]:
+                  min_gate: int = 20, min_val: int = 10,
+                  max_frames: int | None = None,
+                  group_frames: int | None = None) -> dict[str, Any]:
     """生成多类 COCO 的 exp 训练 work 目录（train/val）和 gate/val 验收集。"""
+    if project_media_type(project_id) == "video":
+        from . import video_training_data as vtd
+
+        kwargs: dict[str, Any] = {"min_gate": min_gate, "min_val": min_val}
+        if max_frames is not None:
+            kwargs["max_frames"] = int(max_frames)
+        if group_frames is not None:
+            kwargs["group_frames"] = int(group_frames)
+        return vtd.build_video_dataset(project_id, work, **kwargs)
     data = select_project_dataset(project_id, min_gate=min_gate, min_val=min_val)
     if not data["classes"]:
         raise ValueError("没有可训练的已确认标注（需人工确认/导入的 bbox）")
@@ -409,6 +441,7 @@ def build_dataset(project_id: str, work: Path, *,
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     dataset_manifest = {
         "project_id": project_id,
+        "media_type": "image",
         "classes": data["classes"],
         "prompt_map": data["prompts"],
         "prompt_fallback_used": any(c["prompt_fallback"] for c in data["classes"]),
@@ -432,7 +465,11 @@ def build_dataset(project_id: str, work: Path, *,
 
 
 def confirmed_image_counts(project_id: str) -> dict[str, Any]:
-    """项目级已确认图片数（按图去重）和每类确认图片数。"""
+    """项目级已确认样本数（图片按图去重；视频项目按确认帧去重）和每类计数。"""
+    if project_media_type(project_id) == "video":
+        from . import video_training_data as vtd
+
+        return vtd.confirmed_video_counts(project_id)
     _images, boxes_by_img, confirmed_ids, _stats = _confirmed_images(project_id)
     class_names = {
         int(r["id"]): str(r["name"])
@@ -445,8 +482,11 @@ def confirmed_image_counts(project_id: str) -> dict[str, Any]:
             if cid in class_names:
                 per_class[class_names[cid]] += 1
     return {
+        "media_type": "image",
         "confirmed_images": len(positive_ids),
+        "confirmed_frames": len(positive_ids),  # 兼容统一展示字段
         "confirmed_images_with_empty": len(confirmed_ids),
+        "confirmed_tracks": 0,
         "per_class": dict(per_class),
     }
 

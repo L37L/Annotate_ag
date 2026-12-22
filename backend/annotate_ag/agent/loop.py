@@ -49,6 +49,54 @@ MAX_TOOL_ROUNDS = 12
 MAX_PAGINATION_CALLS = 3
 _PAGINATION_TOOLS = {"list_annotations", "list_zero_detection_images"}
 
+#: 自动模式下可以自动批准并执行的内部动作（外部边界动作永远不在此列）。
+AUTO_APPROVE_ACTIONS = frozenset({
+    "create_task",
+    "delete_annotations",
+    "delete_tracks",
+    "start_training",
+    "select_model",
+    "rollback_model",
+    "set_model_automation",
+})
+
+#: 自动模式仍必须由用户确认的外部边界动作（导出写盘、导入/外部文件读写等）。
+EXTERNAL_CONFIRM_ACTIONS = frozenset({"export_dataset"})
+
+#: 自动模式下注入系统提示词末尾的上下文块（静态提示词保持稳定，方便前缀缓存）。
+_AUTO_MODE_CONTEXT = """
+# 当前运行模式：自动模式
+
+本轮会话由用户开启了自动模式。以下规则优先于前面要求“等待用户确认”的说明：
+
+- 系统会自动批准并执行项目内部动作（建任务、软删除标注/轨道、训练、模型切换/回滚、
+  自动化设置等），**不要**停下来等用户点确认卡片，也不要在回复里要求用户再确认内部动作。
+- 自动模式不能调用 `ask_human` 向用户提问；请基于用户指令、项目状态和探测结果自行选择
+  合理默认值并继续。确实无法继续时，直接结束并说明原因。
+- 在调用 `create_task` 等昂贵动作前，先用一段简洁文字给出计划（类别、阈值、范围、是否分块），
+  随即调用工具执行。
+- 建任务或提交训练后，系统会自动等待后台完成并在完成后发来系统通知；**不要**自己反复轮询
+  `get_task_status` / `get_training_status`。
+- 收到标注任务完成通知后，检查结果并调用 `export_dataset` 生成导出确认卡片。导出属于外部边界，
+  仍会挂起等待用户点击确认；在用户确认前不得声称已经导出，也不要重复生成导出卡片。
+- 若用户要求「微调模型后重新标注」：先检查训练条件并调用 `start_training`；收到**训练完成**
+  通知后先用 `get_training_status`/`get_model_state` 检查各类别闸门与当前模型绑定（需要切换时
+  可调用 `select_model`，系统会自动批准），再按用户要求的范围为重新标注调用
+  `probe_prompt`（如有需要）和 `create_task`；等重新标注任务完成通知后再生成导出确认卡片。
+  **不要在训练刚结束时直接导出旧标注，也不要跳过重新标注。**
+- 任务或训练失败/部分失败时如实汇报；不要重复创建相同的任务或训练。
+"""
+
+_AUTO_NOTICE_PREFIX = "【系统通知】"
+
+
+def _system_notice_message(content: str) -> dict[str, Any]:
+    """把持久化的 system 通知转成模型可接受的 user 消息（兼容本地模板）。"""
+    text = str(content or "")
+    if not text.startswith(_AUTO_NOTICE_PREFIX):
+        text = _AUTO_NOTICE_PREFIX + text
+    return {"role": "user", "content": text}
+
 
 def _pagination_signature(name: str, arguments: dict[str, Any] | None) -> str:
     payload = {
@@ -170,6 +218,8 @@ class LoopResult:
     error: str = ""
     # 预算耗尽时的原因：tokens / tool_calls / seconds；正常结束为空
     stop_reason: str = ""
+    # 自动模式进入后台等待时的目标（task/training）；否则为 None
+    auto_wait: dict[str, Any] | None = None
 
 
 def _row_value(row: Any, key: str, default: Any = None) -> Any:
@@ -223,7 +273,7 @@ class AgentLoop:
     def send(self, user_message: str) -> LoopResult:
         """用户发一句话，跑到 Agent 停下（要么说完、要么挂起等确认）。"""
         repo.append_message(self.session_id, "user", user_message)
-        repo.update_session(self.session_id, state="active", pending=None)
+        repo.update_session(self.session_id, state="active", pending=None, auto_wait=None)
         clear_cancel(self.session_id)
         # 先召回长期记忆再跑：它会被拼进系统提示词
         self._memory_hits = self._recall(user_message)
@@ -281,28 +331,10 @@ class AgentLoop:
             # 卡片上改过的提示词/阈值/张数也一并交给模型，避免用户改完再放弃。
             if spec:
                 result["user_spec"] = spec
-        elif action == "create_task":
-            result = self._resolve_create_task(
-                approved, spec or pending.get("spec") or {}, pending,
-            )
-        elif action == "delete_annotations":
-            result = self._resolve_delete_annotations(approved, pending)
-        elif action == "delete_tracks":
-            result = self._resolve_delete_tracks(approved, pending)
-        elif action == "export_dataset":
-            result = self._resolve_export_dataset(approved, spec or {}, pending)
-        elif action == "start_training":
-            result = self._resolve_start_training(approved, pending)
-        elif action == "select_model":
-            result = self._resolve_select_model(approved, pending)
-        elif action == "rollback_model":
-            result = self._resolve_rollback_model(approved, pending)
-        elif action == "set_model_automation":
-            result = self._resolve_set_model_automation(approved, pending)
-        elif action == "ask_human":
-            result = {"ok": True, "answer": answer or "用户未作答"}
         else:
-            result = {"ok": False, "error": f"未知的待确认动作：{action!r}"}
+            result = self._execute_pending(
+                pending, approved=approved, spec=spec, answer=answer,
+            )
 
         # 把工具结果补回去：模型需要一个 tool 角色消息来闭合那次 tool_call
         call_id = pending.get("tool_call_id", "")
@@ -313,7 +345,7 @@ class AgentLoop:
         # 放在 tool 消息之后，保持 OpenAI 工具调用链完整。
         if feedback:
             repo.append_message(self.session_id, "user", feedback)
-        repo.update_session(self.session_id, state="active", pending=None)
+        repo.update_session(self.session_id, state="active", pending=None, auto_wait=None)
         clear_cancel(self.session_id)
 
         # 确认/回答也是一次用户输入，同样参与记忆召回与写入
@@ -326,6 +358,137 @@ class AgentLoop:
         self._memory_hits = self._recall(memory_query)
         result = self._run()
         self._remember(memory_query, result.reply, error=result.error)
+        session_summary.maybe_schedule(self.session_id)
+        return result
+
+    def _execute_pending(self, pending: dict[str, Any], *, approved: bool = True,
+                         spec: dict | None = None, answer: str = "") -> dict[str, Any]:
+        """执行一次待确认动作的分派（人工确认与自动模式共用）。"""
+        action = pending.get("action")
+        if not action and pending.get("awaiting_human"):
+            action = "ask_human"
+        eff_spec = spec if spec is not None else {}
+        if action == "create_task":
+            return self._resolve_create_task(
+                approved, eff_spec or pending.get("spec") or {}, pending,
+            )
+        if action == "delete_annotations":
+            return self._resolve_delete_annotations(approved, pending)
+        if action == "delete_tracks":
+            return self._resolve_delete_tracks(approved, pending)
+        if action == "export_dataset":
+            return self._resolve_export_dataset(approved, eff_spec, pending)
+        if action == "start_training":
+            return self._resolve_start_training(approved, pending)
+        if action == "select_model":
+            return self._resolve_select_model(approved, pending)
+        if action == "rollback_model":
+            return self._resolve_rollback_model(approved, pending)
+        if action == "set_model_automation":
+            return self._resolve_set_model_automation(approved, pending)
+        if action == "ask_human":
+            return {"ok": True, "answer": answer or "用户未作答"}
+        return {"ok": False, "error": f"未知的待确认动作：{action!r}"}
+
+    @staticmethod
+    def _auto_wait_from_result(action: str,
+                               result: dict[str, Any]) -> dict[str, Any] | None:
+        """自动模式执行工具后若产生异步任务/训练，返回等待目标。"""
+        if not isinstance(result, dict) or not result.get("ok"):
+            return None
+        if action == "create_task":
+            task_id = str(result.get("task_id") or "").strip()
+            if task_id:
+                return {
+                    "kind": "task", "id": task_id, "action": action,
+                    "task_id": task_id, "created_at": db.now(),
+                }
+        if action == "start_training":
+            run_id = result.get("run_id")
+            if result.get("created") and run_id is not None:
+                try:
+                    rid = int(run_id)
+                except (TypeError, ValueError):
+                    rid = None
+                if rid is not None:
+                    return {
+                        "kind": "training", "id": rid, "action": action,
+                        "run_id": rid, "created_at": db.now(),
+                    }
+        return None
+
+    @staticmethod
+    def _auto_receipt_text(action: str, card: dict[str, Any],
+                           result: dict[str, Any]) -> str:
+        """生成用户可见/模型可见的自动执行回执摘要。"""
+        labels = {
+            "create_task": "创建标注任务",
+            "delete_annotations": "删除标注",
+            "delete_tracks": "删除视频轨道",
+            "start_training": "提交模型训练",
+            "select_model": "切换模型",
+            "rollback_model": "回滚模型",
+            "set_model_automation": "修改模型自动化设置",
+        }
+        label = labels.get(action, action or "内部动作")
+        details: list[str] = []
+        spec = (card or {}).get("spec") or {}
+        if action == "create_task":
+            classes = spec.get("classes") or []
+            names = [
+                str(c.get("name") or "").strip()
+                for c in classes
+                if isinstance(c, dict) and str(c.get("name") or "").strip()
+            ]
+            if not names:
+                prompt = str((spec.get("method") or {}).get("prompt") or "").strip()
+                if prompt:
+                    names = [prompt]
+            if names:
+                details.append("类别：" + "、".join(names))
+            preview = (card or {}).get("preview") or {}
+            count = preview.get("image_count")
+            if count is None:
+                count = preview.get("video_count")
+            if count is not None:
+                details.append(f"范围：{count}")
+            if result.get("total") is not None:
+                details.append(f"作业数：{result.get('total')}")
+            if result.get("task_id"):
+                details.append(f"task_id={result.get('task_id')}")
+        elif action == "delete_annotations":
+            ids = result.get("annotation_ids") or card.get("annotation_ids") or []
+            details.append(f"已删除 {result.get('deleted', len(ids))} 条")
+        elif action == "delete_tracks":
+            ids = result.get("track_ids") or card.get("track_ids") or []
+            details.append(f"已删除 {result.get('deleted', len(ids))} 条")
+        elif action == "start_training" and result.get("run_id") is not None:
+            details.append(f"run_id={result.get('run_id')}")
+        elif action in ("select_model", "rollback_model") and result.get("model_id"):
+            details.append(f"模型={result.get('model_id')}")
+        if result.get("ok"):
+            outcome = "已自动批准并执行"
+            note = str(result.get("note") or "").strip()
+            if note and action == "create_task":
+                outcome = "已自动批准并创建任务"
+        else:
+            outcome = "执行失败：" + str(result.get("error") or "未知错误")
+        text = f"自动模式已自动执行「{label}」"
+        if details:
+            text += "（" + "；".join(details) + "）"
+        return f"{text}：{outcome}。"
+
+    def continue_auto(self, notification: str = "", *, source: str = "auto") -> LoopResult:
+        """自动模式收到后台任务完成通知后继续执行（调用方需持有会话锁）。"""
+        text = str(notification or "").strip()
+        if text:
+            repo.append_message(self.session_id, "system", content=text, name=source)
+        repo.update_session(self.session_id, state="auto_running",
+                            pending=None, auto_wait=None)
+        # 不强制清除取消信号：若用户在等待期间点了停止，_run 会立即看到并停下
+        self.session = repo.get_session(self.session_id) or self.session
+        self._memory_hits = []
+        result = self._run()
         session_summary.maybe_schedule(self.session_id)
         return result
 
@@ -344,8 +507,10 @@ class AgentLoop:
             return f"用户确认导出数据集：{text[:800]}"
         if action == "start_training":
             tr = pending.get("training") or {}
+            unit = str(tr.get("confirmed_unit") or "张")
+            count = tr.get("confirmed_frames", tr.get("confirmed_images"))
             return (f"用户确认提交项目模型训练：覆盖类别 {tr.get('covered_classes')}，"
-                    f"已确认图片 {tr.get('confirmed_images')} 张")
+                    f"已确认 {count} {unit}")
         if action == "select_model":
             return f"用户确认切换模型到 {pending.get('model_id')}"
         if action == "rollback_model":
@@ -452,6 +617,8 @@ class AgentLoop:
     def _run(self) -> LoopResult:
         provider = self.provider or get_provider()
         cancel = _cancel_event(self.session_id)
+        self.session = repo.get_session(self.session_id) or self.session
+        session_mode = str(self.session.get("mode") or "manual").strip().lower()
         ctx = ToolContext(
             project_id=self.project_id,
             session_id=self.session_id,
@@ -479,6 +646,9 @@ class AgentLoop:
         # 预算/失败/中断产生的收尾文案必须在循环结束后补写，否则前端刷新
         # 会话时只能看到一串工具结果，看不到 Agent 的反馈。
         final_reply_persisted = False
+        # 自动模式进入后台等待（任务/训练）时设置；循环结束按此更新会话状态。
+        auto_wait_state = ""
+        auto_wait_payload: dict[str, Any] | None = None
 
         for round_index in range(MAX_TOOL_ROUNDS):
             if cancel.is_set():
@@ -569,6 +739,7 @@ class AgentLoop:
             paused = False
             budget_stopped = False
             executed: set[str] = set()
+            round_notices: list[str] = []
             for tc in resp.tool_calls:
                 if cancel.is_set():
                     break
@@ -623,6 +794,101 @@ class AgentLoop:
                 if isinstance(result, dict) and result.get("contact_sheet_url"):
                     probe_sheet = str(result["contact_sheet_url"])
                     probe_stats = result
+
+                # 自动模式：内部动作自动批准执行；外部边界动作仍走下面的挂起。
+                if (session_mode == "auto" and isinstance(result, dict)
+                        and (result.get("needs_confirmation")
+                             or result.get("awaiting_human"))):
+                    auto_action = str(
+                        result.get("action")
+                        or ("ask_human" if result.get("awaiting_human") else "")
+                    )
+                    if auto_action == "ask_human":
+                        denied = {
+                            "ok": False,
+                            "auto_mode": True,
+                            "error": (
+                                "自动模式不能调用 ask_human 等待用户选择。"
+                                "请基于已有信息和探测结果自行选择合理默认值并继续；"
+                                "确实无法继续时直接结束并说明缺少的信息。"
+                            ),
+                            "hint": "不要再次调用 ask_human；直接给出默认方案或结束本轮。",
+                        }
+                        repo.append_message(
+                            self.session_id, "tool",
+                            content=json.dumps(denied, ensure_ascii=False),
+                            tool_call_id=tc.id, name=tc.name,
+                        )
+                        messages.append({
+                            "role": "tool", "tool_call_id": tc.id,
+                            "content": json.dumps(denied, ensure_ascii=False),
+                        })
+                        db.emit_event(
+                            "agent_tool",
+                            {"tool": tc.name, "ok": False, "auto_denied": "ask_human"},
+                            session_id=self.session_id,
+                        )
+                        self._emit("tool_result", {
+                            "tool": tc.name, "ok": False, "auto_skipped": "ask_human",
+                        })
+                        continue
+                    elif auto_action in AUTO_APPROVE_ACTIONS:
+                        card = result
+                        try:
+                            resolved = self._execute_pending(
+                                card, approved=True, spec=card.get("spec") or {},
+                            )
+                        except Exception as exc:  # noqa: BLE001 - 自动动作异常应回灌给模型
+                            logger.exception("自动模式执行动作失败 action=%s", auto_action)
+                            resolved = {"ok": False, "error": f"自动执行失败：{exc}"}
+                        if not isinstance(resolved, dict):
+                            resolved = {"ok": True, "result": resolved}
+                        repo.append_message(
+                            self.session_id, "tool",
+                            content=json.dumps(resolved, ensure_ascii=False),
+                            tool_call_id=tc.id, name=tc.name,
+                        )
+                        messages.append({
+                            "role": "tool", "tool_call_id": tc.id,
+                            "content": json.dumps(resolved, ensure_ascii=False),
+                        })
+                        receipt = self._auto_receipt_text(auto_action, card, resolved)
+                        round_notices.append(receipt)
+                        db.emit_event(
+                            "agent_tool",
+                            {"tool": tc.name, "ok": bool(resolved.get("ok", True))},
+                            session_id=self.session_id,
+                        )
+                        db.emit_event(
+                            "agent_auto_approved",
+                            {"action": auto_action, "receipt": receipt,
+                             "ok": bool(resolved.get("ok", True))},
+                            session_id=self.session_id,
+                        )
+                        self._emit("tool_result", {
+                            "tool": tc.name, "ok": bool(resolved.get("ok", True)),
+                            "auto_approved": True,
+                        })
+                        self._emit("auto_approved", {
+                            "action": auto_action, "receipt": receipt,
+                            "ok": bool(resolved.get("ok", True)),
+                        })
+                        wait = self._auto_wait_from_result(auto_action, resolved)
+                        if wait is not None:
+                            auto_wait_payload = wait
+                            auto_wait_state = (
+                                "waiting_training" if wait.get("kind") == "training"
+                                else "waiting_task"
+                            )
+                            out.auto_wait = wait
+                            out.reply = resp.content or "自动模式：已执行，等待后台任务完成后继续。"
+                            _fill_unexecuted(
+                                self.session_id, messages, resp.tool_calls, executed,
+                                "自动模式已进入等待状态，该工具未执行",
+                            )
+                            break
+                        continue
+                    # 其余（export_dataset/未知动作）保持原有挂起逻辑
 
                 # 工具要求人工介入 → 落库 + 挂起
                 if result.get("needs_confirmation") or result.get("awaiting_human"):
@@ -705,6 +971,17 @@ class AgentLoop:
                     "tool": tc.name, "ok": bool(result.get("ok", True)),
                 })
 
+            # 系统回执必须排在同一批 tool 结果之后，保持 OpenAI 工具调用链合法
+            for notice in round_notices:
+                repo.append_message(
+                    self.session_id, "system", content=notice, name="auto",
+                )
+                messages.append(_system_notice_message(notice))
+
+            if auto_wait_state:
+                # 已进入后台等待态：工具调用链已全部闭合，等续跑器唤醒
+                break
+
             if budget_stopped:
                 # 已由上面的预算分支补齐未执行的 tool_call 并写好停止原因
                 break
@@ -725,14 +1002,27 @@ class AgentLoop:
 
         if not out.reply:
             out.reply = out.error or "（没有产生回复）"
-        if not out.paused and out.reply and not final_reply_persisted:
+        if not out.paused and not auto_wait_state and out.reply and not final_reply_persisted:
             repo.append_message(
                 self.session_id, "assistant", content=out.reply,
             )
-        repo.update_session(self.session_id, state=(
-            "awaiting_confirm" if out.paused else "active"
-        ))
-        db.emit_event("agent_message", {"reply": out.reply, "paused": out.paused},
+        if auto_wait_state:
+            repo.update_session(
+                self.session_id, state=auto_wait_state, pending=None,
+                auto_wait=auto_wait_payload,
+            )
+            try:
+                from ..services import agent_auto
+
+                agent_auto.wake()
+            except Exception:  # noqa: BLE001 - 续跑器唤醒失败由轮询兜底
+                logger.debug("唤醒 Agent 自动续跑器失败（忽略）", exc_info=True)
+        else:
+            repo.update_session(self.session_id, state=(
+                "awaiting_confirm" if out.paused else "active"
+            ), auto_wait=None)
+        db.emit_event("agent_message", {"reply": out.reply, "paused": out.paused,
+                                        "waiting": bool(auto_wait_state)},
                       session_id=self.session_id)
         clear_cancel(self.session_id)
         return out
@@ -1376,6 +1666,9 @@ class AgentLoop:
             role = m["role"]
             if role == "user":
                 messages.append({"role": "user", "content": m["content"]})
+            elif role == "system":
+                # 自动模式回执/后台任务通知：落库为 system，送给模型时加系统前缀
+                messages.append(_system_notice_message(m.get("content") or ""))
             elif role == "assistant":
                 msg: dict[str, Any] = {"role": "assistant", "content": m["content"] or ""}
                 calls = m.get("tool_calls_json") or []
@@ -1544,6 +1837,12 @@ class AgentLoop:
         memory_ctx = format_memory_context(self._memory_hits)
         if memory_ctx:
             parts.append(memory_ctx)
+        try:
+            session = repo.get_session(self.session_id) or self.session
+            if str(session.get("mode") or "manual").strip().lower() == "auto":
+                parts.append(_AUTO_MODE_CONTEXT)
+        except Exception as exc:  # noqa: BLE001 - 模式上下文失败不影响对话
+            logger.debug("读取会话模式失败：%s", exc)
         return "\n".join(parts)
 
 
@@ -1554,9 +1853,9 @@ def _interrupted_tool_result(name: str) -> dict[str, Any]:
     也不能说成功（没有记录）。让它先查询现状，再决定是否重试。
     """
     hints = {
-        "create_task": "建任务必须先经用户确认；先查询任务列表，再决定是否重新生成确认卡片。",
-        "delete_annotations": "删除必须先经用户确认；先查询这些标注是否还在。",
-        "delete_tracks": "删除轨道必须先经用户确认；先用 list_tracks 查看轨道是否还在。",
+        "create_task": "建任务必须先经确认（自动模式下由系统自动执行）；先查询任务列表，确认是否已经创建，不要重复建任务。",
+        "delete_annotations": "删除必须先经确认（自动模式下由系统自动执行）；先查询这些标注是否还在。",
+        "delete_tracks": "删除轨道必须先经确认（自动模式下由系统自动执行）；先用 list_tracks 查看轨道是否还在。",
         "export_dataset": "导出必须先经用户确认；先调用 list_exports 查看是否已有产物，再决定是否重新生成确认卡片。",
         "probe_prompt": "探测结果没有记录，需要时重新探测。",
         "compare_tiling": "对照探测结果没有记录，需要时重新执行。",

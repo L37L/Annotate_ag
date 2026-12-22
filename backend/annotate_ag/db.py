@@ -24,7 +24,7 @@ from typing import Any
 
 from .config import get_config
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # --------------------------------------------------------------------------- #
 # 表结构
@@ -269,13 +269,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_comp_item_baseline
     ON comparison_item(comparison_id, baseline_annotation_id)
     WHERE baseline_annotation_id IS NOT NULL;
 
--- Agent 会话：awaiting_confirm 是「人工确认卡片」挂起的那个状态
+-- Agent 会话：awaiting_confirm 是「人工确认卡片」挂起的那个状态；
+-- mode=auto 时内部确认动作自动批准，外部边界动作仍挂起。
 CREATE TABLE IF NOT EXISTS agent_session (
     id                TEXT PRIMARY KEY,
     project_id        TEXT REFERENCES project(id) ON DELETE CASCADE,
     task_id           TEXT REFERENCES task(id) ON DELETE SET NULL,
     title             TEXT DEFAULT '',
-    state             TEXT NOT NULL DEFAULT 'active', -- active|awaiting_confirm|done|failed
+    state             TEXT NOT NULL DEFAULT 'active', -- active|awaiting_confirm|auto_running|waiting_task|waiting_training|auto_resume|done|failed
+    mode              TEXT NOT NULL DEFAULT 'manual', -- manual|auto
+    auto_wait_json    TEXT,                -- 自动模式等待的后台任务/训练目标
     spec_json         TEXT NOT NULL DEFAULT '{}',
     pending_json      TEXT,                -- 挂起的确认请求（含拼图 URL / 指标）
     -- v4：滚动会话摘要。summary_upto_id 是「已压缩到哪条消息」，
@@ -726,6 +729,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("summary_text", "TEXT NOT NULL DEFAULT ''"),
         ("summary_upto_id", "INTEGER NOT NULL DEFAULT 0"),
         ("summary_updated_at", "REAL NOT NULL DEFAULT 0"),
+        ("mode", "TEXT NOT NULL DEFAULT 'manual'"),
+        ("auto_wait_json", "TEXT"),
     ):
         if name not in session_cols:
             try:

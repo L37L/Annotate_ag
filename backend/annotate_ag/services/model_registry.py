@@ -573,6 +573,7 @@ def redacted_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
         "data_fingerprint": src.get("data_fingerprint"),
         "prompt": src.get("prompt"),
         "counts": src.get("counts"),
+        "media_type": src.get("media_type") or "image",
     }
     out = dict(artifact)
     out["source_json"] = safe_src
@@ -606,6 +607,7 @@ def share_model_manifest_view(manifest: dict[str, Any]) -> dict[str, Any]:
         "data_fingerprint": src.get("data_fingerprint"),
         "prompt": src.get("prompt"),
         "counts": src.get("counts"),
+        "media_type": src.get("media_type") or "image",
     }
     return out
 
@@ -663,11 +665,22 @@ def _project_media_keys(project_id: str) -> tuple[set[str], set[str]]:
         stem = p.stem
         prefix = stem.rsplit("_", 1)[0] if "_" in stem else stem
         groups.add(f"{p.parent.as_posix()}/{prefix}")
+    # 视频项目：同视频源（绝对路径 / rel_path 或已有 sha1）视为数据重叠
+    vrows = db.query_all(
+        "SELECT sha1, rel_path, abs_path FROM video WHERE project_id=?", (project_id,))
+    for r in vrows:
+        if r["sha1"]:
+            sha = str(r["sha1"])
+            shas.add(sha)
+            groups.add(f"video:{sha}")
+        ident = str(r["abs_path"] or r["rel_path"] or "")
+        if ident:
+            groups.add(f"video:{ident}")
     return shas, groups
 
 
 def shared_overlap(model_id: str, target_project_id: str, cfg=None) -> dict[str, Any]:
-    """来源训练数据与目标项目图片的重叠检测（sha1 + 序列分组）。"""
+    """来源训练数据与目标项目媒体（图片/视频）的重叠检测（sha1 + 分组）。"""
     db = _db()
     root = registry_root_from_config(cfg)
     manifest = load_manifest(root, model_id)
@@ -676,6 +689,8 @@ def shared_overlap(model_id: str, target_project_id: str, cfg=None) -> dict[str,
     if owner == target_project_id:
         return {"overlap": False, "same_project": True, "sha_overlap": 0, "group_overlap": 0}
     src_shas = set(src.get("image_shas") or [])
+    src_shas.update(src.get("media_shas") or [])
+    src_shas.update(src.get("video_shas") or [])
     src_groups = set(src.get("groups") or [])
     if owner and not src_shas and not src_groups:
         rows = db.query_all(
@@ -687,6 +702,14 @@ def shared_overlap(model_id: str, target_project_id: str, cfg=None) -> dict[str,
             stem = p.stem
             prefix = stem.rsplit("_", 1)[0] if "_" in stem else stem
             src_groups.add(f"{p.parent.as_posix()}/{prefix}")
+        for r in db.query_all(
+            "SELECT sha1, rel_path, abs_path FROM video WHERE project_id=?", (owner,),
+        ):
+            if r["sha1"]:
+                src_shas.add(str(r["sha1"]))
+            ident = str(r["abs_path"] or r["rel_path"] or "")
+            if ident:
+                src_groups.add(f"video:{ident}")
     t_shas, t_groups = _project_media_keys(target_project_id)
     sha_hit = len(src_shas & t_shas)
     grp_hit = len(src_groups & t_groups)

@@ -24,6 +24,35 @@ from . import storage
 
 logger = logging.getLogger(__name__)
 
+# 分析帧缓存生成锁：同一条视频/网格只允许一个 ffmpeg 生成流程，避免复核页
+# 多个缩略图请求同时触发整段重解码/互删缓存目录。
+_ANALYSIS_LOCKS_GUARD = threading.Lock()
+_ANALYSIS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _analysis_cache_lock(cache_dir: Path) -> threading.Lock:
+    key = str(cache_dir)
+    with _ANALYSIS_LOCKS_GUARD:
+        lock = _ANALYSIS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ANALYSIS_LOCKS[key] = lock
+        return lock
+
+
+def _analysis_manifest_if_ready(cache_dir: Path, manifest_path: Path) -> dict[str, Any] | None:
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        declared = int(manifest.get("frame_count") or 0)
+        frames = list(cache_dir.glob("*.jpg"))
+        if declared > 0 and len(frames) == declared:
+            return manifest
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
 
 class VideoMediaError(RuntimeError):
     """视频探测/解码/代理生成失败。"""
@@ -775,102 +804,145 @@ def ensure_analysis_frames(project_id: str, video: dict[str, Any], *,
     key = analysis_profile_key(video)
     cache_dir = storage.video_analysis_dir(vid, key, cfg)
     manifest_path = cache_dir / "manifest.json"
-    expected = int(video.get("analysis_frame_count") or 0)
-    if manifest_path.is_file() and not force:
+    if not force:
+        cached = _analysis_manifest_if_ready(cache_dir, manifest_path)
+        if cached is not None:
+            return cache_dir, cached
+    with _analysis_cache_lock(cache_dir):
+        if not force:
+            cached = _analysis_manifest_if_ready(cache_dir, manifest_path)
+            if cached is not None:
+                return cache_dir, cached
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise VideoMediaError("系统未安装 ffmpeg，无法解码视频帧")
+        src = Path(str(video["abs_path"]))
+        if not src.exists():
+            raise VideoMediaError(f"源视频不存在：{src}")
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        fps = float(video.get("analysis_fps") or video.get("fps") or 25.0)
+        start = float(video.get("start_sec") or 0.0)
+        end = video.get("end_sec")
+        width = int(video.get("analysis_width") or 0)
+        height = int(video.get("analysis_height") or 0)
+        max_frames = int(video.get("analysis_frame_count") or 0)
+
+        cmd: list[str] = [ffmpeg, "-y", "-nostdin"]
+        if start > 0:
+            cmd += ["-ss", f"{start:.6f}"]
+        cmd += ["-i", str(src)]
+        if end is not None:
+            span = max(0.001, float(end) - start)
+            cmd += ["-t", f"{span:.6f}"]
+        vf_parts = [f"fps={fps:.6f}"]
+        if width > 0 and height > 0:
+            # 源视频尺寸经过旋转校正；ffmpeg autorotate 后按目标尺寸等比缩放。
+            vf_parts.append(
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease"
+            )
+        cmd += ["-vf", ",".join(vf_parts), "-q:v", "2", "-start_number", "0"]
+        if max_frames > 0:
+            cmd += ["-frames:v", str(max_frames)]
+        cmd.append(str(cache_dir / "frame_%06d.jpg"))
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise VideoMediaError(f"视频解码失败/超时：{exc}") from exc
+        if proc.returncode != 0:
+            tail = (proc.stderr or "")[-800:]
+            raise VideoMediaError(f"ffmpeg 解码失败：{tail}")
+
+        files = sorted(cache_dir.glob("frame_*.jpg"))
+        if not files:
+            raise VideoMediaError("视频解码后没有得到任何帧（检查时间范围/编码）")
+        if max_frames > 0:
+            files = files[:max_frames]
+            for extra in sorted(cache_dir.glob("frame_*.jpg"))[max_frames:]:
+                extra.unlink(missing_ok=True)
+        try:
+            from PIL import Image
+
+            with Image.open(files[0]) as im:
+                actual_w, actual_h = im.size
+        except Exception:
+            actual_w, actual_h = width, height
+
+        frame_count = len(files)
+        manifest = {
+            "video_id": vid,
+            "project_id": project_id,
+            "profile_key": key,
+            "source_path": str(src),
+            "source_width": int(video.get("width") or actual_w),
+            "source_height": int(video.get("height") or actual_h),
+            "source_fps": float(video.get("fps") or fps),
+            "analysis_fps": fps,
+            "start_sec": start,
+            "end_sec": float(end) if end is not None else None,
+            "analysis_width": int(actual_w),
+            "analysis_height": int(actual_h),
+            "frame_count": frame_count,
+            "frames": [
+                {
+                    "frame_index": i,
+                    "file": files[i].name,
+                    "timestamp": round(frame_timestamp(video, i), 6),
+                    "orig_frame_index": orig_frame_index(video, i),
+                }
+                for i in range(frame_count)
+            ],
+        }
+        storage.write_json_atomic(manifest_path, manifest)
+        return cache_dir, manifest
+
+
+def analysis_frame_file(project_id: str, video: dict[str, Any],
+                        frame_index: int, *, cfg: Config | None = None) -> Path:
+    """返回规范分析帧缓存中的单帧 JPEG 路径（缺失时确保缓存已生成）。"""
+    fi = int(frame_index)
+    n = int(video.get("analysis_frame_count") or 0)
+    if fi < 0 or (n > 0 and fi >= n):
+        raise VideoMediaError(f"frame_index 超出范围 0..{max(0, n - 1)}")
+    cfg = cfg or get_config()
+    cache_dir = storage.video_analysis_dir(
+        int(video["id"]), analysis_profile_key(video), cfg,
+    )
+    manifest_path = cache_dir / "manifest.json"
+    # 热路径：缓存已存在时只读 manifest + stat 目标帧，避免复核页每个缩略图
+    # 请求都扫描整个分析帧目录。
+    if manifest_path.is_file():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            frames = list(cache_dir.glob("*.jpg"))
-            if int(manifest.get("frame_count") or 0) > 0 and len(frames) == int(
-                manifest.get("frame_count") or 0
-            ):
-                return cache_dir, manifest
+            frames = manifest.get("frames") or []
+            name = ""
+            if 0 <= fi < len(frames):
+                name = str((frames[fi] or {}).get("file") or "")
+            path = cache_dir / (name or f"frame_{fi:06d}.jpg")
+            if path.is_file():
+                return path
+            fallback = cache_dir / f"frame_{fi:06d}.jpg"
+            if fallback.is_file():
+                return fallback
         except Exception:  # noqa: BLE001
             pass
-
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise VideoMediaError("系统未安装 ffmpeg，无法解码视频帧")
-    src = Path(str(video["abs_path"]))
-    if not src.exists():
-        raise VideoMediaError(f"源视频不存在：{src}")
-    if cache_dir.exists():
-        shutil.rmtree(cache_dir, ignore_errors=True)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    fps = float(video.get("analysis_fps") or video.get("fps") or 25.0)
-    start = float(video.get("start_sec") or 0.0)
-    end = video.get("end_sec")
-    width = int(video.get("analysis_width") or 0)
-    height = int(video.get("analysis_height") or 0)
-    max_frames = int(video.get("analysis_frame_count") or 0)
-
-    cmd: list[str] = [ffmpeg, "-y", "-nostdin"]
-    if start > 0:
-        cmd += ["-ss", f"{start:.6f}"]
-    cmd += ["-i", str(src)]
-    if end is not None:
-        span = max(0.001, float(end) - start)
-        cmd += ["-t", f"{span:.6f}"]
-    vf_parts = [f"fps={fps:.6f}"]
-    if width > 0 and height > 0:
-        # 源视频尺寸经过旋转校正；ffmpeg autorotate 后按目标尺寸等比缩放。
-        vf_parts.append(
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease"
-        )
-    cmd += ["-vf", ",".join(vf_parts), "-q:v", "2", "-start_number", "0"]
-    if max_frames > 0:
-        cmd += ["-frames:v", str(max_frames)]
-    cmd.append(str(cache_dir / "frame_%06d.jpg"))
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise VideoMediaError(f"视频解码失败/超时：{exc}") from exc
-    if proc.returncode != 0:
-        tail = (proc.stderr or "")[-800:]
-        raise VideoMediaError(f"ffmpeg 解码失败：{tail}")
-
-    files = sorted(cache_dir.glob("frame_*.jpg"))
-    if not files:
-        raise VideoMediaError("视频解码后没有得到任何帧（检查时间范围/编码）")
-    if max_frames > 0:
-        files = files[:max_frames]
-        for extra in sorted(cache_dir.glob("frame_*.jpg"))[max_frames:]:
-            extra.unlink(missing_ok=True)
-    try:
-        from PIL import Image
-
-        with Image.open(files[0]) as im:
-            actual_w, actual_h = im.size
-    except Exception:
-        actual_w, actual_h = width, height
-
-    frame_count = len(files)
-    manifest = {
-        "video_id": vid,
-        "project_id": project_id,
-        "profile_key": key,
-        "source_path": str(src),
-        "source_width": int(video.get("width") or actual_w),
-        "source_height": int(video.get("height") or actual_h),
-        "source_fps": float(video.get("fps") or fps),
-        "analysis_fps": fps,
-        "start_sec": start,
-        "end_sec": float(end) if end is not None else None,
-        "analysis_width": int(actual_w),
-        "analysis_height": int(actual_h),
-        "frame_count": frame_count,
-        "frames": [
-            {
-                "frame_index": i,
-                "file": files[i].name,
-                "timestamp": round(frame_timestamp(video, i), 6),
-                "orig_frame_index": orig_frame_index(video, i),
-            }
-            for i in range(frame_count)
-        ],
-    }
-    storage.write_json_atomic(manifest_path, manifest)
-    return cache_dir, manifest
+    cache_dir, manifest = ensure_analysis_frames(project_id, video, cfg=cfg)
+    frames = manifest.get("frames") or []
+    name = ""
+    if 0 <= fi < len(frames):
+        name = str((frames[fi] or {}).get("file") or "")
+    path = cache_dir / (name or f"frame_{fi:06d}.jpg")
+    if not path.is_file():
+        # 某些缓存 manifest 顺序/帧数异常时直接按命名约定兜底
+        fallback = cache_dir / f"frame_{fi:06d}.jpg"
+        if fallback.is_file():
+            path = fallback
+        else:
+            raise VideoMediaError(f"分析帧 {fi} 的缓存文件不存在")
+    return path
 
 
 # --------------------------------------------------------------------------- #

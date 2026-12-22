@@ -32,6 +32,8 @@ import type {
   VideoExportResult,
   VideoExportSpecPayload,
   VideoFrameAnnotation,
+  VideoFrameEditResult,
+  VideoFrameEditorPayload,
   VideoOperation,
   VideoOverlayAnnotation,
   VideoPlaybackTiming,
@@ -525,6 +527,29 @@ export const api = {
       }`,
       options?.signal ? { signal: options.signal } : undefined,
     ),
+  videoFrameImageUrl: (videoId: number, frameIndex: number) =>
+    `/api/videos/${videoId}/frames/${frameIndex}/image`,
+  getVideoFrameEditor: (videoId: number, frameIndex: number) =>
+    request<VideoFrameEditorPayload>(
+      `/api/videos/${videoId}/frames/${frameIndex}/editor`,
+    ),
+  saveVideoFrameEditor: (
+    videoId: number,
+    frameIndex: number,
+    body: {
+      annotations: {
+        track_id: number | null
+        class_id: number
+        bbox: number[]
+        polygon: number[][]
+        score?: number
+      }[]
+      expected_fingerprint?: string | null
+    },
+  ) => put<VideoFrameEditResult>(
+    `/api/videos/${videoId}/frames/${frameIndex}/editor`,
+    body,
+  ),
   getVideoTrackMask: (trackId: number, frameIndex: number) =>
     request<{
       track_id: number
@@ -800,8 +825,10 @@ export const api = {
   /** 后台预热 SAM3 / VLM / Mem0；立即返回，不阻塞界面。 */
   warmupAgent: () =>
     post<{ ok: boolean; running: boolean; success?: boolean | null; detail?: string; started_at?: number | null; finished_at?: number | null}>('/api/agent/warmup', {}),
-  createSession: (projectId: string, title = '') =>
-    post<{ session: AgentSession }>(`/api/projects/${projectId}/agent/sessions`, { title }),
+  createSession: (projectId: string, title = '', mode: 'manual' | 'auto' = 'manual') =>
+    post<{ session: AgentSession }>(
+      `/api/projects/${projectId}/agent/sessions`, { title, mode },
+    ),
   listSessions: (projectId: string) =>
     request<{ sessions: AgentSession[] }>(`/api/projects/${projectId}/agent/sessions`),
   getSession: (sessionId: string) =>
@@ -819,6 +846,10 @@ export const api = {
   ) => streamSSE(`/api/agent/sessions/${sessionId}/messages/stream`, { content }, onEvent, signal),
   cancelAgentSession: (sessionId: string) =>
     post<{ ok: boolean; message: string }>(`/api/agent/sessions/${sessionId}/cancel`, {}),
+  setSessionMode: (sessionId: string, mode: 'manual' | 'auto') =>
+    put<{ ok: boolean; session: AgentSession }>(
+      `/api/agent/sessions/${sessionId}/mode`, { mode },
+    ),
   confirmSession: (sessionId: string, body: {
     approved?: boolean
     spec?: Record<string, unknown>

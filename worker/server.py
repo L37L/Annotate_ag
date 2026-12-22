@@ -241,6 +241,7 @@ def _register_adapters(rt: Runtime, cfg: Config) -> None:
                 dtype=rt.dtype,
                 gpus_to_use=[int(rt.gpu.index)],
                 vram_gb=float(cfg.get("worker.video.vram_estimate_gb", 12.0)),
+                registry_root=registry_root,
             )
 
         rt.register("sam3_video", make_sam3_video)

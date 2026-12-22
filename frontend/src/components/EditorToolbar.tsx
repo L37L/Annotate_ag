@@ -33,8 +33,12 @@ export default function EditorToolbar({ onSaved }: EditorToolbarProps) {
   const dirty = useEditor((s) => s.dirty)
   const saving = useEditor((s) => s.saving)
   const save = useEditor((s) => s.save)
+  const refineEnabled = useEditor((s) => s.refineEnabled)
 
   const activeClass = classes.find((c) => c.id === activeClassId)
+  const tools = refineEnabled
+    ? TOOLS
+    : TOOLS.filter((t) => t.mode !== 'point' && t.mode !== 'prompt_box')
 
   const handleSave = async () => {
     const ok = await save()
@@ -44,7 +48,7 @@ export default function EditorToolbar({ onSaved }: EditorToolbarProps) {
   return (
     <div className="editor-toolbar">
       <div className="editor-tools" role="group" aria-label="标注工具">
-        {TOOLS.map((t) => (
+        {tools.map((t) => (
           <button
             type="button"
             key={t.mode}

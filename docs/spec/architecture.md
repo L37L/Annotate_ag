@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.2.22（2026-12-21）
+> 版本：0.2.25（2026-12-22）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -72,19 +72,19 @@
 | `ImageGrid` | 行虚拟化图库；当前显示图片带高亮框 + 「当前」徽标，切换图片自动滚动到可见区域；悬停 400ms 预取 `/display` 显示 WebP（约 100KB，全局限 2 并发、离开取消） |
 | `ReviewPage` | 三栏编辑器：待复核队列 + 画布 + 复核/标注属性；手动/SAM 标注、接受/忽略/修正；支持 `?image=<id>` 直接编辑 |
 | `ExportPage` | 按项目媒体类型分流：图片项目选格式、划分、导出（与 Agent 导出卡片共用 `ExportSpec`、预览与导出接口）；视频项目渲染 `VideoExportPanel` |
-| `VideoWorkspacePage` | 独立视频工作台（与图片工作台同样的左/中/右 + TaskProgress + AgentPanel 结构；`AgentPanel` 懒加载，先渲染播放器与轨道面板）：左侧轨道复核面板（交互框/点新增、当前帧目标、筛选/改类/确认/删除/恢复），中间 `VideoStage` + `VideoTimeline` + 操作横幅，右侧共享 `TaskProgress` + `AgentPanel(mediaType=video)`；两条 `.splitter` 可拖拽三栏宽度并持久化到 `localStorage`（双击恢复默认、中间最小 320px）；顶栏只保留返回主页与导出入口；轮询唯一视频代理状态/任务/交互新增，并在 Agent 修改轨道后刷新；拼图查看传 `closeLabel="返回视频"` 并暂停视频 |
+| `VideoWorkspacePage` | 独立视频工作台（左/中/右 + TaskProgress + AgentPanel；`AgentPanel` 懒加载）：左侧轨道面板（交互新增、当前帧目标/编辑模式下复用 `AnnotationList`、筛选/改类/确认/删除/恢复、类别管理弹窗复用 `ClassPanel`），中间在「播放」与「编辑本帧」间切换（播放用 `VideoStage`，编辑复用 `EditorToolbar` + `AnnotationCanvas`，时间轴/帧导航切帧并做 dirty 保存确认），右侧 `TaskProgress` + `AgentPanel(mediaType=video)`；轨道行「定位」「帧编辑」与 `?frame=` 定位，确认仍按整条轨道执行；两条 `.splitter` 宽度持久化；拼图查看暂停视频并传 `closeLabel="返回视频"` |
 | `VideoStage` | 原生 `<video>` + 对齐的叠加 Canvas：当前帧框/类别/轨道号常显；挂载/代理就绪后拉取 `GET /api/videos/{id}/timing`（实际播放文件的 `start_times`/`seek_times`），暂停 seek 用 `seek_times[frame]`（帧中心，避免帧边界歧义），播放时 `timeToFrame` 对 `start_times` 二分找对应分析帧，不再假设 `analysis_fps` 与实际播放 fps 一致；`requestVideoFrameCallback` 的 `mediaTime` 用该映射逐帧绘制框与降采样 mask（无 rVFC 时回退 rAF），并以最近呈现帧号（`presentedFrameRef`）驱动侧栏/帧号回报与暂停校准；播放同步链可自愈：绘制异常被捕获不中断循环，播放中 seek 通过 `playbackEpoch` 重建 rVFC 链，500ms rAF 看门狗检测回调丢失后重挂并按 `currentTime` 补画；暂停时按需加载当前帧 RLE mask 并做 LRU 缓存；播放时按约 1 秒帧块调用 `GET /api/videos/{id}/overlay` 预取后续 2 块（请求带 `mask_max_side=320` 由后端按前端绘制分辨率降采样 RLE，单块含逐帧 bbox + RLE；LRU 10 块且淘汰保护当前块；`OVERLAY_INFLIGHT_LIMIT=2` 限制分块并发为 2 以给视频流/轮询留出 HTTP/1.1 连接；暂停定位后立即预取当前/下一块），单次块请求 6s 超时中止、失败 800ms 后可重试；当前帧块未到达时先清空旧叠层避免残影，seek 时清理旧帧画布；暂停叠层用父组件传入的 `annotationsFrame` 门控，等当前帧标注返回后再绘制；播放 mask 按最长边 320 降采样采样解码并裁剪外接框，复用单个离屏 scratch canvas（避免大面积噪点 mask 每帧全分辨率解码阻塞主线程），暂停仍用全分辨率 mask；播放期间父组件不再轮询当前帧 annotations（由叠层分块驱动，暂停/结束/定位后立即拉取精确当前帧）；支持拉框/点选交互新增提示、播放/暂停、逐帧、倍速与代理/原视频标识；播放中不回写 `currentTime`，时间轴 seek 传 `keepPlaying` 从目标位置继续播放。不可播源（如 HEVC）在代理未就绪时不挂载 `<video>`，显示缩略图与生成中/失败原因/重新生成按钮；流 URL 带 `stream_version` 与重试 nonce，代理 `pending → ready` 自动重挂载并静音起播（提供「开启声音」），重试不复用旧缓存 |
 | `VideoTimeline` | 时间标尺、播放头、每轨道的起止跨度条与行标签；轨道区出现纵向滚动条时量出滚动条占宽并同步为刻度尺行右内边距（`scrollbar-gutter: stable`），保证刻度尺与轨道条/播放头 x 轴严格对齐；点击刻度、空白轨道区或轨道条均按点击 x 位置精确 seek（点轨道条同时选中该轨道），点击左侧轨道标签跳到轨道首帧；空轨道提示引导通过右侧 Agent 对话创建任务或交互新增 |
 | `FolderPickerDialog` | 服务器端文件夹选择器（portal 弹窗）：只浏览 `paths.allowed_roots` 内目录，支持根目录快捷入口、上级、当前目录图片/视频计数与根目录警告；新建项目/添加图片统一通过它「选择文件夹」，无需手动输入路径 |
 | `VideoExportPanel` | 视频导出表单（COCO-Video JSON / 帧图像数据集 / 叠加预览 MP4）、实时预览、产物树、导出结果与历史；一视频一项目不划分 train/val/test（移除 split 表单/预览） |
-| `EditorToolbar` | 画布上方常驻工具栏：工具、类别、撤销/重做、保存；复核页专用 |
-| `AnnotationCanvas` | Konva 画布：框、多边形、Stage 级拖拽/缩放、SAM 提示；Ctrl+滚轮缩放、滚轮平移；`readOnly` 供工作台复用；`showLegend` 显示当前图类别颜色/数量；mask 只按自身外接框生成离屏 canvas，解码在 Web Worker 完成并走共享 LRU 缓存（无 Worker 时回退主线程） |
+| `EditorToolbar` | 画布上方常驻工具栏：工具、类别、撤销/重做、保存；按 `editorStore.refineEnabled` 隐藏视频帧不支持的 SAM 点/框提示；复核页专用 |
+| `AnnotationCanvas` | Konva 画布：框、多边形、Stage 级拖拽/缩放、SAM 提示；Ctrl+滚轮缩放、滚轮平移；`readOnly` 供工作台复用；`showLegend` 显示当前图类别颜色/数量；底图/缩略图读 store 的 `displayUrl`/`thumbnailUrl`（图片或视频分析帧），mask 按 `docKey` 命名并在 Web Worker 解码/共享 LRU 缓存（无 Worker 时回退主线程）；`refineEnabled=false`（视频帧）时禁用 SAM 点/框与精修 |
 | `SplitCanvas` | 通用上下两栏只读画布：同一底图、共享缩放/平移，逐栏传 masks + 形状；两栏统一用调用方给的类别颜色；mask 与普通画布共用 Worker 解码/缓存，先出框/轮廓后补 mask |
 | `CompareCanvas` | 对比适配层：上模型标注（新推理）、下导入标注（原标签），按 `ComparisonItemView` 生成两栏形状；虚线只标识导入侧 |
 | `WorkspaceSplitCanvas` | 工作台适配层：按 `import_id` 拆分模型 / 导入标注；两边都有时用 `SplitCanvas` 上下对照，只有导入标签时回退整图预览 |
 | `AddImagesDialog` | 往已有项目追加图片目录：浏览白名单目录、递归开关、扫描后刷新图库；root 外目录作为额外来源 |
-| `editorStore` | 当前图片的标注状态、选中项、撤销/重做；元数据与稀疏 mask 并行请求，元数据先回立即画框/轮廓、mask 回来再补（`masksLoading`，失败不阻塞编辑）；复核队列项带底图 hint 可立即切图 |
-| `AgentPanel` | 对话（Markdown 渲染 + SSE 流式草稿）、工具轨迹、确认卡片（含「其他」自由输入）、任务进度；支持 `mediaType=image/video`：视频项目复用同一面板并按媒体分派 `VideoPlanCard`（类别/提示帧/置信度/最小轨道帧数/传播方向/替换自动轨道 + 抽样帧探测摘要与拼图，无 tiling/precision/NMS）、`DeleteCard(action=delete_tracks)`、`TaskResultCard` 视频轨道/帧统计、`ExportCard` 视频实时预览（无 split）；草稿按 rAF + 字符预算平滑逐字显示，事件驱动刷新/流断开回退轮询；卡片区 `.agent-cards` 不参与压缩；导出结果/历史卡片由落库 tool 消息恢复并显示视频计数/类型 |
+| `editorStore` | 当前文档的标注状态、选中项、撤销/重做；`mediaKind` 区分图片（`loadImage`/`replaceAnnotations`）与视频帧（`loadVideoFrame`/`saveVideoFrameEditor`），带 `docKey`/`videoId`/`frameIndex`/`displayUrl`/`thumbnailUrl`/`refineEnabled`/`docMeta`；图片元数据与稀疏 mask 并行请求，元数据先回立即画框/轮廓、mask 回来再补（`masksLoading`，失败不阻塞编辑）；复核队列项带底图 hint 可立即切图；视频帧保存带乐观锁指纹 |
+| `AgentPanel` | 对话（Markdown 渲染 + SSE 流式草稿）、工具轨迹、确认卡片（含「其他」自由输入）、任务进度；支持 `mediaType=image/video`：视频项目复用同一面板并按媒体分派 `VideoPlanCard`（类别/提示帧/置信度/最小轨道帧数/传播方向/替换自动轨道 + 抽样帧探测摘要与拼图，无 tiling/precision/NMS）、`DeleteCard(action=delete_tracks)`、`TaskResultCard` 视频轨道/帧统计、`ExportCard` 视频实时预览（无 split）；草稿按 rAF + 字符预算平滑逐字显示，事件驱动刷新/流断开回退轮询；卡片区 `.agent-cards` 不参与压缩；导出结果/历史卡片由落库 tool 消息恢复并显示视频计数/类型。会话级「手动/自动」模式切换（`api.setSessionMode`，自动执行/等待中禁用），自动模式后台续跑期间轮询 `getSession` 更新消息/导出卡片、显示自动状态条（等待任务进度/训练/恢复）与停止按钮、渲染 `role=system` 自动回执为紧凑记录；导出确认卡片绝不自动点击 |
 | `SheetViewer` | 中央区域查看探测拼图；Ctrl+滚轮缩放、滚轮/Shift+滚轮平移、拖动、`F` 适应窗口；顶栏自动换行并支持 `closeLabel`（视频工作台显示「返回视频」） |
 
 ### 3.2 API（FastAPI）
@@ -99,11 +99,11 @@
 | `api/review.py` | 复核队列与处理结果 |
 | `api/quality.py` | 重复/嵌套分析与清理预览 |
 | `api/exports.py` | 导出预览、执行与历史读取共享核心：`build_export_preview` / `execute_export` / `resolve_export_target` / `list_export_records`，导出路由与 Agent 共用；预览不创建目录；视频项目分流到 `services/video_export.py`（单视频不划分），并在导出历史/统计中保留 `media_type`/`export_kind` |
-| `api/videos.py` | 视频列表/详情/删除、Range 流与缩略图、代理重新生成、播放时序映射（`GET /api/videos/{id}/timing`，无可用播放源返回 409）、轨道列表/PATCH/软删/恢复、当前帧标注、按需 RLE mask、批量播放叠层（`GET /api/videos/{id}/overlay?start_frame=&end_frame=&mask_max_side=`，最多 120 帧，返回各帧 bbox 与解码 RLE mask；`mask_max_side>0` 时服务端先按中心采样降采样 mask，前端播放传 320，后段最大块 gzip 约 210KB→33KB）、交互新增轨道与操作查询；视频行统一补 `browser_playable`/`playable_source`/`stream_version`；`/stream` 支持 HEAD/Range/206/416，代理就绪后优先代理，不可播源在代理未就绪/失败时返回 409 JSON + `Cache-Control: no-store`（不返回坏字节）；`POST /api/videos/{id}/proxy` 手动重建代理 |
+| `api/videos.py` | 视频列表/详情/删除、Range 流与缩略图、代理重新生成、播放时序映射（`GET /api/videos/{id}/timing`，无可用播放源返回 409）、轨道列表/PATCH/软删/恢复、当前帧标注、按需 RLE mask、批量播放叠层（`GET /api/videos/{id}/overlay?start_frame=&end_frame=&mask_max_side=`，最多 120 帧，返回各帧 bbox 与解码 RLE mask；`mask_max_side>0` 时服务端先按中心采样降采样 mask，前端播放传 320，后段最大块 gzip 约 210KB→33KB）、逐帧编辑器 `GET /api/videos/{id}/frames/{fi}/image` + `GET/PUT /api/videos/{id}/frames/{fi}/editor`（409 乐观锁冲突、保存后发事件并 `notify_track_change`）、交互新增轨道与操作查询；视频行统一补 `browser_playable`/`playable_source`/`stream_version`；`/stream` 支持 HEAD/Range/206/416，代理就绪后优先代理，不可播源在代理未就绪/失败时返回 409 JSON + `Cache-Control: no-store`（不返回坏字节）；`POST /api/videos/{id}/proxy` 手动重建代理 |
 | `api/internal_video.py` | worker 视频作业内部接口：`/internal/video/claim / release / heartbeat / progress / partial_result / result` |
 | `api/imports.py` | COCO/YOLO 标签预览、导入、批次列表/删除 |
 | `api/comparisons.py` | 对比任务创建、进度、逐实例决策、收尾 |
-| `api/agent.py` | Agent 会话、消息、确认、记忆管理、健康检查；`/messages/stream` 与 `/confirm/stream` 通过 SSE 推送增量/工具事件/最终结果，旧 JSON 端点兼容；`_clean_pending_for_client` 在读取会话时清理旧的/不相关卡片的探测拼图字段；视频计划卡沿用同一 pending/幂等/会话恢复机制 |
+| `api/agent.py` | Agent 会话、消息、确认、记忆管理、健康检查；`/messages/stream` 与 `/confirm/stream` 通过 SSE 推送增量/工具事件/最终结果，旧 JSON 端点兼容；`_clean_pending_for_client` 在读取会话时清理旧的/不相关卡片的探测拼图字段；视频计划卡沿用同一 pending/幂等/会话恢复机制；新增 `PUT /api/agent/sessions/{id}/mode`（自动执行/等待态 409）、自动态会话拒绝新消息（409）、`/cancel` 在等待态清除 `auto_wait` 回到 active 并追加系统通知（不取消 worker 任务） |
 | `api/ws.py` | 任务进度、Agent 事件 WebSocket |
 | `api/http.py` | JSON 直接 `json.dumps`（不可序列化时回退 `jsonable_encoder`）并按需 gzip；`SelectiveGZipMiddleware` 只压缩 JSON（图片/文件/SSE 直通）；不压缩图片 |
 
@@ -122,12 +122,13 @@
 | `services/import_store.py` | 导入批次/批次图片/staging 标注的 SQL |
 | `services/comparison.py` | 对比创建、IoU 匹配、逐实例决策、状态机 |
 | `services/comparison_store.py` | comparison/candidate/item 的 SQL |
-| `services/video_media.py` | 视频导入参数归一化与规范分析帧网格（`compute_analysis_plan`）、ffprobe/OpenCV 元数据、缩略图、H.264 代理异步生成与进程内在途去重（`schedule_proxy` 立即写 pending，`proxy_active`/`resume_pending_proxies` 支持重启恢复 pending）、分析帧缓存与 JPEG 解码、播放时序映射（`playback_frame_timing`：按实际播放文件帧率/帧 PTS 计算分析帧对应播放帧的 `start_times`/`seek_times`，CFR 代理直接按帧率，VFR 源读取帧 PTS，结果按文件 stat 缓存）；`browser_playable` 决定是否需要代理 |
-| `services/video_store.py` | 视频项目数据：视频/轨道/轨道帧/视频作业 CRUD、租约 claim/heartbeat/结果落库、部分结果替换自动轨道、手动轨道与软删除、RLE zlib 压缩存储、帧标注/mask 查询、`get_overlay_range` 区间批量叠层查询（支持 `mask_max_side` 调用 `utils/rle.py::downsample` 服务端降采样） |
+| `services/video_media.py` | 视频导入参数归一化与规范分析帧网格（`compute_analysis_plan`）、ffprobe/OpenCV 元数据、缩略图、H.264 代理异步生成与进程内在途去重（`schedule_proxy` 立即写 pending，`proxy_active`/`resume_pending_proxies` 支持重启恢复 pending）、分析帧缓存与 JPEG 解码（`analysis_frame_file` 返回规范分析帧路径，缓存命中只读 manifest+stat 目标帧；`ensure_analysis_frames` 按缓存目录加锁避免复核页并发缩略图同时触发整段重解码）、播放时序映射（`playback_frame_timing`：按实际播放文件帧率/帧 PTS 计算分析帧对应播放帧的 `start_times`/`seek_times`，CFR 代理直接按帧率，VFR 源读取帧 PTS，结果按文件 stat 缓存）；`browser_playable` 决定是否需要代理 |
+| `services/video_store.py` | 视频项目数据：视频/轨道/轨道帧/视频作业 CRUD、租约 claim/heartbeat/结果落库、部分结果替换自动轨道、手动轨道与软删除、RLE zlib 压缩存储、帧标注/mask 查询、`get_overlay_range` 区间批量叠层查询（支持 `mask_max_side` 调用 `utils/rle.py::downsample` 服务端降采样）；逐帧编辑 `frame_editor_payload`/`frame_editor_fingerprint`/`replace_frame_annotations`（分析帧↔源像素换算、整帧 diff、单帧 manual 轨道、polygon RLE 生成、仅改框清 mask、轨道统计重算/删空软删、乐观锁指纹） |
 | `services/video_tasks.py` | 单一视频任务创建校验（项目唯一视频、类别/方法校验）与幂等、拆一个 `video_job`、任务进度/取消/重试、统一形状 `summarize`（`task_kind=media_type=video`，`results` 含 videos/tracks/frames/verified_tracks/review_pending/source_counts/sample 供共享结果卡渲染）、交互 `add_track` 操作创建 |
+| `services/video_training_data.py` | 视频模型训练数据：`confirmed_video_counts` / `select_video_dataset` / `build_video_dataset` 从人工确认轨道帧构建帧级多类 COCO（按帧去重、源像素→分析帧坐标换算、缺失覆盖类作负样本、`max_video_frames` 均匀抽样、按 `video_group_frames` 连续时间段分组划分 train/val/gate、硬链接/复制分析帧缓存、写 `media_type=video` manifest/dataset_manifest）；由 `services/training_data.py` 按项目媒体类型分派 |
 | `services/video_export.py` | 单视频导出快照/预览/执行：COCO-Video JSON（`annotations/instances_all.json`，`split=all`）、抽帧复用现有图片导出器（`SplitOptions(mode="none")`）、叠加预览 MP4、统计与元数据；一视频一项目不划分 train/val/test（`VideoExportSpec` 移除 split 字段） |
 | `services/media.py` | 媒体分派门面（Agent/工具与共享入口复用）：按项目 `media_type` 分派 `create_task_for_project` / `task_status` / `cancel_task` / `retry_task` / `summarize_task` / `list_project_tasks` / `preview_export_for_project` / `execute_export_for_project` / `project_video`，图片与视频底层实现保持独立 |
-| `video_schemas.py` | `VideoImportOptions`、`VideoTaskSpec`、`VideoMethodSpec`、`VideoExportSpec`/`VideoExportIn`、`VideoPromptIn`、`VideoIndexIn`、`VideoTrackPatch` |
+| `video_schemas.py` | `VideoImportOptions`、`VideoTaskSpec`、`VideoMethodSpec`、`VideoExportSpec`/`VideoExportIn`、`VideoPromptIn`、`VideoIndexIn`、`VideoTrackPatch`、`VideoFrameAnnotationIn`/`VideoFrameEditIn` |
 
 ### 3.4 GPU Worker
 
@@ -138,8 +139,8 @@
 | `worker/adapters/sam3_adapter.py` | SAM3 文本/点/框推理 |
 | `worker/ops/annotate_batch.py` | 批量标注、tiling、NMS、mask 合并 |
 | `worker/pull.py` | 主动拉任务、心跳、预认领（claim-ahead）、预解码、后台序列化、有界结果队列异步上传 |
-| `worker/adapters/sam3_video_adapter.py` | SAM3 原生视频预测器：多类别各自 reset+add_prompt+propagate；交互点/框新增轨道（框转为中心正点）并双向传播；输出缩放至原视频像素并编码 RLE |
-| `worker/video_pull.py` | `VideoJobRunner`：拉取视频 annotate/add_track 作业，准备分析帧缓存、心跳/进度/取消、类别级部分结果上传、结果落库；在 runtime 推理锁/OOM 保护内加载适配器，避免与图片 SAM3 冲突 |
+| `worker/adapters/sam3_video_adapter.py` | SAM3 原生视频预测器：多类别各自 reset+add_prompt+propagate；交互点/框新增轨道（框转为中心正点）并双向传播；输出缩放至原视频像素并编码 RLE；`switch_model` 在单 GPU 主进程 detector 上校验并热切换 registry delta（key 兼容 `detector.` 前缀、拒绝 `backbone.*`、保存 CPU 基座快照用于恢复/回退，`world_size>1` 报错回退基座），`annotate_video`/`health` 返回实际模型 |
+| `worker/video_pull.py` | `VideoJobRunner`：拉取视频 annotate/add_track 作业，准备分析帧缓存、心跳/进度/取消、类别级部分结果上传、结果落库；在 runtime 推理锁/OOM 保护内加载适配器，避免与图片 SAM3 冲突；`_switch_model` 按作业 spec 的 `model_id` 切换视频 detector delta，失败/不支持时恢复基座并在结果或 meta 记录 `model_fallback`/`model_fallback_reason` |
 | `worker/server.py` | 内部 HTTP：annotate/refine/load/unload/health；配置启用视频时注册 `sam3_video` 适配器 |
 | `worker/vision_server.py` | embedding 打分、VLM 描述/命名/查验；本地 SSD 权重优先、启动后台预加载 VLM、加载时自动选空闲卡 |
 
@@ -176,8 +177,9 @@
 |---|---|
 | `agent/llm.py` | OpenAI 兼容 provider（DeepSeek / 本地 vLLM / SGLang）、function calling、JSON 模式、`chat_stream` 增量正文与分片 tool_calls 解析/取消、`auth_required` / `supports_json_mode` / `tool_choice` / `extra_body`、可达性探测 |
 | `agent/tools.py` | 38 个确定性工具（图片探测/视觉/VLM 抽查/标注工具 + 模型状态/训练/选择/回滚/自动化工具 + 视频轨道复核工具 + 共用任务/导出工具）；按项目 `media_type` 分派并拒绝跨媒体工具：视频 `folder_stats`/`list_images_sample` 返回唯一视频/抽样分析帧，`probe_prompt` 抽取抽样分析帧复用图片 SAM3 探测内核（拒绝 tiling/compare_tiling/probe_variants，缓存键含 `media_type=video`），`create_task` 生成视频计划卡（要求先对同一 prompt 探测），新增 `list_tracks`/`verify_tracks`/`change_track_class`/`delete_tracks`（确认卡）/`restore_tracks`，`export_dataset` 生成视频导出卡（拒绝 split_mode/ratios，无 split 字段），`list_exports` 带 `media_type`/`export_kind`；`export_dataset` 只生成预览确认卡片，不写盘 |
-| `agent/loop.py` | 工具轮次、挂起/确认（含自由意见回灌）、取消（流式下个 chunk 前生效）、`on_event` 流式事件、记忆召回/写入、摘要注入；按项目媒体类型组装系统提示词与上下文（视频用 `video_system_prompt()` + 唯一视频/分析网格/代理状态/类别/轨道与最近任务），`_resolve_create_task` 区分 `TaskSpec`/`VideoTaskSpec` 并调用 `services/media.py`，`_resolve_export_dataset` 视频走 `_resolve_video_export_dataset`（`VideoExportIn`/`execute_video_export`），`_resolve_delete_tracks` 确认后软删除项目内轨道；探测拼图只挂到按 prompt/tiling 匹配的计划卡片或同一轮探测后的 `ask_human`，不向导出/删除/对比等卡片或跨轮历史回查 |
-| `agent/prompts/system.md`、`agent/prompts/video.md` | 图片系统提示词；视频系统提示词覆盖唯一视频、抽样分析帧探测（无分块/精度选项，最多 3 轮提示词）、计划卡参数、任务进度、轨道查询/确认/改类/删除确认/恢复、交互新增由前端完成、单视频三形态导出不划分、Markdown 回答风格 |
+| `agent/loop.py` | 工具轮次、挂起/确认（含自由意见回灌）、取消（流式下个 chunk 前生效）、`on_event` 流式事件、记忆召回/写入、摘要注入；按项目媒体类型组装系统提示词与上下文（视频用 `video_system_prompt()` + 唯一视频/分析网格/代理状态/类别/轨道与最近任务），`_resolve_create_task` 区分 `TaskSpec`/`VideoTaskSpec` 并调用 `services/media.py`，`_resolve_export_dataset` 视频走 `_resolve_video_export_dataset`（`VideoExportIn`/`execute_video_export`），`_resolve_delete_tracks` 确认后软删除项目内轨道；探测拼图只挂到按 prompt/tiling 匹配的计划卡片或同一轮探测后的 `ask_human`，不向导出/删除/对比等卡片或跨轮历史回查。自动模式：`AUTO_APPROVE_ACTIONS` / `EXTERNAL_CONFIRM_ACTIONS` 服务端白名单，`_execute_pending` 供 `confirm()` 与自动执行共用；`_run` 自动执行内部动作并写回真实 tool 结果 + `role=system` 回执、发 `agent_auto_approved` 事件，`export_dataset` 仍挂起 `awaiting_confirm`，`ask_human` 拒绝并回灌提示；`create_task`/`start_training` 进入 `waiting_task`/`waiting_training` 与 `auto_wait_json` 并结束本轮；`continue_auto` 在后台任务完成通知后恢复；`_system_with_context` 末尾按会话 `mode` 注入自动模式规则，`_build_messages` 还原持久化 system 通知并在中断时修复悬空 tool_call |
+| `agent/prompts/system.md`、`agent/prompts/video.md` | 图片系统提示词；视频系统提示词覆盖唯一视频、抽样分析帧探测（无分块/精度选项，最多 3 轮提示词）、计划卡参数、任务进度、轨道查询/确认/改类/删除确认/恢复、交互新增由前端完成、单视频三形态导出不划分、Markdown 回答风格；顶部声明默认手动确认模式，自动模式规则由会话上下文末尾注入并优先 |
+| `services/agent_auto.py` | 自动模式后台续跑器：daemon 线程按 `agent.auto_poll_seconds` 轮询 `mode=auto` 的 `waiting_task/waiting_training/auto_resume` 会话；`media.task_status/summarize_task` 或 `model_training.get_run` 判定终态后用 `session_guard` 调用 `AgentLoop.continue_auto` 唤醒模型；API 启动 `resume_pending` 将 `auto_running` 转入 `auto_resume`（提示先核对现状、最多 2 次恢复）并启动线程；单会话异常回 active 并写系统错误通知 |
 | `services/session_summary.py` | 滚动会话摘要：按 user 边界取旧消息、后台调用 LLM、失败保留旧摘要 |
 | `services/warmup.py` | 可选的显式预热（`POST /api/agent/warmup` 或 `agent.warmup_on_startup: true`）；默认不随 API 启动加载 SAM3/VLM |
 
@@ -352,6 +354,27 @@ API 启动 / 打开 Agent 面板 / 聚焦输入框
     最近 summary_keep_recent 条保留原文；失败保留旧摘要，下轮再试
 ```
 
+自动模式（`agent_session.mode='auto'`，会话级持久化）：
+
+```text
+用户消息（自动模式）→ AgentLoop._run 先给出计划文字 → 工具返回 needs_confirmation
+  → 动作在 AUTO_APPROVE_ACTIONS 且非外部边界：
+       _execute_pending 立即执行 → 写真实 tool 结果 + role=system 自动回执 + agent_auto_approved 事件
+       同步动作（删除/模型切换等）继续同一轮
+       异步动作：create_task/create_comparison/视频任务/start_training
+         → 会话置 waiting_task / waiting_training + auto_wait_json，闭合 tool_call，结束本轮
+  → export_dataset：仍写 pending，state=awaiting_confirm，生成导出确认卡片（不写盘）
+  → ask_human：拒绝并返回自动模式提示，不挂起
+后台 agent_auto runner（每 agent.auto_poll_seconds 秒）：
+  → media.task_status/summarize_task 或 model_training.get_run 轮询终态
+  → 任务 done/partial/failed/cancelled 或训练 done/failed
+  → 取得会话锁 → AgentLoop.continue_auto：写 system 完成通知（模型上下文加【系统通知】前缀）
+       → 继续 _run → 汇总结果并调用 export_dataset 生成导出确认卡片 → awaiting_confirm 停住
+用户点击导出确认卡片 → 现有 confirm/stream → 执行导出并继续自动流程（成功只汇报）
+等待态用户点停止 → POST /cancel 清 auto_wait、置 active 并写系统通知；worker 任务保持运行
+API 重启 → resume_pending：waiting_* 继续轮询；auto_running 转 auto_resume 提示核对现状后续跑（最多 2 次）
+```
+
 SSE 流式（`AgentLoop(on_event=...)` → `api/agent.py` → 前端）：
 
 ```text
@@ -364,6 +387,7 @@ POST /api/agent/sessions/{id}/messages/stream  （或 /confirm/stream）
        event: delta {text}*
        event: assistant_done {content, tool_calls}
        event: tool_start {tool} / tool_result {tool, ok}
+       event: auto_approved {action, receipt, ok}（自动模式内部动作）
        event: done <与同步 /messages 相同 payload> 或 event: error {error}
        空闲 15s 发注释心跳 `: ping`
   → confirm/stream 保留 pending 原子认领与幂等键重放（done 重放一条 done 帧）
@@ -575,10 +599,19 @@ Agent 对话（与图片同一套 AgentPanel / 工具协议 / 待确认卡片 / 
      压缩 RLE mask），推进任务；get_task_status / list_tasks 返回统一摘要形状
   → 任务结果卡（TaskResultCard 视频分支）+ 工作台右栏 TaskProgress 显示视频/轨道/帧统计
 
-轨道复核与清理
+轨道复核与清理（单工作台统一播放与帧编辑）
   → 前端左侧轨道面板：定位、改类别、确认/取消确认、软删除/恢复、交互框/点新增；
      暂停在当前帧拉框或点正/负点 → POST /videos/{vid}/tracks/prompt
      → 独立 video_job(kind=add_track) → worker 双向传播 → source=manual 轨道
+  → 工作台中间切换「播放 / 编辑本帧」（旧 /p/:projectId/review 视频项目重定向回工作台）：
+     进入编辑：暂停视频 → GET /videos/{vid}/frames/{fi}/editor（分析帧坐标 + RLE mask + 指纹）
+       中间复用 EditorToolbar + AnnotationCanvas，左栏本帧标注复用 AnnotationList
+       用户改框/改多边形/删单帧/新增单帧 → PUT /frames/{fi}/editor（整帧 diff，
+         auto→edited、meta_json.frame_edits 审计、新标注 → 单帧 manual 轨道）
+       切帧/退出/离开先处理 dirty 保存或取消；保存后刷新轨道/时间轴/叠层
+       确认/改类仍走左侧轨道面板 → PATCH /video-tracks/{id}（整条轨道生效）
+       → emit video_track_updated/deleted + notify_track_change → 训练/导出链路
+  → 类别管理弹窗复用 ClassPanel；帧坐标统一为规范分析帧像素
   → Agent 工具（同一流程）：list_tracks（筛选/排序/分页/含删除）、verify_tracks、
      change_track_class、delete_tracks（生成 action=delete_tracks 确认卡，确认后
      AgentLoop._resolve_delete_tracks 软删除并刷新工作台）、restore_tracks；
@@ -612,7 +645,12 @@ URL 带版本查询参数避免浏览器复用旧的不可播或旧代理缓存�
 （`analysis_fps/analysis_width/analysis_height/analysis_frame_count/start_sec`）；
 分析帧索引到原视频时间/帧号由 `video_media.frame_timestamp` 与
 `orig_frame_index` 映射。bbox/polygon 存原视频像素坐标，mask 以分析分辨率 RLE
-zlib 存储，导出或前端按目标分辨率缩放。
+zlib 存储，导出或前端按目标分辨率缩放。逐帧编辑器对外统一使用规范分析帧像素：
+`video_store.frame_editor_payload` 把源像素 bbox/polygon 缩放到分析帧，
+`replace_frame_annotations` 再把提交几何换算回源像素落库；多边形 ≥3 点由
+`utils.polygons.polygon_to_mask` 生成分析分辨率 mask 并经 `utils/rle.encode`
+存入 `mask_rle_z`，仅改框时清空 polygon/mask 避免与新框不一致。帧级保存的
+乐观锁指纹包含 `video_id/frame_index` 与当前帧观测内容，冲突返回 409。
 
 **播放帧时序映射**：`analysis_fps` 来自源视频 avg_frame_rate，可能与实际播放文件
 （尤其 ffmpeg 重编码 CFR 代理）的帧率/时间戳不同（例如分析 29.977198fps、代理
@@ -624,6 +662,54 @@ zlib 存储，导出或前端按目标分辨率缩放。
 文件 stat 缓存。`GET /api/videos/{id}/timing` 返回这两组数组，`VideoStage` 在播放源或
 `stream_version` 变化时拉取并用于 seek、`requestVideoFrameCallback` 帧号映射、暂停校准
 与侧栏帧号回报。
+
+**视频模型微调同步（2026-12-21）**：
+
+```text
+轨道确认/改类/删除/恢复/人工新增 → video_tasks.notify_track_change
+  → model_training.maybe_enqueue_on_labels
+  → 项目已确认轨道帧 ≥ training.min_images 且开关/冷却/配额/指纹通过
+  → training_run(config_json.media_type=video) → model_training_runner
+  → training_data.select_project_dataset → video_training_data.select_video_dataset
+  → build_video_dataset：ensure_analysis_frames → 硬链接/复制帧 → 多类 COCO train/val + gate
+  → exp_sam3_llvip_finetune train → safetensors delta（source/metrics.media_type=video）
+  → 按类 gate（val 校准、gate AP50/F1）→ auto_route 开启时按通过类绑定
+视频任务
+  → create_video_task / create_prompt_operation → _resolve_task_model（显式 model_id >
+     全部类别同绑 delta > 基座；命中绑定且未显式给阈值时用绑定阈值）
+  → task.model_id + spec/payload model_id
+  → VideoJobRunner._switch_model → Sam3VideoAdapter.switch_model（单 GPU detector delta）
+     失败/多 GPU → 恢复基座并记录 model_fallback
+  → 视频工作台 ModelStateCard/TrainingProgress + Agent 模型工具与确认卡片（帧口径）
+```
+
+- 训练数据（`services/video_training_data.py`）：仅人工确认轨道（`verified/manual/edited/imported`，
+  纯 `auto` 排除）的帧入训；按帧去重多轨合并，bbox 从源视频像素换算到规范分析帧坐标；
+  帧上缺失的覆盖类别作负样本；多类 COCO prompt 取 `name_en`（缺失回退中文名并 warning，
+  重复 prompt 拒绝）；最多 `max_video_frames`（默认 200）帧均匀抽样；以连续时间段
+  `video_group_frames`（默认 8）为组整组划分 train/val/gate，gate/val 至少满足
+  `min_gate_images`/`min_val_images` 帧；`manifest.json`/`dataset_manifest.json` 带
+  `media_type=video`、轨道/视频/帧号/分组。`services/training_data.py::project_media_type`
+  按项目媒体类型分派图片/视频选择与构建，训练状态、hint 与 Agent 工具统一用帧/张单位。
+- 媒体隔离与共享：delta `source`、manifest/metrics、API provenance 带 `media_type`；
+  `api/models.py::_model_options` 对媒体不一致模型禁用并说明；共享匹配只允许同媒体，
+  视频项目以 `video.sha1` 与 `video:{path}` 做重叠检测，脱敏视图保留 `media_type`；
+  `services/model_router.py` 影子路由暂只支持图片项目（视频项目跳过）。
+- 任务解析：`services/video_tasks.py::_resolve_task_model` 按“显式 `method.model_id` >
+  全部类别绑定同一 delta > 基座”解析；命中类别绑定时写入绑定阈值并标
+  `threshold_source=binding`；混合绑定/异常回退基座；`task.model_id`、spec/payload
+  `model_id` 落库，交互 `add_track` 按目标类绑定写 `job.spec_json.model_id`。
+- Worker：`worker/adapters/sam3_video_adapter.py::switch_model` 从 registry 加载并校验
+  base manifest 与 safetensors delta，映射 key（兼容 `detector.` 前缀、拒绝 `backbone.*`、
+  形状不符拒绝），单 GPU 下作用于 `Sam3ImageOnVideoMultiGPU` 非 backbone 参数并保存 CPU
+  基座快照，失败恢复基座；多 GPU (`world_size>1`) 不支持热切换并回退基座；
+  `worker/server.py` 仅在 `model_memory.enabled` 时传 `registry_root`；
+  `worker/video_pull.py::VideoJobRunner._switch_model` 在 annotate/add_track 执行前切换，
+  失败回退基座并记录 `model_fallback/model_fallback_reason`。
+- 前端/Agent：视频工作台渲染 `ModelStateCard` 与 `TrainingProgress`；模型操作确认卡片、
+  训练提示与进度按视频显示“帧/已确认帧/已确认轨道/最多抽样帧数”；`agent/prompts/video.md`
+  增加视频模型微调/选择/回滚与确认卡片说明；模型工具在视频项目可用，`get_model_state`/
+  `start_training` 返回视频帧口径字段。
 
 **SAM3 视频接口现状**：本地 `sam3-main` 的 `Sam3VideoInference` 视觉框提示路径
 未接线（`visual_prompt_embed`/`per_frame_visual_prompt` 未被消费），因此交互框
@@ -744,11 +830,11 @@ zlib 存储，导出或前端按目标分辨率缩放。
 | `class_label` | id, project_id, name, name_en, color | 类别 |
 | `image` | id, project_id, rel_path, abs_path, width/height, sha1, thumb_path, split, status | 图片索引 |
 | `annotation` | id, image_id, class_id, bbox, polygon_json, mask_index, score, clip_score, source, import_id, external_id, external_class, version, deleted_at | 一条标注 |
-| `task` | id, project_id, spec_json, state, total/done/failed, stats_json, comparison_id, media_type | 一次批量任务；视频任务 `media_type=video`，spec 为 `VideoTaskSpec` |
+| `task` | id, project_id, spec_json, state, total/done/failed, stats_json, comparison_id, media_type, model_id | 一次批量任务；视频任务 `media_type=video`，spec 为 `VideoTaskSpec`，`model_id` 记录解析后的视频任务模型 |
 | `job` | id, task_id, image_id, state, worker_id, attempts, lease_until, result_json | 单图作业；attempts 用于尝试上限 |
 | `review_item` | id, image_id, task_id, reason, score, signals_json, state | 复核项 |
-| `agent_session` | id, project_id, task_id, state, pending_json, spec_json, summary_text, summary_upto_id, summary_updated_at | 对话会话（v4 增加滚动摘要） |
-| `agent_message` | session_id, role, content, tool_calls_json, usage | 对话消息 |
+| `agent_session` | id, project_id, task_id, state, mode, auto_wait_json, pending_json, spec_json, summary_text, summary_upto_id, summary_updated_at | 对话会话（v4 增加滚动摘要；v12 增加 `mode=manual|auto` 与 `auto_wait_json`，state 扩展 `auto_running/waiting_task/waiting_training/auto_resume`） |
+| `agent_message` | session_id, role, content, tool_calls_json, usage | 对话消息（自动模式的 system 回执/后台完成通知也落此表，name=auto/auto_recovery） |
 | `idempotency_key` | key, scope, status, response_json | 确认等副作用请求的幂等记录；重试返回第一次响应 |
 | `feature_cache` | cache_key, features, pool | SAM3 特征缓存（进程内 LRU；interactive 与 job 两个池，另有按 prompt 的文本 embedding 缓存） |
 | `event` | 任务/Agent 事件 | WebSocket 推送 |
@@ -785,7 +871,7 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`；
 | `/api/videos`、`/api/video-tracks`、`/api/video-operations` | 视频列表/详情/删除、Range/HEAD 流（代理优先，不可播未就绪 409 no-store，版本化缓存）、缩略图、`POST /api/videos/{id}/proxy` 重建代理、`GET /api/videos/{id}/overlay` 区间帧叠层（bbox+RLE）、轨道读写/确认/软删恢复、帧标注、按需 mask、交互新增轨道与操作查询 |
 | `/api/projects/{id}/imports` | 标签预览/导入/批次列表/删除 |
 | `/api/projects/{id}/comparisons`、`/api/comparisons/*` | 对比创建、详情、逐实例决策、收尾 |
-| `/api/agent` | Agent 会话、确认（含自由意见）、`/messages/stream`、`/confirm/stream` SSE、记忆、健康、手动模型预热 |
+| `/api/agent` | Agent 会话、会话模式 `PUT /api/agent/sessions/{id}/mode`、确认（含自由意见）、`/messages/stream`、`/confirm/stream` SSE、等待态 `/cancel`、记忆、健康、手动模型预热 |
 | `/internal/*` | worker 专用（图片 claim/heartbeat/progress/result；视频 `/internal/video/claim / release / heartbeat / progress / partial_result / result`） |
 | `/ws/*` | WebSocket |
 
@@ -806,7 +892,9 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`；
 - `/internal/*` 只在私网可达；
 - 本机开发前端由 `scripts/start_all.sh` 管理；脚本按监听 PID 的 cwd/命令行
   校验 5173 归属，发现同仓库其它工作区的旧 Vite 会先停止再由当前工作区接管，
-  未知进程不会被误杀；
+  未知进程不会被误杀；API/Worker/Vision 启动前也会校验已有 PID 的监听端口与
+  cwd：若 shell 遗留的 `API_PORT`/`WORKER_PORT`/`VISION_PORT` 与正在运行的
+  本地服务端口不一致，立即报错并提示 `unset`（不再进入 120 秒等待超时）；
 - 生产环境 Caddy 必须服务 `frontend/dist`（不是 Vite dev server），
   开启 gzip/br 与 hashed assets 长缓存；不要通过隧道直接暴露 5173；
 - 所有 HTTP 响应带 `Server-Timing: app;dur=<ms>` 与 `X-Response-Time-ms`。

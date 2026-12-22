@@ -35,8 +35,9 @@ function metaText(run: TrainingRun, pct: number | null): string {
     const epochs = p.epochs ?? run.config_json?.epochs
     const counts = run.config_json?.selection_counts ?? run.config_json?.counts
     const train = counts?.train
+    const unit = run.config_json?.media_type === 'video' ? '帧' : '张'
     const plan = epochs
-      ? `计划 ${epochs} 轮${train ? ` / ${train} 张` : ''}`
+      ? `计划 ${epochs} 轮${train ? ` / ${train} ${unit}` : ''}`
       : ''
     return plan ? `等待 runner 领取 · ${plan}` : '等待 runner 领取'
   }
