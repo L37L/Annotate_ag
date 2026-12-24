@@ -37,56 +37,56 @@ llm:
       # 且其中不能出现时间戳 / UUID / 未排序 JSON，否则缓存全部失效。
       context_cache: true
 
-    # 通用本地服务（vLLM / SGLang / LM Studio / ollama 的 /v1）。
-    # 启动示例（Qwen3.5 + vLLM）：
-    #   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 \
-    #     vllm serve /path/to/Qwen3.5-2B --served-model-name Qwen3.5-2B \
+    # 通用本地服务（vLLM / SGLang / LM Studio / ollama 等 OpenAI 兼容 /v1）。
+    # 启动示例（Qwen3.5 + vLLM，模型名与路径按实际替换）：
+    #   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
+    #     vllm serve /path/to/Qwen3.5-4B --served-model-name Qwen3.5-4B \
     #     --host 127.0.0.1 --port 8000 --max-model-len 65536 \
     #     --enable-auto-tool-choice --tool-call-parser qwen3_xml
     local_llm:
       type: openai_compat
       base_url: "${LOCAL_LLM_BASE_URL:-http://127.0.0.1:8000/v1}"
       api_key: "${LOCAL_LLM_API_KEY:-EMPTY}"
-      auth_required: false
+      auth_required: ${LOCAL_LLM_AUTH_REQUIRED:-false}
       model: "${LOCAL_LLM_MODEL:-Qwen3.5-4B}"
-      max_tokens: 4096
-      temperature: 0.2
-      timeout: 300
-      max_retries: 1
-      context_cache: false
+      max_tokens: ${LOCAL_LLM_MAX_TOKENS:-4096}
+      temperature: ${LOCAL_LLM_TEMPERATURE:-0.2}
+      timeout: ${LOCAL_LLM_TIMEOUT:-300}
+      max_retries: ${LOCAL_LLM_MAX_RETRIES:-1}
+      context_cache: ${LOCAL_LLM_CONTEXT_CACHE:-false}
       # 本地服务不支持 response_format 时设为 false
       supports_json_mode: ${LOCAL_LLM_JSON_MODE:-true}
-      # 上下文窗口：由 AgentLoop 在每次模型调用前估算，只有窗口不足时才
-      # 压缩/裁剪；旧的静态 history_max_chars 裁剪关闭，避免窗口充足也裁历史。
-      context_window_tokens: 65536
-      history_max_chars: 0
-      tool_result_max_chars: 3000
-      # 服务端特有字段。Qwen3.5 默认先输出 Thinking 过程（实测 32 token 的
-      # 简单回复全是思考、拿不到正文），Agent 规划不需要，默认关掉。
-      # 换用不识别该模板参数的模型时删掉这一段即可。
+      # 上下文窗口：按你加载的模型设置（如 vLLM 的 --max-model-len）。
+      # 由 AgentLoop 在每次模型调用前估算，只有窗口不足时才压缩/裁剪。
+      context_window_tokens: ${LOCAL_LLM_CONTEXT_WINDOW:-65536}
+      history_max_chars: ${LOCAL_LLM_HISTORY_MAX_CHARS:-0}
+      tool_result_max_chars: ${LOCAL_LLM_TOOL_RESULT_MAX_CHARS:-3000}
+      # 服务端特有字段。Qwen3.5 默认先输出 Thinking 过程（简单回复也可能
+      # 全是思考、拿不到正文），默认关闭；换用其他模型可用
+      # LOCAL_LLM_ENABLE_THINKING 或 LOCAL_LLM_EXTRA_BODY(JSON) 覆盖/补充。
       extra_body:
         chat_template_kwargs:
-          enable_thinking: false
+          enable_thinking: ${LOCAL_LLM_ENABLE_THINKING:-false}
 
     # 兼容旧名字（历史配置里只有 local_qwen）；行为与 local_llm 相同。
     local_qwen:
       type: openai_compat
       base_url: "${LOCAL_QWEN_BASE_URL:-http://127.0.0.1:8000/v1}"
       api_key: "${LOCAL_QWEN_API_KEY:-EMPTY}"
-      auth_required: false
+      auth_required: ${LOCAL_QWEN_AUTH_REQUIRED:-false}
       model: "${LOCAL_QWEN_MODEL:-Qwen3.5-4B}"
-      max_tokens: 4096
-      temperature: 0.2
-      timeout: 300
-      max_retries: 1
-      context_cache: false
+      max_tokens: ${LOCAL_QWEN_MAX_TOKENS:-4096}
+      temperature: ${LOCAL_QWEN_TEMPERATURE:-0.2}
+      timeout: ${LOCAL_QWEN_TIMEOUT:-300}
+      max_retries: ${LOCAL_QWEN_MAX_RETRIES:-1}
+      context_cache: ${LOCAL_QWEN_CONTEXT_CACHE:-false}
       supports_json_mode: ${LOCAL_QWEN_JSON_MODE:-true}
-      context_window_tokens: 65536
-      history_max_chars: 0
-      tool_result_max_chars: 3000
+      context_window_tokens: ${LOCAL_QWEN_CONTEXT_WINDOW:-65536}
+      history_max_chars: ${LOCAL_QWEN_HISTORY_MAX_CHARS:-0}
+      tool_result_max_chars: ${LOCAL_QWEN_TOOL_RESULT_MAX_CHARS:-3000}
       extra_body:
         chat_template_kwargs:
-          enable_thinking: false
+          enable_thinking: ${LOCAL_QWEN_ENABLE_THINKING:-false}
 
 
 # 视觉栈（方案 D：embedding 常开 + VLM 按需 + SAM3 + 人）

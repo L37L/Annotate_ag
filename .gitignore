@@ -2,6 +2,7 @@
 .env
 .env.local
 .env.*.local
+configs/local.yaml
 
 # Python
 __pycache__/
@@ -20,6 +21,7 @@ data/
 # 文档：只有 docs/spec 纳入版本管理；docs/ops 等本地文档不提交
 docs/*
 *.md
+!README.md
 !backend/annotate_ag/agent/prompts/*.md
 # 数据集与下载产物
 dataset/
@@ -43,6 +45,7 @@ htmlcov/
 .venv/
 venv/
 .venv-mem0/
+.venv-worker/
 problem.md
 
 # 编辑器/系统文件

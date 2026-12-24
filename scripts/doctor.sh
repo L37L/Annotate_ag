@@ -14,15 +14,42 @@ cd "$ROOT"
 
 # 与后端 config.py 一致：加载项目根目录的 .env（已 export 的变量优先）。
 # 这样 doctor 检查到的 DEEPSEEK_API_KEY 与实际服务使用的是同一个值。
-if [ -f "$ROOT/.env" ]; then
-    set -a
-    # shellcheck disable=SC1091
-    . "$ROOT/.env"
-    set +a
-fi
+# shellcheck source=scripts/load_env.sh
+. "$ROOT/scripts/load_env.sh"
+load_env_file "$ROOT/.env"
 
-WORKER_PY="${WORKER_PY:-/home/ddc/miniconda3/envs/drop/bin/python}"
-API_PY="${API_PY:-/home/ddc/miniconda3/envs/annotate_ag/bin/python}"
+if [ -z "${WORKER_PY:-}" ]; then
+  for cand in \
+    "$ROOT/.venv-worker/bin/python" \
+    "/home/ddc/miniconda3/envs/drop/bin/python" \
+    "$HOME/miniconda3/envs/drop/bin/python" \
+    "$HOME/anaconda3/envs/drop/bin/python" \
+    "/opt/conda/envs/drop/bin/python"; do
+    if [ -x "$cand" ]; then WORKER_PY="$cand"; break; fi
+  done
+fi
+if [ -z "${API_PY:-}" ]; then
+  for cand in \
+    "$ROOT/.venv-mem0/bin/python" \
+    "$ROOT/.venv/bin/python" \
+    "/home/ddc/miniconda3/envs/annotate_ag/bin/python" \
+    "$HOME/miniconda3/envs/annotate_ag/bin/python" \
+    "$HOME/anaconda3/envs/annotate_ag/bin/python" \
+    "/opt/conda/envs/annotate_ag/bin/python"; do
+    if [ -x "$cand" ]; then API_PY="$cand"; break; fi
+  done
+fi
+WORKER_PY="${WORKER_PY:-}"
+API_PY="${API_PY:-}"
+
+if [ -z "$WORKER_PY" ] || [ ! -x "$WORKER_PY" ]; then
+  echo "Annotate_ag 环境自检"
+  echo "项目根目录: $ROOT"
+  echo "  ❌ 找不到 Worker Python 解释器：${WORKER_PY:-未设置}"
+  echo "     → 运行 python3 scripts/quickstart.py --worker-python /path/to/python"
+  echo "     → 或确认 .venv-worker / conda drop 环境存在"
+  exit 1
+fi
 FULL=0
 [ "${1:-}" = "--full" ] && FULL=1
 
@@ -55,16 +82,13 @@ echo "项目根目录: $ROOT"
 
 # ─────────────────────────────────────────────────────────────
 hdr "1. 解释器"
-if [ -x "$WORKER_PY" ]; then
-    echo "  ✅ worker 解释器: $WORKER_PY ($("$WORKER_PY" -V 2>&1))"
-else
-    echo "  ❌ worker 解释器不存在: $WORKER_PY（应指向 conda 环境 drop）"
-fi
-if [ -x "$API_PY" ]; then
+echo "  ✅ worker 解释器: $WORKER_PY ($("$WORKER_PY" -V 2>&1))"
+if [ -n "$API_PY" ] && [ -x "$API_PY" ]; then
     echo "  ✅ API 解释器: $API_PY ($("$API_PY" -V 2>&1))"
 else
-    echo "  ⚠️  API 解释器不存在: $API_PY"
-    echo "      → 运行 ./scripts/setup_api_env.sh 创建（需你自己执行）"
+    echo "  ⚠️  API 解释器不存在: ${API_PY:-未设置}"
+    echo "      → 创建 .venv 后运行 pip install -e \".[dev]\"，或用"
+    echo "        python3 scripts/quickstart.py --api-python /path/to/python 指定"
 fi
 
 # ─────────────────────────────────────────────────────────────
@@ -149,7 +173,7 @@ PYEOF
 
 # ─────────────────────────────────────────────────────────────
 hdr "5. API 侧依赖与模块导入"
-if [ -x "$API_PY" ]; then
+if [ -n "$API_PY" ] && [ -x "$API_PY" ]; then
     "$API_PY" - <<'PYEOF' 2>&1 | tail -10 | sed 's/^/  /'
 import sys
 sys.path.insert(0, "backend")
@@ -192,7 +216,7 @@ if [ -d tests ]; then
     # 单测只需要 numpy/PIL/opencv/PyYAML，drop 环境都具备，
     # 因此 API 环境还没建时也能跑——不必为了验证逻辑先建一个环境。
     TEST_PY="$API_PY"
-    [ -x "$TEST_PY" ] || TEST_PY="$WORKER_PY"
+    [ -n "$TEST_PY" ] && [ -x "$TEST_PY" ] || TEST_PY="$WORKER_PY"
     echo "  用 $TEST_PY"
     "$TEST_PY" -m pytest tests -q --no-header 2>&1 | tail -15 | sed 's/^/  /'
 else
@@ -212,7 +236,7 @@ echo "  （huggingface.co 在本机不可达，属预期；代码已固定走 hf
 # ─────────────────────────────────────────────────────────────
 hdr "10. LLM Provider（按 LLM_PROVIDER，DeepSeek 或本地服务）"
 LLM_PY="$API_PY"
-[ -x "$LLM_PY" ] || LLM_PY="$WORKER_PY"
+[ -n "$LLM_PY" ] && [ -x "$LLM_PY" ] || LLM_PY="$WORKER_PY"
 "$LLM_PY" - <<'PY' 2>&1 | sed 's/^/  /'
 import sys
 sys.path[:0] = ["backend"]
@@ -230,7 +254,7 @@ try:
     print(("✅" if configured and auth_ok else "❌")
           + f" 配置完整（configured={configured}, auth_ok={auth_ok}）")
     if not (configured and auth_ok):
-        print("   → 云端：在 .env 填 API key；本地：llm.yaml 设 auth_required: false")
+        print("   → 云端：在 .env 填 DEEPSEEK_API_KEY；本地：设 LOCAL_LLM_AUTH_REQUIRED=false")
     probe = p.probe(timeout=3.0) if hasattr(p, "probe") else {}
     if probe:
         mark = "✅" if probe.get("reachable") else "⚠️"

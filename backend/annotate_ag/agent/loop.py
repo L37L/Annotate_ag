@@ -77,8 +77,9 @@ _AUTO_MODE_CONTEXT = """
   随即调用工具执行。
 - 建任务或提交训练后，系统会自动等待后台完成并在完成后发来系统通知；**不要**自己反复轮询
   `get_task_status` / `get_training_status`。
-- 收到标注任务完成通知后，检查结果并调用 `export_dataset` 生成导出确认卡片。导出属于外部边界，
-  仍会挂起等待用户点击确认；在用户确认前不得声称已经导出，也不要重复生成导出卡片。
+- 收到标注任务完成通知后，先检查状态与结果：任务成功完成（或部分失败但已有可用结果且符合需求）
+  时调用 `export_dataset` 生成导出确认卡片；任务失败/取消时不要导出旧标注，先如实汇报。
+  导出属于外部边界，仍会挂起等待用户点击确认；在用户确认前不得声称已经导出，也不要重复生成导出卡片。
 - 若用户要求「微调模型后重新标注」：先检查训练条件并调用 `start_training`；收到**训练完成**
   通知后先用 `get_training_status`/`get_model_state` 检查各类别闸门与当前模型绑定（需要切换时
   可调用 `select_model`，系统会自动批准），再按用户要求的范围为重新标注调用
@@ -833,6 +834,25 @@ class AgentLoop:
                         })
                         continue
                     elif auto_action in AUTO_APPROVE_ACTIONS:
+                        if cancel.is_set():
+                            stopped = {
+                                "ok": False,
+                                "cancelled": True,
+                                "error": "用户已停止本次操作，内部动作未执行",
+                            }
+                            repo.append_message(
+                                self.session_id, "tool",
+                                content=json.dumps(stopped, ensure_ascii=False),
+                                tool_call_id=tc.id, name=tc.name,
+                            )
+                            messages.append({
+                                "role": "tool", "tool_call_id": tc.id,
+                                "content": json.dumps(stopped, ensure_ascii=False),
+                            })
+                            self._emit("tool_result", {
+                                "tool": tc.name, "ok": False, "cancelled": True,
+                            })
+                            continue
                         card = result
                         try:
                             resolved = self._execute_pending(
@@ -875,6 +895,18 @@ class AgentLoop:
                         })
                         wait = self._auto_wait_from_result(auto_action, resolved)
                         if wait is not None:
+                            if cancel.is_set():
+                                # 执行期间用户点了停止：后台任务已创建，但不进入
+                                # 自动等待/续跑，避免停止请求被 clear_cancel 吞掉。
+                                label = (
+                                    "训练任务" if wait.get("kind") == "training"
+                                    else "后台任务"
+                                )
+                                round_notices.append(
+                                    f"自动模式已停止：{label}已启动并继续在后台运行，"
+                                    "可在进度中查看或单独取消。"
+                                )
+                                break
                             auto_wait_payload = wait
                             auto_wait_state = (
                                 "waiting_training" if wait.get("kind") == "training"

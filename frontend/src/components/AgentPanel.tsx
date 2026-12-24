@@ -692,7 +692,7 @@ function AgentPanel({
 
   const send = async (textArg?: string) => {
     const text = (textArg ?? input).trim()
-    if (!text || !session || busy) return
+    if (!text || !session || busy || autoActive) return
     const previousPending = pending
     // 用户用文字回复时，旧选项卡就作废了；立刻收起，直到 Agent 给出新的问题
     markAnswered(previousPending)
@@ -1113,7 +1113,7 @@ function AgentPanel({
               mediaType={mediaType}
               task={taskInfo}
               summary={taskSummary}
-              busy={busy}
+              busy={busy || autoActive}
               collapsed={taskCollapsed}
               onToggle={() => setTaskCollapsed((v) => !v)}
               onDismiss={dismissTask}

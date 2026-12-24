@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import logging
 from abc import ABC, abstractmethod
@@ -44,6 +45,17 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in ("1", "true", "yes", "on")
     return bool(value)
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """递归合并两个 dict；override 优先（用于环境变量补充 extra_body）。"""
+    out = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
 
 
 def _message_chars(message: dict[str, Any]) -> int:
@@ -261,7 +273,7 @@ class OpenAICompatProvider(LLMProvider):
         self.temperature = float(cfg.get("temperature", 0.2))
         self.timeout = float(cfg.get("timeout", 120))
         self.max_retries = int(cfg.get("max_retries", 2))
-        self.context_cache = bool(cfg.get("context_cache", False))
+        self.context_cache = _as_bool(cfg.get("context_cache"), default=False)
         self._client = None
 
         self.auth_required = _as_bool(cfg.get("auth_required"), default=True)
@@ -280,7 +292,35 @@ class OpenAICompatProvider(LLMProvider):
                 raise LLMError(
                     f"provider {name} 的 extra_body 不是合法 JSON：{exc}"
                 ) from exc
-        self.extra_body = extra if isinstance(extra, dict) else {}
+        if not isinstance(extra, dict):
+            extra = {}
+        # 通用覆盖：provider 名为 local_llm 时可用 LOCAL_LLM_EXTRA_BODY 传 JSON，
+        # 用来适配不同模型的模板参数（如 Qwen 的 enable_thinking、其他服务的开关）。
+        env_key = f"{name.upper().replace('-', '_')}_EXTRA_BODY"
+        raw_env_extra = os.environ.get(env_key, "").strip()
+        if raw_env_extra:
+            try:
+                env_extra = json.loads(raw_env_extra)
+            except json.JSONDecodeError as exc:
+                raise LLMError(
+                    f"环境变量 {env_key} 不是合法 JSON：{exc}"
+                ) from exc
+            if isinstance(env_extra, dict):
+                extra = _deep_merge(extra, env_extra)
+        # YAML 里 ${LOCAL_LLM_ENABLE_THINKING:-false} 展开后是字符串 "false"；
+        # 聊天模板按真值判断，必须转成布尔值，否则字符串 "false" 仍是真。
+        chat_kwargs = extra.get("chat_template_kwargs")
+        if (
+            isinstance(chat_kwargs, dict)
+            and "enable_thinking" in chat_kwargs
+            and not isinstance(chat_kwargs["enable_thinking"], bool)
+        ):
+            chat_kwargs = dict(chat_kwargs)
+            chat_kwargs["enable_thinking"] = _as_bool(
+                chat_kwargs["enable_thinking"], default=False,
+            )
+            extra = {**extra, "chat_template_kwargs": chat_kwargs}
+        self.extra_body = extra
         # 0 = 不限制（DeepSeek 等大上下文模型保持原行为）；本地小上下文模型
         # 在 llm.yaml 里设值，超出时只保留最近几轮。
         self.history_max_chars = int(cfg.get("history_max_chars", 0) or 0)

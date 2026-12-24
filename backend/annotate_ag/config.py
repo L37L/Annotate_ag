@@ -29,12 +29,30 @@ class ConfigError(RuntimeError):
 
 
 def _expand_env(value: Any) -> Any:
-    """递归展开字符串里的 ${ENV} 占位符。未设置的变量展开为空串。"""
+    """递归展开字符串里的 ${ENV} 占位符。未设置或为空的变量使用默认值（无默认则空串）。
+
+    整段值只有一个占位符（如 ``${VISION_ENABLED:-true}``）且展开结果是
+    ``true``/``false`` 时转成 bool：YAML 里 ``vision.enabled`` 等开关会被
+    直接 ``bool(cfg.get(...))`` 消费，字符串 ``"false"`` 在 Python 里是真值。
+    """
     if isinstance(value, str):
         def repl(m: re.Match[str]) -> str:
             var, default = m.group(1), m.group(2)
-            return os.environ.get(var, default if default is not None else "")
+            raw_value = os.environ.get(var)
+            # 与 shell 的 ${VAR:-default} 一致：未设置或空串都使用默认值。
+            if raw_value is None or raw_value == "":
+                return default if default is not None else ""
+            return raw_value
 
+        full = _ENV_PATTERN.fullmatch(value)
+        if full is not None:
+            expanded = repl(full)
+            lowered = expanded.strip().lower()
+            if lowered == "true":
+                return True
+            if lowered == "false":
+                return False
+            return expanded
         return _ENV_PATTERN.sub(repl, value)
     if isinstance(value, dict):
         return {k: _expand_env(v) for k, v in value.items()}
@@ -284,7 +302,9 @@ def get_config() -> Config:
     # shell 中已有的环境变量优先于 .env，便于临时覆盖。
     load_dotenv(root / ".env")
     raw: dict[str, Any] = {}
-    for name in ("default.yaml", "models.yaml", "llm.yaml"):
+    # local.yaml 是可选的“本机覆盖”（由 scripts/quickstart.py 生成，不进 Git），
+    # 放在最后加载，优先级高于 default/models/llm，适合写本机路径与临时覆盖。
+    for name in ("default.yaml", "models.yaml", "llm.yaml", "local.yaml"):
         f = root / "configs" / name
         if f.exists():
             raw = _merge(raw, _load_yaml(f))

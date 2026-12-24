@@ -144,9 +144,9 @@ Agent 面板在模型服务不可用或会话尚未建立时每 4 秒自动重�
 
 - 入口与权限：Agent 面板标题提供「手动 / 自动」切换，`PUT /api/agent/sessions/{id}/mode` 持久化到 `agent_session.mode`（默认 `manual`，新会话默认手动）；`auto_running/waiting_task/waiting_training/auto_resume` 期间禁止切换/发新消息。服务端策略 `AUTO_APPROVE_ACTIONS` 自动批准项目内部动作（`create_task` 含图片/视频/对比、`delete_annotations`、`delete_tracks`、`start_training`、`select_model`、`rollback_model`、`set_model_automation`）；`EXTERNAL_CONFIRM_ACTIONS`（`export_dataset` 写盘）与未知动作仍生成确认卡片；自动模式调用 `ask_human` 会被拒绝并提示模型自行采用合理默认值，不挂起。
 - 计划与执行：模型先在回复文字中说明计划，再调用 `create_task`；系统自动执行内部动作，把真实执行结果写入 tool 消息并追加系统回执（类别/范围/结果摘要，`role=system`、`name=auto`），发送 `agent_auto_approved` SSE 事件。创建任务/提交训练后会话进入 `waiting_task/waiting_training` 并记录 `auto_wait_json`，不在 LLM/HTTP 线程长时间等待。
-- 后台续跑与导出确认：`services/agent_auto.py` daemon 线程按 `agent.auto_poll_seconds`（默认 2s）检查等待会话，用 `media.task_status/summarize_task` 或 `model_training.get_run` 等任务/训练到达终态后，通过会话锁调用 `AgentLoop.continue_auto` 写入系统完成通知并继续自动流程；任务完成后模型检查结果并调用 `export_dataset` 生成导出确认卡片，**导出确认卡片仍由用户点击确认后才写盘**。用户点击导出确认后现有 `confirm` 流程继续并汇报最终结果；自动模式不自动点击导出卡片。
+- 后台续跑与导出确认：`services/agent_auto.py` daemon 线程按 `agent.auto_poll_seconds`（默认 2s）检查等待会话，用 `media.task_status/summarize_task` 或 `model_training.get_run` 等任务/训练到达终态后，通过会话锁调用 `AgentLoop.continue_auto` 写入系统完成通知并继续自动流程；任务成功完成后模型检查结果并调用 `export_dataset` 生成导出确认卡片（失败/取消时通知明确不导出旧标注、先如实汇报；训练通知摘要读取 `classes_json/metrics_json`，瞬时读取异常下轮重试），**导出确认卡片仍由用户点击确认后才写盘**。用户点击导出确认后现有 `confirm` 流程继续并汇报最终结果；自动模式不自动点击导出卡片。执行期间点停止不进入自动等待/续跑。
 - 微调后重新标注：自动模式下 `start_training` 自动执行并进入 `waiting_training`；训练完成通知要求模型先查闸门/当前绑定（必要时自动 `select_model`），再按用户指令 probe + `create_task` 创建重新标注任务，重新标注任务完成后再生成导出确认卡片，不直接导出旧标注；若用户只要求训练则只汇报训练结果。
-- 前端与恢复：自动模式后台执行/等待期间 AgentPanel 轮询会话（每 2s），显示自动状态条（等待任务进度/训练/恢复）与「停止自动流程」按钮，输入框禁用；恢复/刷新后从 `session.mode/state/task_id` 恢复状态与任务进度。等待态停止调用 `/cancel` 清等待并写系统通知，后台 worker 任务继续运行（可在任务卡单独取消）。API 启动时 `auto_running` 会话转入 `auto_resume`，提示模型先核对任务/标注/导出历史避免重复执行，连续恢复中断超过 2 次则停下提示；手动模式原有确认卡片/幂等/取消/SSE 行为不变。
+- 前端与恢复：自动模式后台执行/等待期间 AgentPanel 轮询会话（每 2s），显示自动状态条（等待任务进度/训练/恢复）与「停止自动流程」按钮，输入框禁用、任务卡操作禁用（需先停止自动流程）；恢复/刷新后从 `session.mode/state/task_id` 恢复状态与任务进度。等待态停止调用 `/cancel` 清等待、清取消信号并写系统通知，后台 worker 任务继续运行（可在任务卡单独取消）。API 启动时 `auto_running` 会话转入 `auto_resume`，提示模型先核对任务/标注/导出历史避免重复执行，连续恢复中断超过 2 次则停下提示；手动模式原有确认卡片/幂等/取消/SSE 行为不变。
 
 导出：`export_dataset` 只生成导出确认卡片（与导出页相同的参数、共享预览与导出实现），确认前不写盘；
 卡片上可编辑格式、划分比例、种子、图片处理、筛选、类别名覆盖和输出目录名，并实时刷新预览；
@@ -485,13 +485,15 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 | `test_reliability.py` | 确认幂等键重放、stale running 回收（超时后可重新占坑、未过期仍 409）、pending 原子认领、job 最大尝试次数与手动重试归零、中断的 tool_call 自动补结果且不误伤等待确认的卡片 |
 | `test_session_summary.py` | `list_messages` 返回最近 N 条、摘要按 user 边界切窗、合并旧摘要、失败/空回复保留旧摘要、阈值与限频、同会话并发去重、摘要注入顺序、截止点后 tool_call 成对保留 |
 | `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、v3 会话补摘要字段与 v12 `mode/auto_wait_json` 默认值、v9 训练任务补 `progress_json`、拒绝更高版本库 |
-| `test_llm_provider.py` | 本地 provider 无 key 可用、云端强制 key、JSON 模式开关、tool_choice、extra_body、dict 工具参数、缓存用量解析、探测缓存、Mem0 跟随主 provider |
+| `test_llm_provider.py` | 本地 provider 无 key 可用、云端强制 key、JSON 模式开关、tool_choice、extra_body、`<PROVIDER>_EXTRA_BODY` 环境合并、YAML 布尔占位符展开、dict 工具参数、缓存用量解析、探测缓存、Mem0 跟随主 provider |
 
 ### 3.2 冒烟与端到端
 
 | 脚本 | 验证内容 | 依赖 |
 |---|---|---|
 | `scripts/doctor.sh` | 环境、配置、GPU 映射、依赖 | 无 |
+| `scripts/quickstart.py` | 首次配置：生成/更新最小 `.env`、自动探测 API/Worker/Vision Python 解释器并写 `API_PY`/`WORKER_PY`/`VISION_PY`、生成 `configs/local.yaml`（data_root / allowed_roots / SAM3 路径 / 缓存 / 模型注册表）；支持 `--provider deepseek|local`、`--api-key`、`--local-url/--local-model/--local-context-window/--local-max-tokens/--local-thinking/--local-extra-body`、`--dry-run`、`--check` | 无 |
+| `scripts/load_env.sh` | 启动/自检脚本共用的 `.env` 读取函数 `load_env_file`；支持 `KEY=VALUE`/`export`/注释/单双引号，已存在的 shell 变量优先（与 `config.load_dotenv` 一致） | 无 |
 | `scripts/debug_walkthrough.py` | 全系统 debug 入口：自动启动/复用 API+worker，建项目→限量索引→建任务→worker 真实 SAM3 标注→读回标注/复核→YOLO 导出；支持 `--mode all/client/up/down`、`--until`、`--pdb`；`--isolated` 用 /tmp 独立 data_root + 18010/19101 端口，不影响现有服务和真实 DB | API + GPU worker |
 | `scripts/smoke_agent.py` | 编排循环（假 provider） | 无 |
 | `scripts/smoke_tools.py` | 工具层、探测、复核、删除确认 | worker |
@@ -529,7 +531,7 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q`（drop 环境同；当前用 `PYTHONPATH=backend /home/ddc/miniconda3/envs/drop/bin/python -m pytest -q` 在仓库根目录运行） | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/多类别计划/分层抽样/耗时聚合/多来源索引/VOC GT/标注读取拆分/SSE 流式/图像资产加速/Agent 导出卡片/卡片探测拼图隔离/Agent 自动模式/视频一视频一项目/播放状态与代理/视频项目与 SAM3 视频适配器/单视频导出/视频 Agent 全流程/视频逐帧编辑 | **464 通过 / 0 失败**（2026-12-22；drop 环境，含 Agent 自动模式 7 项与视频自动续跑 1 项；`test_migration` 补 v12 列检查） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q`（drop 环境同；当前用 `PYTHONPATH=backend /home/ddc/miniconda3/envs/drop/bin/python -m pytest -q` 在仓库根目录运行） | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/多类别计划/分层抽样/耗时聚合/多来源索引/VOC GT/标注读取拆分/SSE 流式/图像资产加速/Agent 导出卡片/卡片探测拼图隔离/Agent 自动模式/视频一视频一项目/播放状态与代理/视频项目与 SAM3 视频适配器/单视频导出/视频 Agent 全流程/视频逐帧编辑 | **464 通过 / 0 失败**（2026-12-23 复跑；drop 环境，含 Agent 自动模式 7 项与视频自动续跑 1 项；`test_migration` 补 v12 列检查） |
 | 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-12-02） |
 | 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 38/38（2026-12-03，需离线模型缓存） |
 | 工具 | `python scripts/smoke_tools.py` | 32 工具（当前）、探测、复核、删除、对比工具定义 | 42/42（2026-11-24 历史记录；2026-12-17 工具 schema 断言 32 个通过 `test_vlm_review.py`） |
@@ -842,7 +844,11 @@ Agent 路径工具增加项目级根目录守卫（`root_dir` + 已登记来源�
 `tsc --noEmit` 与 `npm run build` 通过。真实 GPU 视频 predictor delta 加载与完整训练 runner 尚未在
 本次自动化中执行（专项测试使用假 trainer/gate/detector 与真实 safetensors 参数切换）。
 
-Agent 自动模式（2026-12-22）：新增 `tests/test_agent_auto_mode.py` 7 项与 `tests/test_video_backend.py::test_video_auto_mode_resumes_waiting_task_to_export_card`；覆盖会话模式 API/持久化、手动回归、自动建任务→waiting_task→runner 续跑→导出确认卡片、确认前不写盘与确认后导出、ask_human 拒绝、内部动作白名单与导出永不自动、训练 training wait 续跑、等待取消/启动恢复与重试上限、视频任务续跑；后端全量 pytest `464 passed`，前端 `tsc --noEmit` 与 `npm run build` 通过（`npm run build` 结果见本轮验证记录）。未启动真实 GPU 手工走浏览器自动模式端到端。
+Agent 自动模式（2026-12-22）：新增 `tests/test_agent_auto_mode.py` 7 项与 `tests/test_video_backend.py::test_video_auto_mode_resumes_waiting_task_to_export_card`；覆盖会话模式 API/持久化、手动回归、自动建任务→waiting_task→runner 续跑→导出确认卡片、确认前不写盘与确认后导出、ask_human 拒绝、内部动作白名单与导出永不自动、训练 training wait 续跑、等待取消/启动恢复与重试上限、视频任务续跑；后端全量 pytest `464 passed`（2026-12-23 复跑含修复：训练通知读取 `classes_json/metrics_json`、失败/取消不导出提示、执行中停止不进入自动等待；顺手清理 `api/agent` 等待取消后的取消信号），前端 `tsc --noEmit` 与 `npx vite build` 通过。未启动真实 GPU 手工走浏览器自动模式端到端。当前全仓 `ruff check backend worker tests` 仍有 36 项未使用变量/导入告警（不在本次自动模式改动文件内，本轮未处理）。
+
+配置简化与本地模型适配（2026-12-24）：新增 `scripts/quickstart.py` 自动生成/更新最小 `.env`、探测 `API_PY`/`WORKER_PY`/`VISION_PY` 并生成 `configs/local.yaml`（`data_root`/`allowed_roots`/SAM3 路径/缓存/模型注册表；优先级高于 default/models/llm，已加入 `.gitignore`；仅当 `default.yaml` 的 `paths.project_root` 与当前仓库一致时复用旧绝对路径）；`start_api.sh`/`start_worker.sh`/`start_vision.sh`/`start_all.sh`/`doctor.sh` 支持 `.venv`、`.venv-mem0`、`.venv-worker` 与常见 conda 路径自动探测，并统一通过新增的 `scripts/load_env.sh` 读取 `.env`（支持引号/注释/`export`，与 `config.load_dotenv` 一致地保留 shell 已导出变量优先；此前直接 `source .env` 会覆盖 shell 变量）；`start_worker.sh` 不再提前写死 `HF_HOME`/`TORCH_HOME`，改由 `apply_runtime_env()` 从配置（含 `local.yaml`）设置；`configs/llm.yaml` 的 `local_llm`/`local_qwen` 增加 `LOCAL_LLM_*/LOCAL_QWEN_*` 环境参数（base_url/model/上下文窗口/max_tokens/JSON 模式/thinking/auth/温度/超时/重试），`OpenAICompatProvider` 支持 `<PROVIDER>_EXTRA_BODY` JSON 递归合并覆盖 `extra_body`，并把 `chat_template_kwargs.enable_thinking` 的字符串布尔值归一化为布尔；`config.py::_expand_env` 对整段 `${VAR:-true|false}` 占位符展开为 bool，修复 `VISION_ENABLED=false` 被 `bool("false")` 当作启用的旧问题；`.env.example` 精简为最小 LLM 配置模板，README 重写为简介 / 快速开始 / 使用 / 更换模型。`tests/test_llm_provider.py` 增加环境变量 `extra_body` 合并与布尔占位符展开断言。
+
+脚本目录清理（2026-12-24）：删除被 `quickstart.py`/`doctor.sh` 取代或只适用于作者本机的一次性脚本（`setup_api_env.sh`、`setup_worker_env.sh`、`diagnose_env.sh`、`diagnose_drop_env.sh`、`health.sh`、`diagnose_sam3_dtype.py`、`eval_cityscapes_metrics.py`、`quickstart.sh` 包装脚本）及 `__pycache__`；`install_mem0_env.sh`、`run_tests.sh`、`smoke_sam3.sh`、`user_services.sh` 改用 `scripts/load_env.sh` 并按 `.venv`/`.venv-mem0`/`.venv-worker`/conda 自动探测解释器；`smoke_sam3.sh` 不再内置作者本机图片路径，改为 `<图片> [提示词]` 参数或 `IMG` 环境变量；`pyproject.toml` 的记忆依赖说明同步更新。保留 benchmark、评测与模型记忆实验脚本。验证：`bash -n` 全部 shell 脚本、`py_compile`、`quickstart.py --dry-run` 与临时目录写入、`smoke_sam3.sh` 参数校验通过；`./scripts/doctor.sh` 通过（全量离线 pytest **466 passed**，2026-12-24）。
 
 视频帧级编辑（单工作台整合，2026-12-21）：独立 `VideoReviewPage` 与前端/后端 review-queue
 链路已移除，旧视频 `/review` 路由重定向回工作台；帧编辑模式、轨道确认、类别管理、dirty 守卫与

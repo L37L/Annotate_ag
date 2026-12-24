@@ -1,25 +1,57 @@
 #!/usr/bin/env bash
-# 跑单元测试（不需要 GPU，几秒完成）。
+# 跑全量离线单元测试（不需要 GPU）。
 #
-# 覆盖：RLE 编解码、数据集划分、导出格式、路径沙箱。
-# 这些都是「不依赖模型」的部分，能在没有 GPU 的情况下验证大部分逻辑。
-#
-# 测试只用到 numpy / Pillow / opencv / PyYAML / pytest，drop 环境同样具备，
-# 所以 API 环境还没建时自动回退到 worker 环境——不必为了跑测试先建一个环境。
+# 优先使用 API 环境（.venv-mem0 / .venv / conda annotate_ag），
+# 没有时回退到 Worker 环境（.venv-worker / conda drop）。
+# 与启动脚本共用 .env 读取规则，可通过 .env 的 API_PY / WORKER_PY 指定。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-API_PY="${API_PY:-/home/ddc/miniconda3/envs/annotate_ag/bin/python}"
-WORKER_PY="${WORKER_PY:-/home/ddc/miniconda3/envs/drop/bin/python}"
+# shellcheck source=scripts/load_env.sh
+. "$ROOT/scripts/load_env.sh"
+load_env_file "$ROOT/.env"
 
-if [ -x "$API_PY" ]; then
-    PY="$API_PY"
-elif [ -x "$WORKER_PY" ]; then
-    PY="$WORKER_PY"
-    echo "提示：API 环境尚未创建，用 worker 环境（drop）跑测试"
-else
-    echo "找不到可用解释器：$API_PY / $WORKER_PY"
+pick_python() {
+    local cand
+    for cand in "$@"; do
+        if [ -n "$cand" ] && [ -x "$cand" ] \
+            && "$cand" -c "import pytest" >/dev/null 2>&1; then
+            echo "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+API_CANDIDATES=(
+    "${API_PY:-}"
+    "$ROOT/.venv-mem0/bin/python"
+    "$ROOT/.venv/bin/python"
+    "/home/ddc/miniconda3/envs/annotate_ag/bin/python"
+    "$HOME/miniconda3/envs/annotate_ag/bin/python"
+    "$HOME/anaconda3/envs/annotate_ag/bin/python"
+    "/opt/conda/envs/annotate_ag/bin/python"
+)
+WORKER_CANDIDATES=(
+    "${WORKER_PY:-}"
+    "$ROOT/.venv-worker/bin/python"
+    "/home/ddc/miniconda3/envs/drop/bin/python"
+    "$HOME/miniconda3/envs/drop/bin/python"
+    "$HOME/anaconda3/envs/drop/bin/python"
+    "/opt/conda/envs/drop/bin/python"
+)
+
+PY="$(pick_python "${API_CANDIDATES[@]}" || true)"
+if [ -z "$PY" ]; then
+    PY="$(pick_python "${WORKER_CANDIDATES[@]}" || true)"
+    if [ -n "$PY" ]; then
+        echo "提示：API 环境不可用，使用 Worker 环境跑测试：$PY"
+    fi
+fi
+if [ -z "$PY" ]; then
+    echo "找不到可用的测试解释器（需要 pytest）。"
+    echo "  请先运行 python3 scripts/quickstart.py 配置环境，或在 .env 设置 API_PY。"
     exit 1
 fi
 

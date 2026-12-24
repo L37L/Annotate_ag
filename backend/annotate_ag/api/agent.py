@@ -23,6 +23,7 @@ from ..agent.loop import (
     AgentLoop,
     ConfirmConflict,
     acquire_session_guard,
+    clear_cancel,
     request_cancel,
     session_guard,
 )
@@ -255,6 +256,7 @@ def cancel_session(session_id: str) -> dict:
                 )
                 repo.update_session(session_id, state="active",
                                     pending=None, auto_wait=None)
+                clear_cancel(session_id)
         finally:
             lease.release()
     return {"ok": True, "message": "已请求停止；当前步骤结束后生效"}

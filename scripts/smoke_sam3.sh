@@ -1,23 +1,49 @@
 #!/usr/bin/env bash
 # SAM3 冒烟测试：验证模型能否加载并真正产出分割结果。
 #
-# 这是整个系统的地基验证——如果它不过，后面所有功能都无从谈起。
-# 用 drop conda 环境（含 torch 2.7.1+cu118 与全套 SAM3 依赖）。
-#
 # 用法：
-#   ./scripts/smoke_sam3.sh                          # 默认图与提示词（进程内推理）
-#   ./scripts/smoke_sam3.sh <图片> <提示词>
-#   ./scripts/smoke_sam3.sh <图片> <提示词> --via-worker   # 走 worker 的 HTTP 接口
-#   ./scripts/smoke_sam3.sh <图片> <提示词> --confidence 0.15
+#   ./scripts/smoke_sam3.sh <图片> [提示词]                  # 进程内推理
+#   ./scripts/smoke_sam3.sh <图片> [提示词] --via-worker     # 走 worker HTTP 接口
+#   ./scripts/smoke_sam3.sh <图片> person --confidence 0.15
+#
+# 也可以把图片路径写到环境变量 IMG：
+#   IMG=/path/to/image.jpg ./scripts/smoke_sam3.sh
 #
 # 产物：<out>/overlay.png（肉眼确认框对不对）、result.json、report.txt
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PY=/home/ddc/miniconda3/envs/drop/bin/python
+
+# shellcheck source=scripts/load_env.sh
+. "$ROOT/scripts/load_env.sh"
+load_env_file "$ROOT/.env"
+
+pick_worker_python() {
+    local cand
+    for cand in \
+        "${WORKER_PY:-}" \
+        "$ROOT/.venv-worker/bin/python" \
+        "/home/ddc/miniconda3/envs/drop/bin/python" \
+        "$HOME/miniconda3/envs/drop/bin/python" \
+        "$HOME/anaconda3/envs/drop/bin/python" \
+        "/opt/conda/envs/drop/bin/python"; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            echo "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PY="$(pick_worker_python || true)"
+if [ -z "$PY" ]; then
+    echo "找不到 Worker Python 环境。"
+    echo "  请先运行 python3 scripts/quickstart.py，或在 .env 设置 WORKER_PY。"
+    exit 1
+fi
 
 # 位置参数：第一个是图片，第二个是提示词；其余 --flag 原样透传。
-IMG=""
+IMG_ARG=""
 PROMPT=""
 EXTRA=()
 while [ $# -gt 0 ]; do
@@ -25,7 +51,7 @@ while [ $# -gt 0 ]; do
         -*)
             EXTRA+=("$1"); shift ;;
         *)
-            if [ -z "$IMG" ]; then IMG="$1"
+            if [ -z "$IMG_ARG" ]; then IMG_ARG="$1"
             elif [ -z "$PROMPT" ]; then PROMPT="$1"
             else EXTRA+=("$1")
             fi
@@ -33,15 +59,19 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-IMG="${IMG:-/media/ddc/新加卷/hys/ljf/drop/dataset/LLVIP/visible/test/190001.jpg}"
+IMG="${IMG_ARG:-${IMG:-}}"
+if [ -z "$IMG" ]; then
+    echo "用法：$0 <图片> [提示词] [--via-worker] [其他参数]" >&2
+    echo "例如：$0 /path/to/image.jpg person" >&2
+    exit 2
+fi
+if [ ! -f "$IMG" ]; then
+    echo "图片不存在：$IMG" >&2
+    exit 2
+fi
 PROMPT="${PROMPT:-person}"
 OUT="${OUT:-/tmp/sam3_smoke}"
 WORKER_URL="${WORKER_URL:-http://127.0.0.1:9101}"
-
-# huggingface.co 在本机不通，模型权重也已本地化，这里设上只是保险
-export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
-export HF_HOME="${HF_HOME:-$ROOT/data/.cache/hf}"
-export TORCH_HOME="${TORCH_HOME:-$ROOT/data/.cache/torch}"
 
 VIA_WORKER=0
 for a in "${EXTRA[@]}"; do
@@ -56,7 +86,7 @@ echo "解释器 : $PY"
 if [ "$VIA_WORKER" = "1" ]; then
     echo "模式   : 通过 worker HTTP 接口（$WORKER_URL）"
     echo
-    # 去掉 --via-worker，它只是本脚本的开关，不是 worker.smoke 的参数
+    # 去掉 --via-worker，它只是本脚本的开关，不是 worker_http_smoke 的参数
     ARGS=()
     for a in "${EXTRA[@]}"; do
         [ "$a" = "--via-worker" ] && continue

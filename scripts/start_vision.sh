@@ -8,14 +8,27 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # 加载项目 .env（已 export 的同名变量优先）
-if [ -f "$ROOT/.env" ]; then
-    set -a
-    # shellcheck disable=SC1091
-    . "$ROOT/.env"
-    set +a
-fi
+# shellcheck source=scripts/load_env.sh
+. "$ROOT/scripts/load_env.sh"
+load_env_file "$ROOT/.env"
 
-PY="${VISION_PY:-/home/ddc/miniconda3/envs/drop/bin/python}"
+if [ -z "${VISION_PY:-}" ]; then
+    for cand in \
+        "$ROOT/.venv-worker/bin/python" \
+        "${WORKER_PY:-}" \
+        "/home/ddc/miniconda3/envs/drop/bin/python" \
+        "$HOME/miniconda3/envs/drop/bin/python" \
+        "$HOME/anaconda3/envs/drop/bin/python" \
+        "/opt/conda/envs/drop/bin/python"; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then VISION_PY="$cand"; break; fi
+    done
+fi
+if [ -z "${VISION_PY:-}" ] || [ ! -x "$VISION_PY" ]; then
+    echo "找不到 Vision Python 环境：${VISION_PY:-未设置}"
+    echo "  请用 VISION_PY=/path/to/python 指定，或运行 python3 scripts/quickstart.py"
+    exit 1
+fi
+PY="$VISION_PY"
 HOST="${VISION_HOST:-127.0.0.1}"
 PORT="${VISION_PORT:-9102}"
 

@@ -341,14 +341,19 @@ def test_auto_mode_waiting_training_resumes_after_terminal_state(
     monkeypatch.setattr(
         model_training, "get_run",
         lambda run_id: {"id": 9, "state": "done", "gate_passed": 1,
-                        "model_id": "m-9", "classes": ["船"], "metrics": {}},
+                        "model_id": "m-9", "classes_json": ["船"],
+                        "metrics_json": {"ap50": 0.82}},
     )
     assert agent_auto.step() == 1
     assert provider.calls == 2
     cur = repo.get_session(sid)
     assert cur["state"] == "active"
     messages = repo.list_messages(sid, limit=200)
-    assert any(m["role"] == "system" and "后台训练已结束" in m["content"] for m in messages)
+    notice = next(
+        m for m in messages
+        if m["role"] == "system" and "后台训练已结束" in m["content"]
+    )
+    assert "船" in notice["content"] and "ap50" in notice["content"]
 
 
 def test_mode_api_persists_and_cancel_waiting_session(tmp_project_db, monkeypatch):

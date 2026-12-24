@@ -192,6 +192,26 @@ def test_extra_body_from_json_string_and_object(monkeypatch):
         make_provider(extra_body="{not json}")
 
 
+def test_extra_body_env_override_merges(monkeypatch):
+    monkeypatch.setenv(
+        "TEST_EXTRA_BODY",
+        '{"chat_template_kwargs": {"enable_thinking": "true"}, "top_k": 5}',
+    )
+    provider = make_provider(extra_body={
+        "chat_template_kwargs": {"enable_thinking": False},
+        "keep": 1,
+    })
+    assert provider.extra_body == {
+        "chat_template_kwargs": {"enable_thinking": True},
+        "keep": 1,
+        "top_k": 5,
+    }
+
+    monkeypatch.setenv("TEST_EXTRA_BODY", "{not json")
+    with pytest.raises(LLMError, match="TEST_EXTRA_BODY"):
+        make_provider()
+
+
 # --------------------------------------------------------------------------- #
 # 返回解析
 # --------------------------------------------------------------------------- #
@@ -337,6 +357,19 @@ def test_repo_llm_yaml_local_providers(monkeypatch):
         assert provider.supports_json_mode is True
         assert provider.base_url.endswith("/v1")
         assert provider.model
+
+
+def test_expand_env_boolean_placeholder(monkeypatch):
+    from annotate_ag.config import _expand_env
+
+    var = "ANNOTATE_AG_TEST_BOOL"
+    monkeypatch.delenv(var, raising=False)
+    assert _expand_env({"v": "${ANNOTATE_AG_TEST_BOOL:-false}"})["v"] is False
+    assert _expand_env({"v": "prefix-${ANNOTATE_AG_TEST_BOOL}"})["v"] == "prefix-"
+
+    monkeypatch.setenv(var, "true")
+    assert _expand_env({"v": "${ANNOTATE_AG_TEST_BOOL:-false}"})["v"] is True
+    assert _expand_env({"v": "prefix-${ANNOTATE_AG_TEST_BOOL}"})["v"] == "prefix-true"
 
 
 class _StubConfig:

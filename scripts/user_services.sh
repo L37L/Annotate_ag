@@ -24,16 +24,41 @@ LOG="$ROOT/data/logs"
 mkdir -p "$RUN" "$LOG"
 
 # 与后端一致：加载 .env（已 export 的同名变量优先）
-if [ -f "$ROOT/.env" ]; then
-  set -a
-  # shellcheck disable=SC1091
-  . "$ROOT/.env"
-  set +a
-fi
+# shellcheck source=scripts/load_env.sh
+. "$ROOT/scripts/load_env.sh"
+load_env_file "$ROOT/.env"
 
-API_PY="${API_PY:-$ROOT/.venv-mem0/bin/python}"
-WORKER_PY="${WORKER_PY:-/home/ddc/miniconda3/envs/drop/bin/python}"
-VISION_PY="${VISION_PY:-/home/ddc/miniconda3/envs/drop/bin/python}"
+pick_python() {
+  local cand
+  for cand in "$@"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ -z "${API_PY:-}" ]; then
+  API_PY="$(pick_python \
+    "$ROOT/.venv-mem0/bin/python" \
+    "$ROOT/.venv/bin/python" \
+    "/home/ddc/miniconda3/envs/annotate_ag/bin/python" \
+    "$HOME/miniconda3/envs/annotate_ag/bin/python" \
+    "$HOME/anaconda3/envs/annotate_ag/bin/python" \
+    "/opt/conda/envs/annotate_ag/bin/python" || true)"
+fi
+if [ -z "${WORKER_PY:-}" ]; then
+  WORKER_PY="$(pick_python \
+    "$ROOT/.venv-worker/bin/python" \
+    "/home/ddc/miniconda3/envs/drop/bin/python" \
+    "$HOME/miniconda3/envs/drop/bin/python" \
+    "$HOME/anaconda3/envs/drop/bin/python" \
+    "/opt/conda/envs/drop/bin/python" || true)"
+fi
+if [ -z "${VISION_PY:-}" ]; then
+  VISION_PY="${WORKER_PY:-}"
+fi
 export API_PY WORKER_PY VISION_PY
 export PYTHONPATH="$ROOT/backend${PYTHONPATH:+:$PYTHONPATH}"
 export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:${PATH:-}"
@@ -43,6 +68,13 @@ TUNNEL_HOST="${TUNNEL_HOST:-}"
 TUNNEL_USER="${TUNNEL_USER:-tunnel}"
 TUNNEL_PORT="${TUNNEL_PORT:-22}"
 TUNNEL_KEY="${TUNNEL_KEY:-$HOME/.ssh/annotate_tunnel}"
+
+vision_is_enabled() {
+  case "${VISION_ENABLED:-true}" in
+    1|true|TRUE|True|yes|YES|on|ON) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 port_open() {
   ss -lnt 2>/dev/null | grep -q "127.0.0.1:$1 "
@@ -80,7 +112,7 @@ start_worker() {
 }
 
 start_vision() {
-  if [ "$VISION_ENABLED" != "true" ]; then
+  if ! vision_is_enabled; then
     echo "· Vision 已禁用（VISION_ENABLED=$VISION_ENABLED）"
     return 0
   fi
@@ -101,6 +133,10 @@ start_training_runner() {
   if training_alive; then
     echo "· Training runner 已在运行"
     return 0
+  fi
+  if [ -z "${WORKER_PY:-}" ] || [ ! -x "$WORKER_PY" ]; then
+    echo "· 跳过 Training runner：找不到 Worker Python（运行 python3 scripts/quickstart.py）"
+    return 1
   fi
   echo "· 启动 Training runner（模型记忆阶段 4）"
   nohup "$WORKER_PY" "$ROOT/scripts/model_training_runner.py" --poll 5 \

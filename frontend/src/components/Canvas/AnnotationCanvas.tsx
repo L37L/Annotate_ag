@@ -1056,7 +1056,7 @@ export default function AnnotationCanvas({
         }}
         style={{ cursor }}
       >
-        <Layer listening={false}>
+        <Layer> 
           <Rect
             x={0}
             y={0}

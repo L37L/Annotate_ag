@@ -150,10 +150,14 @@ def _task_notification(task_id: str) -> str:
         logger.debug("校准任务状态失败 task=%s", task_id, exc_info=True)
     task = repo.get_task(task_id)
     if task is None:
-        return json.dumps({
-            "kind": "task", "task_id": task_id, "state": "missing",
-            "note": "任务记录不存在，可能已被删除。",
-        }, ensure_ascii=False)
+        return (
+            "自动模式等待的后台任务记录已不存在，可能已被删除。不要假设任务成功；"
+            "请检查任务列表和当前标注状态后如实汇报：\n"
+            + json.dumps({
+                "kind": "task", "task_id": task_id, "state": "missing",
+                "note": "任务记录不存在，可能已被删除。",
+            }, ensure_ascii=False)
+        )
     progress = repo.task_progress(task_id)
     info: dict[str, Any] = {
         "kind": "task",
@@ -172,9 +176,25 @@ def _task_notification(task_id: str) -> str:
             info["summary"] = summary
     except Exception:  # noqa: BLE001
         logger.debug("生成任务摘要失败 task=%s", task_id, exc_info=True)
+    state = str(info.get("state") or "")
+    if state == "done":
+        instruction = (
+            "自动模式后台任务已结束，请根据以下结果继续自动流程"
+            "（检查标注结果，随后调用 export_dataset 生成导出确认卡片）：\n"
+        )
+    elif state == "partial":
+        instruction = (
+            "自动模式后台任务已结束（部分失败），请先如实汇报成功/失败情况；"
+            "如已有结果仍满足用户需求再调用 export_dataset 生成导出确认卡片，"
+            "否则说明原因并等待用户决定：\n"
+        )
+    else:
+        instruction = (
+            "自动模式后台任务已结束，但任务未成功（失败/取消），请不要继续导出；"
+            "先如实汇报状态和错误原因，并等待用户决定下一步：\n"
+        )
     return (
-        "自动模式后台任务已结束，请根据以下结果继续自动流程"
-        "（检查标注结果，随后调用 export_dataset 生成导出确认卡片）：\n"
+        instruction
         + json.dumps(info, ensure_ascii=False, default=str)[:8000]
     )
 
@@ -184,25 +204,34 @@ def _training_notification(run_id: int) -> str:
 
     run = training_mod.get_run(run_id)
     if not isinstance(run, dict):
-        return json.dumps({
-            "kind": "training", "run_id": run_id, "state": "missing",
-            "note": "训练任务记录不存在。",
-        }, ensure_ascii=False)
+        return (
+            "自动模式等待的训练任务记录已不存在。不要假设训练成功；"
+            "请检查训练状态和当前模型绑定后如实汇报：\n"
+            + json.dumps({
+                "kind": "training", "run_id": run_id, "state": "missing",
+                "note": "训练任务记录不存在。",
+            }, ensure_ascii=False)
+        )
+    config = run.get("config_json")
+    if not isinstance(config, dict):
+        config = {}
+    # get_run 解码后的字段名是 classes_json / metrics_json；兼容测试或旧调用
+    # 直接传入 classes / metrics 的形状。
+    classes = run.get("classes_json") or run.get("classes") or config.get("classes") or []
+    metrics = run.get("metrics_json")
+    if metrics is None:
+        metrics = run.get("metrics")
     info: dict[str, Any] = {
         "kind": "training",
         "run_id": run_id,
         "state": run.get("state"),
         "model_id": run.get("model_id") or "",
         "gate_passed": run.get("gate_passed"),
-        "classes": run.get("classes") or [],
+        "classes": classes,
         "error": run.get("error") or "",
     }
-    metrics = run.get("metrics")
     if metrics:
-        try:
-            info["metrics"] = metrics
-        except Exception:  # noqa: BLE001
-            pass
+        info["metrics"] = metrics
     return (
         "自动模式后台训练已结束。请先检查逐类闸门与当前模型绑定；若用户指令要求"
         "「微调模型后重新标注」，请在确认模型后调用 probe_prompt（如需）与 create_task "
@@ -292,10 +321,7 @@ def step() -> int:
             if task is None:
                 # 任务被删除：让模型知道并继续/结束，而不是永久等待
                 if _resume_session(
-                    sid,
-                    json.dumps({"kind": "task", "task_id": task_id,
-                                "state": "missing"},
-                               ensure_ascii=False),
+                    sid, _task_notification(task_id),
                     expected_state="waiting_task",
                     expected_wait=_wait_identity(session),
                 ):
@@ -330,13 +356,12 @@ def step() -> int:
 
                 run = training_mod.get_run(run_id)
             except Exception:  # noqa: BLE001
+                # 瞬时读取失败：下个周期重试，不能误报为记录不存在
                 logger.debug("读取训练状态失败 run=%s", run_id, exc_info=True)
-                run = None
+                continue
             if not isinstance(run, dict):
                 if _resume_session(
-                    sid,
-                    json.dumps({"kind": "training", "run_id": run_id,
-                                "state": "missing"}, ensure_ascii=False),
+                    sid, _training_notification(run_id),
                     expected_state="waiting_training",
                     expected_wait=_wait_identity(session),
                 ):

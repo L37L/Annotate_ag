@@ -177,9 +177,9 @@
 |---|---|
 | `agent/llm.py` | OpenAI 兼容 provider（DeepSeek / 本地 vLLM / SGLang）、function calling、JSON 模式、`chat_stream` 增量正文与分片 tool_calls 解析/取消、`auth_required` / `supports_json_mode` / `tool_choice` / `extra_body`、可达性探测 |
 | `agent/tools.py` | 38 个确定性工具（图片探测/视觉/VLM 抽查/标注工具 + 模型状态/训练/选择/回滚/自动化工具 + 视频轨道复核工具 + 共用任务/导出工具）；按项目 `media_type` 分派并拒绝跨媒体工具：视频 `folder_stats`/`list_images_sample` 返回唯一视频/抽样分析帧，`probe_prompt` 抽取抽样分析帧复用图片 SAM3 探测内核（拒绝 tiling/compare_tiling/probe_variants，缓存键含 `media_type=video`），`create_task` 生成视频计划卡（要求先对同一 prompt 探测），新增 `list_tracks`/`verify_tracks`/`change_track_class`/`delete_tracks`（确认卡）/`restore_tracks`，`export_dataset` 生成视频导出卡（拒绝 split_mode/ratios，无 split 字段），`list_exports` 带 `media_type`/`export_kind`；`export_dataset` 只生成预览确认卡片，不写盘 |
-| `agent/loop.py` | 工具轮次、挂起/确认（含自由意见回灌）、取消（流式下个 chunk 前生效）、`on_event` 流式事件、记忆召回/写入、摘要注入；按项目媒体类型组装系统提示词与上下文（视频用 `video_system_prompt()` + 唯一视频/分析网格/代理状态/类别/轨道与最近任务），`_resolve_create_task` 区分 `TaskSpec`/`VideoTaskSpec` 并调用 `services/media.py`，`_resolve_export_dataset` 视频走 `_resolve_video_export_dataset`（`VideoExportIn`/`execute_video_export`），`_resolve_delete_tracks` 确认后软删除项目内轨道；探测拼图只挂到按 prompt/tiling 匹配的计划卡片或同一轮探测后的 `ask_human`，不向导出/删除/对比等卡片或跨轮历史回查。自动模式：`AUTO_APPROVE_ACTIONS` / `EXTERNAL_CONFIRM_ACTIONS` 服务端白名单，`_execute_pending` 供 `confirm()` 与自动执行共用；`_run` 自动执行内部动作并写回真实 tool 结果 + `role=system` 回执、发 `agent_auto_approved` 事件，`export_dataset` 仍挂起 `awaiting_confirm`，`ask_human` 拒绝并回灌提示；`create_task`/`start_training` 进入 `waiting_task`/`waiting_training` 与 `auto_wait_json` 并结束本轮；`continue_auto` 在后台任务完成通知后恢复；`_system_with_context` 末尾按会话 `mode` 注入自动模式规则，`_build_messages` 还原持久化 system 通知并在中断时修复悬空 tool_call |
+| `agent/loop.py` | 工具轮次、挂起/确认（含自由意见回灌）、取消（流式下个 chunk 前生效）、`on_event` 流式事件、记忆召回/写入、摘要注入；按项目媒体类型组装系统提示词与上下文（视频用 `video_system_prompt()` + 唯一视频/分析网格/代理状态/类别/轨道与最近任务），`_resolve_create_task` 区分 `TaskSpec`/`VideoTaskSpec` 并调用 `services/media.py`，`_resolve_export_dataset` 视频走 `_resolve_video_export_dataset`（`VideoExportIn`/`execute_video_export`），`_resolve_delete_tracks` 确认后软删除项目内轨道；探测拼图只挂到按 prompt/tiling 匹配的计划卡片或同一轮探测后的 `ask_human`，不向导出/删除/对比等卡片或跨轮历史回查。自动模式：`AUTO_APPROVE_ACTIONS` / `EXTERNAL_CONFIRM_ACTIONS` 服务端白名单，`_execute_pending` 供 `confirm()` 与自动执行共用；`_run` 自动执行内部动作并写回真实 tool 结果 + `role=system` 回执、发 `agent_auto_approved` 事件，`export_dataset` 仍挂起 `awaiting_confirm`，`ask_human` 拒绝并回灌提示；`create_task`/`start_training` 进入 `waiting_task`/`waiting_training` 与 `auto_wait_json` 并结束本轮（执行期间收到停止信号则不进入自动等待/续跑并写系统通知）；`continue_auto` 在后台任务完成通知后恢复；`_system_with_context` 末尾按会话 `mode` 注入自动模式规则，`_build_messages` 还原持久化 system 通知并在中断时修复悬空 tool_call |
 | `agent/prompts/system.md`、`agent/prompts/video.md` | 图片系统提示词；视频系统提示词覆盖唯一视频、抽样分析帧探测（无分块/精度选项，最多 3 轮提示词）、计划卡参数、任务进度、轨道查询/确认/改类/删除确认/恢复、交互新增由前端完成、单视频三形态导出不划分、Markdown 回答风格；顶部声明默认手动确认模式，自动模式规则由会话上下文末尾注入并优先 |
-| `services/agent_auto.py` | 自动模式后台续跑器：daemon 线程按 `agent.auto_poll_seconds` 轮询 `mode=auto` 的 `waiting_task/waiting_training/auto_resume` 会话；`media.task_status/summarize_task` 或 `model_training.get_run` 判定终态后用 `session_guard` 调用 `AgentLoop.continue_auto` 唤醒模型；API 启动 `resume_pending` 将 `auto_running` 转入 `auto_resume`（提示先核对现状、最多 2 次恢复）并启动线程；单会话异常回 active 并写系统错误通知 |
+| `services/agent_auto.py` | 自动模式后台续跑器：daemon 线程按 `agent.auto_poll_seconds` 轮询 `mode=auto` 的 `waiting_task/waiting_training/auto_resume` 会话；`media.task_status/summarize_task` 或 `model_training.get_run` 判定终态后用 `session_guard` 调用 `AgentLoop.continue_auto` 唤醒模型；通知按终态给出指令（成功/可用的部分结果提示生成导出确认卡片，失败/取消明确不导出并先汇报），训练摘要使用 `classes_json/metrics_json`，瞬时读取异常下轮重试不误报缺失；API 启动 `resume_pending` 将 `auto_running` 转入 `auto_resume`（提示先核对现状、最多 2 次恢复）并启动线程；单会话异常回 active 并写系统错误通知 |
 | `services/session_summary.py` | 滚动会话摘要：按 user 边界取旧消息、后台调用 LLM、失败保留旧摘要 |
 | `services/warmup.py` | 可选的显式预热（`POST /api/agent/warmup` 或 `agent.warmup_on_startup: true`）；默认不随 API 启动加载 SAM3/VLM |
 
@@ -369,9 +369,11 @@ API 启动 / 打开 Agent 面板 / 聚焦输入框
   → media.task_status/summarize_task 或 model_training.get_run 轮询终态
   → 任务 done/partial/failed/cancelled 或训练 done/failed
   → 取得会话锁 → AgentLoop.continue_auto：写 system 完成通知（模型上下文加【系统通知】前缀）
-       → 继续 _run → 汇总结果并调用 export_dataset 生成导出确认卡片 → awaiting_confirm 停住
+       → 继续 _run：成功/可用的部分结果 → 汇总并调用 export_dataset 生成导出确认卡片 → awaiting_confirm 停住
+       → 失败/取消 → 通知明确不导出旧标注，先如实汇报；训练通知带闸门/绑定/classes_json/metrics_json
 用户点击导出确认卡片 → 现有 confirm/stream → 执行导出并继续自动流程（成功只汇报）
 等待态用户点停止 → POST /cancel 清 auto_wait、置 active 并写系统通知；worker 任务保持运行
+自动动作执行中用户点停止 → 不进入自动等待/续跑，写系统通知（已建后台任务继续运行）
 API 重启 → resume_pending：waiting_* 继续轮询；auto_running 转 auto_resume 提示核对现状后续跑（最多 2 次）
 ```
 
@@ -890,6 +892,10 @@ mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`；
 - 云服务器 2C2G：只做门卫，不跑 Python/GPU；
 - GPU 机器：API、worker、vision、SQLite、图片；
 - `/internal/*` 只在私网可达；
+- 配置读取：`config.py` 按 `default.yaml → models.yaml → llm.yaml → local.yaml` 合并，
+  `.env` 由 `config.py` 与 `scripts/load_env.sh` 以同一语义加载（shell 已导出的变量
+  优先）；YAML 中整值为 `${VAR:-true|false}` 的占位符展开后转成布尔，避免
+  `bool("false")` 为真的问题；
 - 本机开发前端由 `scripts/start_all.sh` 管理；脚本按监听 PID 的 cwd/命令行
   校验 5173 归属，发现同仓库其它工作区的旧 Vite 会先停止再由当前工作区接管，
   未知进程不会被误杀；API/Worker/Vision 启动前也会校验已有 PID 的监听端口与
@@ -915,8 +921,8 @@ Annotate_ag/
 │   └── utils/          RLE、多边形、图像 IO
 ├── worker/             SAM3 worker、视觉服务、设备/运行时
 ├── frontend/src/       React 页面、组件、画布、store
-├── configs/            default.yaml / llm.yaml / models.yaml
-├── scripts/            启动、冒烟、评测（含 bench_regression）、部署辅助
+├── configs/            default.yaml / llm.yaml / models.yaml / local.yaml（本机覆盖，不入 Git）
+├── scripts/            quickstart.py（首次配置）、load_env.sh（.env 读取，保留 shell 变量优先）、启动、冒烟、评测（含 bench_regression）、部署辅助
 ├── benchmarks/         固定回归集配置/清单/基线（regression_v1.*）
 ├── tests/              单元测试
 └── docs/

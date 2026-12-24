@@ -18,12 +18,9 @@ LOG="$ROOT/data/logs"
 mkdir -p "$RUN" "$LOG"
 
 # 与后端一致：加载 .env（已 export 的变量优先）
-if [ -f "$ROOT/.env" ]; then
-  set -a
-  # shellcheck disable=SC1091
-  . "$ROOT/.env"
-  set +a
-fi
+# shellcheck source=scripts/load_env.sh
+. "$ROOT/scripts/load_env.sh"
+load_env_file "$ROOT/.env"
 
 # 与 user_services.sh 保持一致：存在独立 Mem0 环境时优先用它，否则 start_api
 # 会回退到不含 mem0 的 worker 环境，长期记忆会静默降级为空。
@@ -31,6 +28,7 @@ fi
 if [ -z "${API_PY:-}" ]; then
   for candidate in \
     "$ROOT/.venv-mem0/bin/python" \
+    "$ROOT/.venv/bin/python" \
     "$ROOT/../Annotate_ag/.venv-mem0/bin/python"; do
     if [ -x "$candidate" ]; then
       export API_PY="$candidate"
@@ -44,13 +42,39 @@ WORKER_PORT="${WORKER_PORT:-9101}"
 VISION_PORT="${VISION_PORT:-9102}"
 WEB_PORT="${WEB_PORT:-5173}"
 
+vision_is_enabled() {
+  case "${VISION_ENABLED:-true}" in
+    1|true|TRUE|True|yes|YES|on|ON) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 API_PID="$RUN/api.pid"
 WORKER_PID="$RUN/worker.pid"
 VISION_PID="$RUN/vision.pid"
 WEB_PID="$RUN/web.pid"
 TRAINING_PID="$RUN/training_runner.pid"
-WORKER_PY="${WORKER_PY:-/home/ddc/miniconda3/envs/drop/bin/python}"
-export WORKER_PY
+if [ -z "${WORKER_PY:-}" ]; then
+  for candidate in \
+    "$ROOT/.venv-worker/bin/python" \
+    "/home/ddc/miniconda3/envs/drop/bin/python" \
+    "$HOME/miniconda3/envs/drop/bin/python" \
+    "$HOME/anaconda3/envs/drop/bin/python" \
+    "/opt/conda/envs/drop/bin/python"; do
+    if [ -x "$candidate" ]; then
+      WORKER_PY="$candidate"
+      break
+    fi
+  done
+fi
+if [ -z "${WORKER_PY:-}" ] || [ ! -x "$WORKER_PY" ]; then
+  if [ "${1:-start}" = "start" ] || [ "${1:-start}" = "restart" ]; then
+    echo "✗ 找不到 Worker Python 环境：${WORKER_PY:-未设置}"
+    echo "  请先运行 python3 scripts/quickstart.py --worker-python /path/to/python"
+    exit 1
+  fi
+fi
+export WORKER_PY="${WORKER_PY:-}"
 
 is_running() {
   local pidfile="$1"
@@ -223,8 +247,8 @@ start_worker() {
 }
 
 start_vision() {
-  if [ "${VISION_ENABLED:-true}" != "true" ]; then
-    echo "  · 视觉服务已禁用（VISION_ENABLED=$VISION_ENABLED）"
+  if ! vision_is_enabled; then
+    echo "  · 视觉服务已禁用（VISION_ENABLED=${VISION_ENABLED:-false}）"
     return 0
   fi
   if curl -sf --max-time 1 "http://127.0.0.1:$VISION_PORT/health" >/dev/null 2>&1; then
@@ -368,8 +392,8 @@ status() {
   else
     echo "  ✗ Worker   未响应 (:$WORKER_PORT)"; ok=1
   fi
-  if [ "${VISION_ENABLED:-true}" != "true" ]; then
-    echo "  - 视觉服务 已禁用（VISION_ENABLED=false）"
+  if ! vision_is_enabled; then
+    echo "  - 视觉服务 已禁用（VISION_ENABLED=${VISION_ENABLED:-false}）"
   elif curl -sf --max-time 2 "http://127.0.0.1:$VISION_PORT/health" >/dev/null 2>&1; then
     echo "  ✓ Vision   http://127.0.0.1:$VISION_PORT"
   else
@@ -424,7 +448,7 @@ start_all() {
   if [ "$worker_ok" -eq 1 ]; then
     wait_http "Worker" "http://127.0.0.1:$WORKER_PORT/health" 240 || failed=1
   fi
-  if [ "${VISION_ENABLED:-true}" = "true" ] && [ "$vision_ok" -eq 1 ]; then
+  if vision_is_enabled && [ "$vision_ok" -eq 1 ]; then
     wait_http "Vision" "http://127.0.0.1:$VISION_PORT/health" 360 || failed=1
   fi
   if [ "$web_ok" -eq 1 ]; then
@@ -450,7 +474,7 @@ start_all() {
   echo "  工作台   http://localhost:$WEB_PORT"
   echo "  API      http://127.0.0.1:$API_PORT/health"
   echo "  Worker   http://127.0.0.1:$WORKER_PORT/health"
-  if [ "${VISION_ENABLED:-true}" = "true" ]; then
+  if vision_is_enabled; then
     echo "  Vision   http://127.0.0.1:$VISION_PORT/health"
   fi
   echo "  Training runner 运行中"
