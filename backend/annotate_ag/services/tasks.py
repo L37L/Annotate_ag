@@ -212,10 +212,15 @@ def maybe_finish(task_id: str) -> None:
     p = repo.task_progress(task_id)
     if not p["total"] or p["done"] + p["failed"] < p["total"]:
         return
+    error = ""
+    if p["failed"]:
+        failed_jobs = repo.jobs_for_task(task_id, state="failed")
+        first = str((failed_jobs[0].get("error") if failed_jobs else "") or "").strip()
+        error = f"{p['failed']} 个作业失败" + (f"：{first[:300]}" if first else "")
     repo.update_task(
         task_id,
         state="done" if p["failed"] == 0 else "partial",
-        done=p["done"], failed=p["failed"], finished_at=db.now(),
+        done=p["done"], failed=p["failed"], finished_at=db.now(), error=error,
     )
     db.emit_event("task_finished", p, task_id=task_id)
     try:
@@ -282,9 +287,16 @@ def summarize(task_id: str) -> dict[str, Any]:
 
     failed_jobs = repo.jobs_for_task(task_id, state="failed")
     reasons: dict[str, int] = {}
+    job_errors: list[dict[str, Any]] = []
     for j in failed_jobs:
         key = (j.get("error") or "未知")[:80]
         reasons[key] = reasons.get(key, 0) + 1
+        if len(job_errors) < 5:
+            job_errors.append({
+                "job_id": int(j.get("id") or 0),
+                "image_id": int(j.get("image_id") or 0),
+                "error": str(j.get("error") or "未知")[:500],
+            })
 
     spec = task.get("spec_json") or {}
     method = spec.get("method") or {}
@@ -302,6 +314,11 @@ def summarize(task_id: str) -> dict[str, Any]:
         "image_limit": image_limit,
         "project_image_count": project_total,
         "state": task["state"],
+        "error": task.get("error") or "",
+        "all_failed": bool(
+            p["total"] and p["done"] == 0 and p["failed"] > 0
+            and task["state"] in ("partial", "failed")
+        ),
         "classes": classes,
         "prompt": method.get("prompt"),
         "confidence": method.get("confidence"),
@@ -309,6 +326,7 @@ def summarize(task_id: str) -> dict[str, Any]:
         "progress": p,
         "percent": round((p["done"] + p["failed"]) / p["total"] * 100, 1) if p["total"] else 0.0,
         "failure_reasons": reasons,
+        "job_errors": job_errors,
         # 结果统计：检出数、零检出、待复核、人工改过的数量、结果样例
         # 前端用它渲染结果卡片；Agent 用它回答「跑得怎么样」「和人工比如何」
         "results": repo.task_result_stats(task_id),

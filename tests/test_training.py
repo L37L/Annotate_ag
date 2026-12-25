@@ -712,7 +712,7 @@ def test_api_training_model_state_and_shared_endpoints(env):
     from fastapi.testclient import TestClient
     from annotate_ag.api import models as models_api
 
-    mt, mr, cfg, db = env["mt"], env["mr"], env["cfg"], env["db"]
+    mr, cfg = env["mr"], env["cfg"]
     p, imgdir = _project(env, name="api")
     _make_manual_dataset(env, p["id"], imgdir, n_train=6, n_val=3, n_test=4)
     app = FastAPI()
@@ -864,7 +864,7 @@ def _agent_loop(env, project_id):
 
 
 def test_agent_model_state_select_and_rollback_confirmation(env, monkeypatch):
-    mr, repo = env["mr"], env["repo"]
+    mr = env["mr"]
     p, _ = _project(env, name="agent_model")
     _fake_delta(
         env["cfg"], mr, "agent-model", classes=("person",), status="adopted",
@@ -934,7 +934,6 @@ def test_agent_model_state_select_and_rollback_confirmation(env, monkeypatch):
 def test_agent_start_training_and_status_tools(env, monkeypatch):
     from annotate_ag import db
 
-    mt = env["mt"]
     p, imgdir = _project(env, name="agent_train")
     _make_manual_dataset(env, p["id"], imgdir, n_train=6, n_val=3, n_test=4)
     reg = _agent_registry(env, monkeypatch, p["id"])
@@ -1016,7 +1015,7 @@ def test_api_training_hint_threshold_active_and_already_trained(env):
     from fastapi.testclient import TestClient
     from annotate_ag.api import models as models_api
 
-    mt, db = env["mt"], env["db"]
+    db = env["db"]
     p, imgdir = _project(env, name="hint")
     app = FastAPI()
     app.include_router(models_api.router, prefix="/api")

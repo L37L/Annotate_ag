@@ -282,8 +282,33 @@ def _scale_dims(width: int, height: int, max_side: int) -> tuple[int, int]:
     return max(1, int(round(width * scale))), max(1, int(round(height * scale)))
 
 
+def max_analysis_frames(cfg: Config | None = None) -> int:
+    """worker 允许的单视频分析帧数上限；0 表示不限制。"""
+    cfg = cfg or get_config()
+    try:
+        value = int(cfg.get("worker.video.max_analysis_frames", 6000) or 0)
+    except (TypeError, ValueError):
+        value = 6000
+    return max(0, value)
+
+
+def _planned_frame_count(span: float, fps: float) -> int:
+    """估算 ffmpeg fps 滤镜在 span 秒内输出的帧数。
+
+    ffmpeg 的 fps 滤镜按输出时间点四舍五入到最近帧（实测 4s@1.3fps 输出 5 帧、
+    4s@15fps 输出 60 帧），非整数帧率下用 floor 会少算一帧，导致计划帧数/结束
+    时间与实际解码不一致。
+    """
+    return max(1, int(math.floor(span * fps + 0.5)))
+
+
 def compute_analysis_plan(video: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
-    """根据视频元数据和导入参数计算规范分析帧网格。"""
+    """根据视频元数据和导入参数计算规范分析帧网格。
+
+    当 ``max_frames`` 触发截断时保证网格元数据与实际解码帧一致：
+    - ``analysis_fps='source'``：自动降低分析帧率以完整覆盖请求的时间段；
+    - 显式帧率：保持帧率，把实际 ``end_sec`` 收缩到 ``start + count / fps``。
+    """
     opts = normalize_video_options(options)
     duration = float(video.get("duration") or 0.0)
     source_fps = float(video.get("fps") or 0.0) or 25.0
@@ -291,9 +316,8 @@ def compute_analysis_plan(video: dict[str, Any], options: dict[str, Any]) -> dic
         frame_count = int(video.get("frame_count") or 0)
         duration = frame_count / source_fps if frame_count else 0.0
     start = float(opts["start_sec"] or 0.0)
-    end = opts["end_sec"]
-    if end is None:
-        end = duration if duration > 0 else None
+    requested_end = opts["end_sec"]
+    end = requested_end if requested_end is not None else (duration if duration > 0 else None)
     if duration > 0 and start >= duration:
         raise VideoMediaError(f"start_sec={start} 超过视频时长 {duration:.2f}s")
     if end is not None and end > duration and duration > 0:
@@ -301,14 +325,39 @@ def compute_analysis_plan(video: dict[str, Any], options: dict[str, Any]) -> dic
     if end is not None and end <= start:
         raise VideoMediaError("时间范围无效：end_sec 必须大于 start_sec")
 
-    fps = source_fps if opts["analysis_fps"] == "source" else float(opts["analysis_fps"])
+    requested_fps = (
+        source_fps if opts["analysis_fps"] == "source" else float(opts["analysis_fps"])
+    )
+    if requested_fps <= 0:
+        requested_fps = source_fps
+    fps = requested_fps
     span = (end - start) if end is not None else (duration if duration > 0 else 0.0)
     if span > 0:
-        count = max(1, int(math.floor(span * fps + 1e-6)))
+        raw_count = _planned_frame_count(span, fps)
     else:
-        count = int(video.get("frame_count") or 0) or 1
-    if opts["max_frames"] > 0:
-        count = min(count, int(opts["max_frames"]))
+        raw_count = int(video.get("frame_count") or 0) or 1
+    max_frames = int(opts["max_frames"])
+    count = raw_count
+    effective_end = end
+    truncated = False
+    fps_adjusted = False
+    if max_frames > 0 and raw_count > max_frames:
+        if opts["analysis_fps"] == "source" and span > 0:
+            # “原始帧率”遇到帧数上限时优先保留完整时间段，自动按上限降低 fps。
+            adjusted = max_frames / span
+            # 向下截到 6 位小数，避免四舍五入后比 max_frames 多出帧。
+            fps = math.floor(adjusted * 1_000_000) / 1_000_000
+            if fps <= 0:
+                fps = adjusted
+            count = min(max_frames, _planned_frame_count(span, fps))
+            fps_adjusted = True
+            effective_end = end
+        else:
+            count = max_frames
+            truncated = True
+            effective_end = start + (count / fps if fps > 0 else 0.0)
+            if duration > 0:
+                effective_end = min(effective_end, duration)
     width, height = _scale_dims(
         int(video.get("width") or 0), int(video.get("height") or 0), int(opts["max_side"]),
     )
@@ -318,8 +367,14 @@ def compute_analysis_plan(video: dict[str, Any], options: dict[str, Any]) -> dic
         "analysis_height": height,
         "analysis_frame_count": count,
         "start_sec": round(start, 3),
-        "end_sec": round(end, 3) if end is not None else None,
-        "max_frames": int(opts["max_frames"]),
+        "end_sec": round(effective_end, 3) if effective_end is not None else None,
+        "max_frames": max_frames,
+        "requested_analysis_fps": round(requested_fps, 6),
+        "requested_end_sec": round(requested_end, 3) if requested_end is not None else None,
+        "requested_frame_count": raw_count,
+        "coverage_sec": round(count / fps, 3) if fps > 0 else 0.0,
+        "truncated": truncated,
+        "fps_adjusted": fps_adjusted,
         "options": opts,
     }
 
@@ -560,6 +615,52 @@ def browser_playable(video: dict[str, Any]) -> bool:
     return False
 
 
+PROXY_RECOMMEND_DURATION_SEC = 300.0
+PROXY_RECOMMEND_SIZE_BYTES = 256 * 1024 * 1024
+# 分析帧 JPEG (q=2) 体积粗估：约 0.22 字节/像素，仅用于导入时提示磁盘占用。
+ANALYSIS_FRAME_BYTES_PER_PIXEL = 0.22
+
+
+def proxy_recommended(
+    video: dict[str, Any],
+    *,
+    duration_threshold: float = PROXY_RECOMMEND_DURATION_SEC,
+    size_threshold: int = PROXY_RECOMMEND_SIZE_BYTES,
+) -> bool:
+    """是否需要/建议生成浏览器代理：不可直接播放、长视频或大文件。"""
+    if not browser_playable(video):
+        return True
+    try:
+        duration = float(video.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    try:
+        size = int(video.get("size_bytes") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    return duration >= float(duration_threshold) or size >= int(size_threshold)
+
+
+def proxy_recommend_reason(video: dict[str, Any]) -> str:
+    """给前端展示的代理建议原因（不需要代理时为空串）。"""
+    reasons: list[str] = []
+    if not browser_playable(video):
+        reasons.append("浏览器无法直接解码")
+    try:
+        duration = float(video.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    try:
+        size = int(video.get("size_bytes") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if duration >= PROXY_RECOMMEND_DURATION_SEC:
+        reasons.append(f"时长较长（{duration:.0f}s）")
+    if size >= PROXY_RECOMMEND_SIZE_BYTES:
+        reasons.append(f"文件较大（{size / (1024 * 1024):.0f}MB）")
+    return "；".join(reasons)
+
+
 def decorate_playback(row: dict[str, Any]) -> dict[str, Any]:
     """统一补上浏览器可播性、当前可用源和流缓存版本（详情/项目摘要共用）。"""
     playable = browser_playable(row)
@@ -576,6 +677,8 @@ def decorate_playback(row: dict[str, Any]) -> dict[str, Any]:
         source = ""
     row["browser_playable"] = playable
     row["playable_source"] = source
+    row["proxy_recommended"] = proxy_recommended(row)
+    row["proxy_recommend_reason"] = proxy_recommend_reason(row)
     row["stream_version"] = (
         f"{source or 'pending'}-{row.get('proxy_state') or 'none'}-"
         f"{row.get('updated_at') or 0}"
@@ -769,6 +872,68 @@ def resume_pending_proxies(project_id: str | None = None) -> int:
         max_side = int(opts.get("proxy_max_side") or 1280)
         if schedule_proxy(
             str(row["project_id"]), vid, row["abs_path"], max_side=max_side,
+        ):
+            count += 1
+    return count
+
+
+def backfill_recommended_proxies(project_id: str | None = None) -> int:
+    """API 启动时为已有长/大/不可直放视频补齐代理（仅 auto/always 策略）。
+
+    旧版本 ``proxy_mode=auto`` 只给浏览器不可播的视频生成代理，已导入的长视频
+    （如 >5 分钟、>256MB 的 H.264 源）会一直没有代理，播放非常卡顿。启动时
+    扫描这些历史记录并按项目默认策略排队生成；``never`` 策略不处理，失败记录
+    不自动重试（避免每次重启重复跑坏任务，前端可手动重新生成）。
+    """
+    from .. import db
+
+    sql = (
+        "SELECT v.*, p.settings_json "
+        "FROM video v JOIN project p ON p.id = v.project_id "
+        "WHERE COALESCE(v.proxy_state, '') != 'pending'"
+    )
+    params: tuple[Any, ...] = ()
+    if project_id:
+        sql += " AND v.project_id = ?"
+        params = (project_id,)
+    try:
+        rows = db.query_all(sql, params)
+    except Exception:  # noqa: BLE001 - 旧库/测试环境可能没有 video 表
+        return 0
+    count = 0
+    for raw_row in rows:
+        row = dict(raw_row)
+        vid = int(row["id"])
+        if proxy_active(vid):
+            continue
+        state = str(row.get("proxy_state") or "")
+        proxy_path = str(row.get("proxy_path") or "")
+        if state == "ready" and proxy_path and Path(proxy_path).is_file():
+            continue
+        if state == "failed":
+            continue
+        try:
+            settings = json.loads(row.get("settings_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            settings = {}
+        opts = settings.get("video_defaults") or {}
+        proxy_mode = str(opts.get("proxy_mode") or "auto")
+        if proxy_mode == "never":
+            continue
+        src = Path(str(row.get("abs_path") or ""))
+        if not src.is_file():
+            continue
+        need = proxy_mode == "always" or (
+            proxy_mode == "auto" and proxy_recommended(row)
+        )
+        if not need:
+            continue
+        try:
+            max_side = int(opts.get("proxy_max_side") or 1280)
+        except (TypeError, ValueError):
+            max_side = 1280
+        if schedule_proxy(
+            str(row["project_id"]), vid, src, max_side=max_side,
         ):
             count += 1
     return count

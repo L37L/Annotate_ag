@@ -182,7 +182,7 @@ def _fake_track(class_id: int, track_key: str, frames=(0, 1, 2, 3),
 
 def test_video_project_create_and_index(video_env):
     import annotate_ag.api.projects as projects_api
-    from annotate_ag.services import storage, video_media, video_store
+    from annotate_ag.services import video_media, video_store
 
     pid = video_env["project_id"]
     videos = video_store.list_videos(pid, limit=10)
@@ -253,6 +253,35 @@ def test_video_project_rejects_multiple_videos(video_env):
         ))
     assert exc.value.status_code == 400
     assert "不能追加" in str(exc.value.detail)
+
+
+def test_video_browse_lists_files_and_explicit_choice_creates_project(video_env, monkeypatch):
+    """文件夹有多个视频时，browse 返回全部文件且显式选择 clip_b 能正常建项目。"""
+    import annotate_ag.config as config_mod
+    import annotate_ag.api.projects as projects_api
+    from annotate_ag.services import video_store
+
+    monkeypatch.setattr(config_mod, "get_config", lambda: video_env["cfg"])
+    video_dir = video_env["video_dir"]
+    listed = projects_api.browse(
+        path=str(video_dir), include_files=True, media="video",
+    )
+    names = {f["name"] for f in listed["files"]}
+    assert {"clip_a.mp4", "clip_b.mp4"} <= names
+    assert listed["video_count_here"] >= 2
+    assert all(f["path"] and f["size_bytes"] > 0 for f in listed["files"])
+
+    classes = [projects_api.ClassIn(name="person", name_en="person")]
+    opts = {"analysis_fps": 4, "max_side": 0, "proxy_mode": "never", "max_frames": 16}
+    created = projects_api.create_project(projects_api.ProjectIn(
+        name="显式选择第二个视频", root_dir=str(video_dir),
+        paths=[str(video_dir / "clip_b.mp4")],
+        media_type="video", classes=classes, video_options=opts,
+    ))
+    project = created["project"]
+    rows = video_store.list_videos(project["id"], limit=10)
+    assert len(rows) == 1
+    assert Path(rows[0]["abs_path"]).name == "clip_b.mp4"
 
 
 def test_video_index_parameters_validation(video_env):
@@ -434,7 +463,7 @@ def test_video_task_worker_and_track_api(video_env):
 
 
 def test_video_task_cancel_and_retry(video_env):
-    from annotate_ag.api import tasks as tasks_api, internal_video
+    from annotate_ag.api import tasks as tasks_api
     from annotate_ag.services import video_store
 
     pid = video_env["project_id"]
@@ -459,13 +488,11 @@ def test_video_task_cancel_and_retry(video_env):
 
 def test_video_exports_coco_frames_overlay(video_env, tmp_path):
     from annotate_ag.api import exports as exports_api
-    from annotate_ag.services import video_store
     from annotate_ag.video_schemas import VideoExportIn, VideoExportSpec
 
     pid = video_env["project_id"]
     task_id, tid = _run_auto_task(pid)
     first_video = min(_video_ids(pid))
-    class_id = int(video_env["project"]["classes"][0]["id"])
 
     # 预览
     body = VideoExportIn(
@@ -569,8 +596,6 @@ def test_video_exports_coco_frames_overlay(video_env, tmp_path):
 
 
 def test_video_export_rejects_multiple_videos_and_has_no_split(video_env):
-    from fastapi import HTTPException
-    from annotate_ag.api import exports as exports_api
     from annotate_ag.services import video_export
     from annotate_ag.video_schemas import VideoExportIn, VideoExportSpec
 
@@ -763,9 +788,15 @@ def test_sam3_video_adapter_annotate_and_add_track(tmp_path):
     ckpt = tmp_path / "sam3.pt"
     ckpt.write_bytes(b"fake")
     fake = _FakePredictor()
+    factory_kwargs: dict = {}
+
+    def factory(**kwargs):
+        factory_kwargs.update(kwargs)
+        return fake
+
     adapter = Sam3VideoAdapter(
         repo_path=tmp_path, checkpoint=ckpt, device="cpu", dtype="float32",
-        predictor_factory=lambda **kwargs: fake,
+        predictor_factory=factory,
     )
     video = {
         "analysis_width": 10, "analysis_height": 8, "analysis_frame_count": 4,
@@ -782,6 +813,10 @@ def test_sam3_video_adapter_annotate_and_add_track(tmp_path):
         on_class_done=lambda p: seen_classes.append(p),
     )
     # 每类都 reset -> add_prompt，且提示帧为 2、方向 both（中间帧）
+    assert factory_kwargs.get("async_loading_frames") is True
+    start_req = next(r for r in fake.requests if r.get("type") == "start_session")
+    assert start_req.get("offload_video_to_cpu") is True
+    assert start_req.get("offload_state_to_cpu") is True
     prompt_reqs = [r for r in fake.requests if r.get("type") == "add_prompt"]
     assert [r["text"] for r in prompt_reqs] == ["person", "empty"]
     assert all(r["frame_index"] == 2 for r in prompt_reqs)
@@ -1060,6 +1095,47 @@ def test_video_agent_flow_probe_plan_tracks_export(video_env, monkeypatch):
     assert "不支持分块" in prompt_text or "不要设置 `tiling=true`" in prompt_text
 
 
+def test_video_failed_task_summary_and_auto_notification_guide_diagnosis(video_env):
+    """视频任务全部失败时摘要要带原因，自动续跑通知要求分析失败而不是导出。"""
+    from annotate_ag.api import internal_video, tasks as tasks_api
+    from annotate_ag.services import agent_auto, media
+
+    pid = video_env["project_id"]
+    body = tasks_api.TaskCreateIn(spec={
+        "classes": [{"name": "person", "name_en": "person"}],
+    }, name="失败视频任务")
+    task = tasks_api.create_task(pid, body, None)["task"]
+    task_id = task["id"]
+    job = internal_video.video_claim(
+        internal_video.VideoClaimIn(worker_id="w-fail"),
+    )["job"]
+    assert job is not None
+    boom = "CUDA out of memory: Tried to allocate 20.44 GiB"
+    res = internal_video.video_result(internal_video.VideoResultIn(
+        worker_id="w-fail", job_id=int(job["id"]),
+        video_id=int(job["video_id"]), result={}, error=boom,
+    ))
+    assert res["ok"] is False
+
+    task_now = tasks_api.get_task(task_id)["task"]
+    assert task_now["state"] == "partial"
+    assert task_now["progress"]["done"] == 0
+    assert task_now["progress"]["failed"] == 1
+    assert boom in task_now["error"]
+
+    summary = media.summarize_task(task_id)
+    assert summary["all_failed"] is True
+    assert boom in summary["error"]
+    assert any(boom in reason for reason in summary["failure_reasons"])
+    assert summary["job_errors"] and boom in summary["job_errors"][0]["error"]
+
+    note = agent_auto._task_notification(task_id)
+    assert "失败" in note
+    assert "不要调用 export_dataset" in note
+    assert boom in note
+    assert "随后调用 export_dataset 生成导出确认卡片" not in note
+
+
 def test_video_auto_mode_resumes_waiting_task_to_export_card(video_env, monkeypatch):
     """视频任务完成后的自动续跑：系统通知写回会话并生成视频导出确认卡片。"""
     from annotate_ag.agent import loop as loop_mod
@@ -1106,3 +1182,200 @@ def test_video_auto_mode_resumes_waiting_task_to_export_card(video_env, monkeypa
     messages = repo.list_messages(sid, limit=200)
     assert any(m["role"] == "system" and "后台任务已结束" in m["content"] for m in messages)
     assert not Path(pending["export_preview"].get("out_dir") or pending["output_dir"]).exists()
+
+
+# --------------------------------------------------------------------------- #
+# 长视频稳定性：分析网格范围、代理推荐、帧数保护、SAM3 惰性帧加载
+# --------------------------------------------------------------------------- #
+
+def test_video_analysis_plan_grid_range_and_fps_adjust():
+    from annotate_ag.services.video_media import compute_analysis_plan
+
+    video = {
+        "duration": 1000.0, "fps": 30.0, "frame_count": 30000,
+        "width": 1280, "height": 1024, "size_bytes": 1024,
+    }
+    # 显式 fps + max_frames：保持帧率，end_sec 收缩到实际覆盖范围
+    p = compute_analysis_plan(video, {
+        "analysis_fps": 2, "max_frames": 100, "max_side": 0,
+    })
+    assert p["analysis_frame_count"] == 100
+    assert p["analysis_fps"] == pytest.approx(2.0)
+    assert p["end_sec"] == pytest.approx(50.0)
+    assert p["coverage_sec"] == pytest.approx(50.0)
+    assert p["truncated"] is True and p["fps_adjusted"] is False
+    assert p["requested_end_sec"] is None
+
+    # 原始帧率 + max_frames：自动降低分析帧率以覆盖完整时间段
+    p2 = compute_analysis_plan(video, {
+        "analysis_fps": "source", "max_frames": 1000, "max_side": 0,
+    })
+    assert p2["analysis_frame_count"] == 1000
+    assert p2["fps_adjusted"] is True and p2["truncated"] is False
+    assert p2["analysis_fps"] == pytest.approx(1.0, rel=1e-5)
+    assert p2["end_sec"] == pytest.approx(1000.0)
+    assert p2["coverage_sec"] == pytest.approx(1000.0, abs=0.05)
+    assert p2["requested_analysis_fps"] == pytest.approx(30.0)
+    assert p2["requested_frame_count"] == 30000
+
+    # 不触发上限：保持请求帧率与完整范围
+    p3 = compute_analysis_plan(video, {
+        "analysis_fps": 2, "max_frames": 0, "max_side": 0,
+    })
+    assert p3["analysis_frame_count"] == 2000
+    assert p3["end_sec"] == pytest.approx(1000.0)
+    assert p3["truncated"] is False and p3["fps_adjusted"] is False
+
+
+def test_video_proxy_recommendation_and_backfill(video_env, monkeypatch):
+    from annotate_ag import db
+    from annotate_ag.services import repository as repo
+    from annotate_ag.services import video_media, video_store
+
+    base = {"codec": "h264", "container": "mp4", "duration": 10.0,
+            "size_bytes": 1024}
+    assert video_media.proxy_recommended(base) is False
+    assert video_media.proxy_recommended({**base, "duration": 300.0}) is True
+    assert video_media.proxy_recommended({
+        **base, "size_bytes": 256 * 1024 * 1024,
+    }) is True
+    assert video_media.proxy_recommended({**base, "codec": "hevc"}) is True
+    row = video_media.decorate_playback({**base, "duration": 600.0})
+    assert row["proxy_recommended"] is True
+    assert "时长" in row["proxy_recommend_reason"]
+    normal = video_media.decorate_playback(dict(base))
+    assert normal["proxy_recommended"] is False
+    assert normal["proxy_recommend_reason"] == ""
+
+    pid = video_env["project_id"]
+    v = video_store.list_videos(pid, limit=10)[0]
+    vid = int(v["id"])
+    db.execute(
+        "UPDATE video SET duration=?, size_bytes=? WHERE id=?",
+        (600.0, 300 * 1024 * 1024, vid),
+    )
+    repo.update_project(pid, settings={
+        "video_defaults": {"proxy_mode": "auto", "proxy_max_side": 960},
+    })
+    calls: list[tuple] = []
+
+    def fake_schedule(project_id, video_id, abs_path, *, max_side=1280, cfg=None):
+        calls.append((project_id, int(video_id), str(abs_path), max_side))
+        video_store.update_video(int(video_id), proxy_state="pending")
+        return True
+
+    monkeypatch.setattr(video_media, "schedule_proxy", fake_schedule)
+    assert video_media.backfill_recommended_proxies(pid) == 1
+    assert calls and calls[0][:2] == (pid, vid) and calls[0][3] == 960
+    # 已标记 pending：不重复排队
+    assert video_media.backfill_recommended_proxies(pid) == 0
+    # never 策略不自动补代理
+    db.execute("UPDATE video SET proxy_state='' WHERE id=?", (vid,))
+    repo.update_project(pid, settings={
+        "video_defaults": {"proxy_mode": "never"},
+    })
+    assert video_media.backfill_recommended_proxies(pid) == 0
+
+
+def test_video_plan_preview_and_worker_frame_guard(video_env, monkeypatch):
+    from fastapi import HTTPException
+    from annotate_ag.api import videos as videos_api
+    from annotate_ag.services import video_media, video_store
+    from annotate_ag.video_schemas import VideoImportOptions, VideoPlanPreviewIn
+    from worker.video_pull import VideoJobRunner
+
+    pid = video_env["project_id"]
+    row = video_store.list_videos(pid, limit=10)[0]
+    body = VideoPlanPreviewIn(
+        path=row["abs_path"],
+        options=VideoImportOptions(
+            analysis_fps=4, max_side=0, max_frames=8, proxy_mode="auto",
+        ),
+    )
+    prev = videos_api.video_plan_preview(body)
+    plan = prev["plan"]
+    assert plan["analysis_frame_count"] == 8
+    assert plan["truncated"] is True
+    assert plan["end_sec"] == pytest.approx(
+        plan["start_sec"] + 8 / plan["analysis_fps"],
+    )
+    assert prev["estimated_disk_bytes"] > 0
+    assert prev["max_analysis_frames"] == 6000
+    assert prev["exceeds_limit"] is False
+    assert any("max_frames" in w for w in prev["warnings"])
+    assert prev["proxy_recommended"] is True  # mp4v 源不可被浏览器直接解码
+    assert prev["proxy_recommend_reason"]
+
+    # 超过 worker 帧数上限：预览给出明确提示
+    monkeypatch.setattr(video_media, "max_analysis_frames", lambda cfg=None: 4)
+    prev2 = videos_api.video_plan_preview(VideoPlanPreviewIn(
+        path=row["abs_path"],
+        options=VideoImportOptions(
+            analysis_fps=4, max_side=0, max_frames=8, proxy_mode="never",
+        ),
+    ))
+    assert prev2["exceeds_limit"] is True
+    assert prev2["max_analysis_frames"] == 4
+    assert any("安全上限" in w for w in prev2["warnings"])
+
+    # worker 在解码/启动 SAM3 会话前拦截超限视频
+    runner = VideoJobRunner.__new__(VideoJobRunner)
+    with pytest.raises(RuntimeError, match="安全上限"):
+        runner._prepare({"video": {**row, "analysis_frame_count": 8}})
+
+    with pytest.raises(HTTPException) as exc:
+        videos_api.video_plan_preview(VideoPlanPreviewIn(
+            path="/tmp/annotate-ag-not-exist.mp4",
+            options=VideoImportOptions(),
+        ))
+    assert exc.value.status_code in (403, 404)
+
+
+def test_sam3_lazy_frame_loader_lru(tmp_path, monkeypatch):
+    """SAM3 帧加载器必须按需解码 + LRU，不能预加载整段视频。"""
+    root = Path(__file__).resolve().parent.parent
+    candidates = [root.parent / "sam3-main", Path("/media/ddc/新加卷/hys/ljf/sam3-main")]
+    sam3_root = next(
+        (p for p in candidates if (p / "sam3" / "model" / "io_utils.py").is_file()),
+        None,
+    )
+    if sam3_root is None:
+        pytest.skip("sam3-main 仓库不在本地，跳过惰性帧加载测试")
+    try:
+        import torch
+        from PIL import Image
+    except Exception:  # noqa: BLE001
+        pytest.skip("缺少 torch/Pillow，跳过惰性帧加载测试")
+
+    monkeypatch.syspath_prepend(str(sam3_root))
+    monkeypatch.setenv("SAM3_IMAGE_FRAME_CACHE_SIZE", "2")
+    import importlib
+
+    io_utils = importlib.import_module("sam3.model.io_utils")
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    # 乱序创建 frame_000000..frame_000004（亮度递增），验证按数字前缀排序
+    for i in [3, 0, 4, 1, 2]:
+        Image.new("RGB", (32, 24), (i * 20, 40, 80)).save(
+            frames_dir / f"frame_{i:06d}.jpg",
+        )
+    loader, height, width = io_utils.load_video_frames_from_image_folder(
+        str(frames_dir), 64, True, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), True,
+    )
+    assert len(loader) == 5
+    assert (height, width) == (24, 32)
+    # 构造时只读首帧尺寸，不预解码任何帧
+    assert len(loader._cache) == 0
+    first = loader[0]
+    assert first.shape == (3, 64, 64) and first.dtype == torch.float16
+    assert len(loader._cache) == 1
+    last = loader[4]
+    assert float(first.float().mean()) < float(last.float().mean())
+    for i in (1, 2, 3):
+        _ = loader[i]
+    assert len(loader._cache) == 2
+    assert list(loader._cache.keys())[-1] == 3
+    # 惰性对象不能被 copy_data_to_device 当成张量整体搬到 GPU
+    from sam3.model.utils.misc import copy_data_to_device
+
+    assert copy_data_to_device(loader, torch.device("cpu")) is loader

@@ -44,6 +44,13 @@ class VideoImportOptions(BaseModel):
         return data
 
 
+class VideoPlanPreviewIn(BaseModel):
+    """导入前的分析帧网格预览请求（不创建项目）。"""
+
+    path: str
+    options: VideoImportOptions = Field(default_factory=VideoImportOptions)
+
+
 class VideoMethodSpec(BaseModel):
     prompt_frame: int = Field(default=0, ge=0, description="做文本检测的规范分析帧")
     confidence: float = Field(default=0.35, ge=0.01, le=1.0)

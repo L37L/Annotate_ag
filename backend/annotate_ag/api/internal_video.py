@@ -174,7 +174,6 @@ def video_result(body: VideoResultIn) -> dict[str, Any]:
             video_store.complete_video_job(body.job_id, {"error": err}, state="failed", error=err)
             return {"ok": False, "error": err}
         track = result["track"]
-        cls = db.query_one("SELECT project_id FROM video WHERE id = ?", (int(body.video_id),))
         video = video_store.get_video(int(body.video_id))
         if video is None:
             raise HTTPException(status_code=404, detail="视频不存在")

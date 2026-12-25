@@ -2,11 +2,18 @@ import { useCallback, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import { api, errorText } from '../api/client'
+import { formatBytes } from '../utils/format'
 
 interface FolderEntry {
   name: string
   path: string
   has_subdirs: boolean
+}
+
+interface VideoFileEntry {
+  name: string
+  path: string
+  size_bytes?: number
 }
 
 export interface FolderPickInfo {
@@ -15,6 +22,8 @@ export interface FolderPickInfo {
   image_count_here: number
   video_count_here: number
   roots: string[]
+  /** 在视频文件夹弹窗中直接选中的视频文件；未选文件时为空 */
+  file_path?: string
 }
 
 export interface FolderPickerDialogProps {
@@ -39,6 +48,8 @@ export default function FolderPickerDialog({
   const [browsePath, setBrowsePath] = useState('')
   const [parent, setParent] = useState<string | null>(null)
   const [entries, setEntries] = useState<FolderEntry[]>([])
+  const [files, setFiles] = useState<VideoFileEntry[]>([])
+  const [selectedVideo, setSelectedVideo] = useState('')
   const [imageHere, setImageHere] = useState(0)
   const [videoHere, setVideoHere] = useState(0)
   const [roots, setRoots] = useState<string[]>([])
@@ -49,10 +60,13 @@ export default function FolderPickerDialog({
     setLoading(true)
     setError('')
     try {
-      const data = await api.browse(path, false, media)
+      const data = await api.browse(path, media === 'video', media)
+      const nextFiles = data.files ?? []
       setBrowsePath(data.path)
       setParent(data.parent)
       setEntries(data.dirs)
+      setFiles(nextFiles)
+      setSelectedVideo(media === 'video' && nextFiles.length === 1 ? nextFiles[0].path : '')
       setImageHere(data.image_count_here)
       setVideoHere(data.video_count_here ?? 0)
       setRoots(data.roots)
@@ -78,15 +92,19 @@ export default function FolderPickerDialog({
   const countHere = media === 'video' ? videoHere : imageHere
   const isRoot = !!browsePath && roots.includes(browsePath)
   const activeRoot = roots.find((r) => browsePath === r || browsePath.startsWith(`${r.replace(/\/+$/, '')}/`))
+  const hasDirectVideos = media === 'video' && files.length > 0
+  const needVideoPick = hasDirectVideos && !selectedVideo
+  const selectDisabled = !browsePath || loading || needVideoPick
 
   const select = () => {
-    if (!browsePath || loading) return
+    if (selectDisabled) return
     onSelect({
       path: browsePath,
       parent,
       image_count_here: imageHere,
       video_count_here: videoHere,
       roots,
+      file_path: media === 'video' && selectedVideo ? selectedVideo : undefined,
     })
   }
 
@@ -177,9 +195,46 @@ export default function FolderPickerDialog({
           </div>
         </div>
 
+        {hasDirectVideos && (
+          <div className="video-file-picker folder-picker-videos">
+            <div className="video-file-picker-head">
+              <span className="muted small">
+                选择要导入的视频文件（{files.length} 个可选）
+              </span>
+              {files.length > 1 && !selectedVideo && (
+                <span className="warn small">请选择一个视频</span>
+              )}
+            </div>
+            <div className="video-file-list">
+              {files.map((f) => (
+                <label
+                  key={f.path}
+                  className={`video-file-row${selectedVideo === f.path ? ' selected' : ''}`}
+                >
+                  <input
+                    type="radio"
+                    name="folder-video-single-file"
+                    checked={selectedVideo === f.path}
+                    onChange={() => setSelectedVideo(f.path)}
+                  />
+                  <span className="ellipsis" title={f.path}>{f.name}</span>
+                  <span className="muted small">
+                    {f.size_bytes ? formatBytes(f.size_bytes) : ''}
+                  </span>
+                </label>
+              ))}
+            </div>
+          </div>
+        )}
+
         {isRoot && (
           <div className="warn-box small">
             当前是白名单根目录，会递归索引其下所有子目录。建议进入具体数据集文件夹后再选择。
+          </div>
+        )}
+        {media === 'video' && !hasDirectVideos && (
+          <div className="muted small">
+            当前文件夹没有直接的视频文件；可进入子文件夹选择，或选择此文件夹让系统递归查找唯一视频。
           </div>
         )}
         {error && <div className="err small">{error}</div>}
@@ -191,10 +246,11 @@ export default function FolderPickerDialog({
           <button
             type="button"
             className="btn-primary"
-            disabled={!browsePath || loading}
+            disabled={selectDisabled}
             onClick={select}
+            title={needVideoPick ? '请先在上方选择一个视频文件' : undefined}
           >
-            选择此文件夹
+            {hasDirectVideos ? '选择所选视频' : '选择此文件夹'}
           </button>
         </div>
       </div>

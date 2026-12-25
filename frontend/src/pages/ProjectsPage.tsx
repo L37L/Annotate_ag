@@ -312,7 +312,11 @@ function NewProjectDialog({
   const isVideo = mediaType === 'video'
 
   /** 选定文件夹后刷新当前目录的计数/视频文件列表（来源统一是文件夹选择器）。 */
-  const loadFolder = useCallback(async (path: string, media: 'image' | 'video') => {
+  const loadFolder = useCallback(async (
+    path: string,
+    media: 'image' | 'video',
+    preferredFile?: string,
+  ) => {
     try {
       const data = await api.browse(path, media === 'video', media)
       const nextFiles = data.files ?? []
@@ -321,7 +325,13 @@ function NewProjectDialog({
       setImageHere(data.image_count_here)
       setVideoHere(data.video_count_here ?? 0)
       setRoots(data.roots)
-      setSelectedFile(media === 'video' && nextFiles.length === 1 ? nextFiles[0].path : '')
+      const keep = (
+        media === 'video' && preferredFile
+        && nextFiles.some((f) => f.path === preferredFile)
+      ) ? preferredFile : ''
+      setSelectedFile(
+        keep || (media === 'video' && nextFiles.length === 1 ? nextFiles[0].path : ''),
+      )
       setError('')
     } catch (e) {
       setError(errorText(e))
@@ -493,6 +503,7 @@ function NewProjectDialog({
             <VideoOptionsFields
               value={videoOptions}
               onChange={(patch) => setVideoOptions((prev) => ({ ...prev, ...patch }))}
+              videoPath={selectedFile || undefined}
             />
           </div>
         )}
@@ -533,7 +544,7 @@ function NewProjectDialog({
             onClose={() => setPickerOpen(false)}
             onSelect={(info) => {
               setPickerOpen(false)
-              void loadFolder(info.path, mediaType)
+              void loadFolder(info.path, mediaType, info.file_path)
             }}
           />
         )}

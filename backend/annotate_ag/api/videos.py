@@ -17,7 +17,12 @@ from ..services import storage
 from ..services import video_media
 from ..services import video_store
 from ..services import video_tasks
-from ..video_schemas import VideoFrameEditIn, VideoPromptIn, VideoTrackPatch
+from ..video_schemas import (
+    VideoFrameEditIn,
+    VideoPlanPreviewIn,
+    VideoPromptIn,
+    VideoTrackPatch,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -162,6 +167,77 @@ def get_video(video_id: int) -> dict[str, Any]:
     _decorate_video(video)
     video["track_counts"] = video_store.video_track_counts(video_id)
     return {"video": video}
+
+
+@router.post("/video-plan-preview")
+def video_plan_preview(body: VideoPlanPreviewIn) -> dict[str, Any]:
+    """导入前预览规范分析帧网格（帧数/覆盖范围/预计缓存体积/截断与上限提示）。"""
+    try:
+        resolved = storage.resolve_under_roots(body.path)
+    except storage.PathNotAllowed as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail=f"视频文件不存在：{resolved}")
+    meta = video_media.probe_video(resolved)
+    if meta is None:
+        raise HTTPException(status_code=400, detail="无法读取视频元数据，请检查文件是否完整")
+    size_bytes = int(resolved.stat().st_size)
+    try:
+        opts = body.options.normalize()
+        plan = video_media.compute_analysis_plan(
+            {**meta, "size_bytes": size_bytes}, opts,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"视频参数无效：{exc}") from exc
+    limit = video_media.max_analysis_frames()
+    count = int(plan["analysis_frame_count"])
+    width = int(plan["analysis_width"] or meta.get("width") or 0)
+    height = int(plan["analysis_height"] or meta.get("height") or 0)
+    per_frame = max(
+        12_000,
+        int(width * height * video_media.ANALYSIS_FRAME_BYTES_PER_PIXEL),
+    )
+    probe_row = {**meta, "size_bytes": size_bytes}
+    proxy_reason = video_media.proxy_recommend_reason(probe_row)
+    proxy_rec = video_media.proxy_recommended(probe_row)
+    warnings: list[str] = []
+    requested_fps = float(plan.get("requested_analysis_fps") or plan["analysis_fps"])
+    if plan.get("fps_adjusted"):
+        warnings.append(
+            f"受 max_frames={plan.get('max_frames')} 限制，分析帧率已从 "
+            f"{requested_fps:.2f} fps 自动降为 {plan['analysis_fps']:.2f} fps，"
+            "以保留完整时间段。"
+        )
+    if plan.get("truncated"):
+        warnings.append(
+            f"受 max_frames={plan.get('max_frames')} 限制，仅覆盖 "
+            f"{plan['start_sec']:.1f}–{float(plan.get('end_sec') or 0):.1f}s"
+            f"（共 {count} 帧）；如需完整覆盖请提高 max_frames 或降低分析帧率。"
+        )
+    exceeds = bool(limit > 0 and count > limit)
+    if exceeds:
+        warnings.append(
+            f"预计 {count} 帧超过单任务安全上限 {limit} 帧"
+            "（worker.video.max_analysis_frames），标注任务会失败；"
+            "请降低分析帧率、调小 max_frames 或截取较短时间段。"
+        )
+    if proxy_rec and str(opts.get("proxy_mode") or "auto") != "never":
+        warnings.append(
+            f"建议生成浏览器代理（{proxy_reason}）：直接播放源文件可能卡顿，"
+            "代理仅用于网页播放，不影响分析帧与导出。"
+        )
+    return {
+        "path": str(resolved),
+        "probe": probe_row,
+        "plan": {k: v for k, v in plan.items() if k != "options"},
+        "max_analysis_frames": limit,
+        "exceeds_limit": exceeds,
+        "estimated_frame_bytes": per_frame,
+        "estimated_disk_bytes": per_frame * count,
+        "proxy_recommended": proxy_rec,
+        "proxy_recommend_reason": proxy_reason,
+        "warnings": warnings,
+    }
 
 
 @router.get("/videos/{video_id}/timing")

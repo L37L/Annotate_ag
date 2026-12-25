@@ -14,7 +14,6 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from .. import db
 from ..video_schemas import VideoExportIn, VideoExportSpec
 from . import repository as repo
 from . import storage
@@ -411,7 +410,6 @@ def _export_coco_video(snap: dict[str, Any], body: VideoExportIn,
         {"id": i + 1, "name": c["name"], "supercategory": ""}
         for i, c in enumerate(classes)
     ]
-    name_by_id = {int(c["id"]): c["name"] for c in classes}
     used_stems: set[str] = set()
 
     videos_json: list[dict[str, Any]] = []
@@ -803,7 +801,6 @@ def _export_overlay(snap: dict[str, Any], body: VideoExportIn,
                     canvas = cv2.resize(img, (tw, th))
                 else:
                     canvas = img.copy()
-                sx, sy = tw / float(aw), th / float(ah)
                 for tr, fr in entry["by_frame"].get(int(fi), []):
                     geom = _frame_geometry(video, fr, tw, th)
                     cid = int(tr["class_id"])

@@ -13,7 +13,7 @@ from annotate_ag import db
 from annotate_ag.agent import loop as loop_mod
 from annotate_ag.agent.llm import LLMResponse, ToolCall
 from annotate_ag.agent.loop import AgentLoop, AUTO_APPROVE_ACTIONS
-from annotate_ag.agent.tools import ToolRegistry
+from annotate_ag.agent.tools import ToolContext, ToolRegistry
 from annotate_ag.api import agent as agent_api
 from annotate_ag.services import agent_auto
 
@@ -99,6 +99,75 @@ def test_manual_mode_still_pauses_at_plan_card(tmp_project_db, monkeypatch):
     assert provider.calls == 1
 
 
+def test_auto_mode_tool_schemas_mark_internal_actions_auto():
+    """自动模式工具定义不能继续暗示“等用户确认”，且不向模型暴露 ask_human。"""
+    reg = ToolRegistry(ToolContext(
+        project_id="p1", session_id="s1", session_mode="auto",
+    ))
+    schemas = {s["function"]["name"]: s["function"] for s in reg.schemas()}
+
+    assert "ask_human" not in schemas
+    create = schemas["create_task"]["description"]
+    assert "自动模式" in create
+    assert "不会立刻开工" not in create
+    assert "不要等待用户确认" in create or "无需等待用户确认" in create
+    assert "自动模式" in schemas["start_training"]["description"]
+    assert "自动模式" in schemas["export_dataset"]["description"]
+
+    manual = {
+        s["function"]["name"]: s["function"]
+        for s in ToolRegistry(ToolContext(
+            project_id="p1", session_id="s1", session_mode="manual",
+        )).schemas()
+    }
+    assert "ask_human" in manual
+    assert "不会立刻开工" in manual["create_task"]["description"]
+
+
+def test_auto_mode_text_confirmation_is_nudged_and_continues(
+    tmp_project_db, monkeypatch,
+):
+    """模型只用文字问“是否建立全量任务”时，自动模式应追加提醒并继续执行。"""
+    repo = tmp_project_db["repo"]
+    project_id = tmp_project_db["project"]["id"]
+    _install_loop_cfg(monkeypatch)
+    real_execute = ToolRegistry.execute
+
+    def fake_execute(self, name, arguments):
+        if name == "create_task":
+            return _create_task_card()
+        return real_execute(self, name, arguments)
+
+    monkeypatch.setattr(ToolRegistry, "execute", fake_execute)
+    provider = _Provider([
+        LLMResponse(content="探测完成。是否建立全量标注任务？"),
+        LLMResponse(
+            content="现在开始建全量任务。",
+            tool_calls=[ToolCall("c1", "create_task", {"prompt": "ship"})],
+        ),
+    ])
+    session = repo.create_session(project_id, "自动纠偏", mode="auto")
+    sid = session["id"]
+    loop = AgentLoop(sid, provider=provider, memory=None)
+
+    out = loop.send("把船标出来")
+
+    assert provider.calls == 2
+    assert out.auto_wait and out.auto_wait["kind"] == "task"
+    cur = repo.get_session(sid)
+    assert cur["state"] == "waiting_task"
+    messages = repo.list_messages(sid, limit=200)
+    assert any(
+        m["role"] == "system" and "自动模式提醒" in m["content"]
+        for m in messages
+    )
+    assert any(
+        "自动模式提醒" in str(m.get("content") or "")
+        for m in provider.seen[1]
+    )
+    _assert_history_closed(repo, sid)
+
+
 def test_auto_mode_create_task_waits_then_resumes_to_export_card(
     tmp_project_db, monkeypatch,
 ):
@@ -176,6 +245,79 @@ def test_auto_mode_create_task_waits_then_resumes_to_export_card(
     assert final.paused is False
     assert out_dir.is_dir()
     assert repo.get_session(sid)["state"] == "active"
+
+
+def test_auto_mode_failed_task_notifies_root_cause_and_no_export(
+    tmp_project_db, monkeypatch,
+):
+    """任务全部失败时自动续跑：通知必须带根因并要求分析建议，不能继续导出。"""
+    from annotate_ag.services import media
+
+    repo = tmp_project_db["repo"]
+    project_id = tmp_project_db["project"]["id"]
+    _install_loop_cfg(monkeypatch)
+    image_id = tmp_project_db["image_ids"][0]
+    task = repo.create_task(
+        project_id,
+        {
+            "intent": "annotate",
+            "project_id": project_id,
+            "images": {"image_ids": [image_id]},
+            "classes": [{"name": "船", "name_en": "ship"}],
+            "method": {"type": "text_prompt", "prompt": "ship"},
+        },
+        image_ids=[image_id],
+    )
+    task_id = str(task["id"])
+    job = repo.jobs_for_task(task_id)[0]
+    boom = "CUDA out of memory: Tried to allocate 20.44 GiB"
+    repo.complete_job_and_advance(
+        int(job["id"]), task_id, {}, state="failed", error=boom,
+    )
+    task_now = repo.get_task(task_id)
+    assert task_now["state"] == "partial"
+    assert task_now["error"] and boom in task_now["error"]
+    summary = media.summarize_task(task_id)
+    assert summary["all_failed"] is True
+    assert summary["failure_reasons"]
+    assert summary["job_errors"][0]["error"] == boom
+
+    session = repo.create_session(project_id, "自动失败", mode="auto")
+    sid = session["id"]
+    repo.update_session(
+        sid, state="waiting_task", task_id=task_id,
+        auto_wait={"kind": "task", "id": task_id, "task_id": task_id,
+                   "action": "create_task"},
+    )
+    provider = _Provider([
+        LLMResponse(
+            content=(
+                "任务失败原因分析：显存不足（CUDA out of memory，尝试分配 20.44 GiB）。"
+                "建议降低分析帧率/分辨率或缩短时间段，确认 GPU 空闲后重试失败任务。"
+            ),
+        ),
+    ])
+    monkeypatch.setattr(loop_mod, "get_provider", lambda: provider)
+
+    assert agent_auto.step() == 1
+    assert provider.calls == 1
+    sent = json.dumps(provider.seen[0], ensure_ascii=False)
+    assert boom in sent
+    assert "不要调用 export_dataset" in sent
+    assert "failure_reasons" in sent and "job_errors" in sent
+    assert "随后调用 export_dataset 生成导出确认卡片" not in sent
+    cur = repo.get_session(sid)
+    assert cur["state"] == "active"
+    assert cur["pending_json"] is None
+    messages = repo.list_messages(sid, limit=200)
+    assert any(
+        m["role"] == "assistant" and "显存不足" in m["content"]
+        for m in messages
+    )
+    assert not any(
+        m["role"] == "system" and "随后调用 export_dataset 生成导出确认卡片" in m["content"]
+        for m in messages
+    )
 
 
 def test_auto_mode_ask_human_rejected_and_internal_delete_executes(

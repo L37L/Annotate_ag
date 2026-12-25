@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from ..db import query_all, query_one, rows_to_dicts
+from ..db import query_all, query_one
 from ..services import model_registry as mr
 from ..services import model_router as router_mod
 from ..services import model_training as training_mod

@@ -1,4 +1,8 @@
-import type { VideoImportOptions } from '../api/types'
+import { useEffect, useMemo, useState } from 'react'
+
+import { api } from '../api/client'
+import type { VideoImportOptions, VideoPlanPreview } from '../api/types'
+import { formatBytes } from '../utils/format'
 
 const FPS_CHOICES = [2, 5, 10, 15, 30]
 const MAX_SIDE_CHOICES = [0, 640, 960, 1280, 1920]
@@ -8,6 +12,8 @@ export interface VideoOptionsFieldsProps {
   onChange: (patch: Partial<VideoImportOptions>) => void
   showRecursive?: boolean
   disabled?: boolean
+  /** 已选视频文件路径：提供后调用后端 /api/video-plan-preview 显示预计帧数/覆盖范围/磁盘占用/警告 */
+  videoPath?: string
 }
 
 /**
@@ -19,13 +25,68 @@ export default function VideoOptionsFields({
   onChange,
   showRecursive = true,
   disabled = false,
+  videoPath,
 }: VideoOptionsFieldsProps) {
   const fps = value.analysis_fps ?? 'source'
   const maxSide = value.max_side ?? 1280
   const proxyMode = value.proxy_mode ?? 'auto'
   const proxySide = value.proxy_max_side ?? 1280
+  const startSec = value.start_sec ?? 0
+  const endSec = value.end_sec ?? null
+  const maxFrames = value.max_frames ?? 0
+  const recursive = value.recursive ?? true
   const fpsIsPreset = fps === 'source' || FPS_CHOICES.includes(Number(fps))
   const sideIsPreset = MAX_SIDE_CHOICES.includes(Number(maxSide))
+
+  const [preview, setPreview] = useState<VideoPlanPreview | null>(null)
+  const [previewError, setPreviewError] = useState('')
+  const [previewLoading, setPreviewLoading] = useState(false)
+
+  const previewPayload = useMemo(
+    () => ({
+      analysis_fps: fps,
+      max_side: maxSide,
+      start_sec: startSec,
+      end_sec: endSec,
+      max_frames: maxFrames,
+      proxy_mode: proxyMode,
+      proxy_max_side: proxySide,
+      recursive,
+    }),
+    [fps, maxSide, startSec, endSec, maxFrames, proxyMode, proxySide, recursive],
+  )
+
+  useEffect(() => {
+    if (!videoPath) {
+      setPreview(null)
+      setPreviewError('')
+      setPreviewLoading(false)
+      return
+    }
+    let cancelled = false
+    setPreviewLoading(true)
+    const timer = window.setTimeout(() => {
+      void api
+        .previewVideoPlan({ path: videoPath, options: previewPayload })
+        .then((res) => {
+          if (cancelled) return
+          setPreview(res)
+          setPreviewError('')
+        })
+        .catch((err) => {
+          if (cancelled) return
+          setPreview(null)
+          setPreviewError(err instanceof Error ? err.message : '无法预览分析帧网格')
+        })
+        .finally(() => {
+          if (!cancelled) setPreviewLoading(false)
+        })
+    }, 250)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [videoPath, previewPayload])
 
   return (
     <div className="video-options">
@@ -111,7 +172,10 @@ export default function VideoOptionsFields({
             value={value.max_frames ?? 0}
             onChange={(e) => onChange({ max_frames: Math.max(0, Number(e.target.value) || 0) })}
           />
-          <span className="muted small">防止超长视频占满磁盘/显存；超出部分截断</span>
+          <span className="muted small">
+            防止超长视频占满磁盘/显存；原始帧率超限时自动降低帧率覆盖完整时间段，
+            显式帧率超限时截断到实际覆盖范围
+          </span>
         </label>
 
         <label className="field">
@@ -154,6 +218,43 @@ export default function VideoOptionsFields({
           </label>
         )}
       </div>
+      {videoPath && (
+        <div className={`video-options-preview${preview?.exceeds_limit ? ' danger' : ''}`}>
+          {previewLoading && !preview ? (
+            <span className="muted small">正在计算分析帧网格…</span>
+          ) : previewError ? (
+            <span className="warn small">分析网格预览失败：{previewError}</span>
+          ) : preview ? (
+            <>
+              <div className="small video-options-preview-line">
+                预计 <strong>{preview.plan.analysis_frame_count}</strong> 帧 @{' '}
+                {preview.plan.analysis_fps.toFixed(2)} fps ·{' '}
+                {preview.plan.analysis_width}×{preview.plan.analysis_height} · 覆盖{' '}
+                {preview.plan.start_sec.toFixed(1)}–
+                {Number(preview.plan.end_sec ?? preview.probe.duration).toFixed(1)}s
+                （源视频 {preview.probe.duration.toFixed(1)}s ·{' '}
+                {preview.probe.fps.toFixed(2)} fps · {formatBytes(preview.probe.size_bytes)}）
+                · 分析帧缓存约 {formatBytes(preview.estimated_disk_bytes)}
+              </div>
+              {preview.plan.fps_adjusted && (
+                <div className="warn small">
+                  原始帧率 {preview.plan.requested_analysis_fps.toFixed(2)} fps 预计{' '}
+                  {preview.plan.requested_frame_count} 帧，超过 max_frames 上限，已自动降为{' '}
+                  {preview.plan.analysis_fps.toFixed(2)} fps 以覆盖完整时间段。
+                </div>
+              )}
+              {preview.warnings.map((w, i) => (
+                <div
+                  key={i}
+                  className={`small${preview.exceeds_limit ? ' warn' : ' muted'}`}
+                >
+                  {w}
+                </div>
+              ))}
+            </>
+          ) : null}
+        </div>
+      )}
       <p className="muted small video-options-note">
         以上参数在导入时确定该视频的规范分析帧网格（帧率、时间范围、分辨率、最大帧数）；
         自动跟踪和交互新增都会写入同一套帧索引，之后可在项目设置里调整默认值。

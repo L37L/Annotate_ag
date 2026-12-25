@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -166,11 +165,25 @@ class VideoJobRunner(threading.Thread):
 
         video = dict(job.get("video") or {})
         project_id = str(video.get("project_id") or "")
+        limit = int(video_media.max_analysis_frames() or 0)
+        planned = int(video.get("analysis_frame_count") or 0)
+        if limit > 0 and planned > limit:
+            raise RuntimeError(
+                f"视频分析帧数 {planned} 超过单任务安全上限 {limit}"
+                "（worker.video.max_analysis_frames）。请降低分析帧率（analysis_fps）、"
+                "调小 max_frames 或截取较短时间段后重新导入项目。"
+            )
         frames_dir, manifest = video_media.ensure_analysis_frames(project_id, video)
+        actual = int(manifest.get("frame_count") or video.get("analysis_frame_count") or 0)
+        if limit > 0 and actual > limit:
+            raise RuntimeError(
+                f"视频实际解码帧数 {actual} 超过单任务安全上限 {limit}"
+                "（worker.video.max_analysis_frames）。请降低分析帧率或缩短分析时间段。"
+            )
         # 以实际解码结果为准（ffmpeg 缩放取整可能与预估差 1px）
         video["analysis_width"] = int(manifest.get("analysis_width") or video.get("analysis_width") or 0)
         video["analysis_height"] = int(manifest.get("analysis_height") or video.get("analysis_height") or 0)
-        video["analysis_frame_count"] = int(manifest.get("frame_count") or video.get("analysis_frame_count") or 0)
+        video["analysis_frame_count"] = actual
         return frames_dir, video
 
     def _execute(self, job: dict[str, Any]) -> None:

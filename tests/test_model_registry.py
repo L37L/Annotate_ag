@@ -212,15 +212,18 @@ def test_shadow_router_recommends_without_changing_binding(reg, monkeypatch):
     from annotate_ag.services import repository as repo
 
     cfg, mr = reg
-    imgdir = cfg.root / "images"; imgdir.mkdir(exist_ok=True)
-    p = imgdir / "a.png"; Image.new("RGB", (100, 100)).save(p)
+    imgdir = cfg.root / "images"
+    imgdir.mkdir(exist_ok=True)
+    p = imgdir / "a.png"
+    Image.new("RGB", (100, 100)).save(p)
     project = repo.create_project("p", str(imgdir))
     repo.add_class(project["id"], name="person", name_en="person")
     mr.ensure_default_binding(project["id"], cfg)
     _fake_delta(cfg, mr, "delta-a", threshold=0.62)
     # 加 domain_tags 以便域文本生成
     mpath = cfg.registry / "models" / "delta-a" / "manifest.json"
-    m = json.loads(mpath.read_text()); m["domain_tags"] = ["nighttime", "pedestrian"]
+    m = json.loads(mpath.read_text())
+    m["domain_tags"] = ["nighttime", "pedestrian"]
     mpath.write_text(json.dumps(m))
     mr.sync_artifact(m)
     iid = db_insert_image(project["id"], p)
@@ -281,14 +284,17 @@ def _auto_router_env(reg, monkeypatch, *, enable=True, n=40):
     from annotate_ag.services import repository as repo
 
     cfg, mr = reg
-    imgdir = cfg.root / "images_auto"; imgdir.mkdir(exist_ok=True)
+    imgdir = cfg.root / "images_auto"
+    imgdir.mkdir(exist_ok=True)
     project = repo.create_project("auto", str(imgdir))
     repo.add_class(project["id"], name="person", name_en="person")
     mr.ensure_default_binding(project["id"], cfg)
     _fake_delta(cfg, mr, "delta-a", threshold=0.62)
     mpath = cfg.registry / "models" / "delta-a" / "manifest.json"
-    m = json.loads(mpath.read_text()); m["domain_tags"] = ["nighttime", "pedestrian"]
-    mpath.write_text(json.dumps(m)); mr.sync_artifact(m)
+    m = json.loads(mpath.read_text())
+    m["domain_tags"] = ["nighttime", "pedestrian"]
+    mpath.write_text(json.dumps(m))
+    mr.sync_artifact(m)
     for i in range(n):
         fp = imgdir / f"a{i}.png"
         Image.new("RGB", (100, 100)).save(fp)

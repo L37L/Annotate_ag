@@ -81,6 +81,10 @@ function frameToTime(
   return Math.max(0, t)
 }
 
+const FRAME_TIME_EPS = 1e-3
+// 程序 seek 的保护窗口：超时仍未等到 seeked 就放弃 pending，避免永久抑制帧号回报。
+const PENDING_SEEK_TTL_MS = 2000
+
 function timeToFrame(
   video: VideoRow,
   time: number,
@@ -91,10 +95,11 @@ function timeToFrame(
     // start_times[i] 是分析帧 i 对应播放帧的起始 PTS：找最后一个 <= time 的边界。
     const arr = timing.start_times
     const capped = Math.min(last, arr.length - 1)
-    if (time < arr[0] - 1e-3) return 0
+    if (time < arr[0] - FRAME_TIME_EPS) return 0
     let lo = 0
     let hi = capped
-    const probe = time + 5e-4
+    // 加一个略大于浮点误差的 epsilon，避免 mediaTime 与起始 PTS 刚好相等时落到上一帧。
+    const probe = time + FRAME_TIME_EPS
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1
       if (arr[mid] <= probe) lo = mid
@@ -104,7 +109,7 @@ function timeToFrame(
   }
   const fps = analysisFps(video)
   const start = Number(video.start_sec || 0)
-  return Math.max(0, Math.min(last, Math.floor((time - start) * fps + 1e-3)))
+  return Math.max(0, Math.min(last, Math.floor((time - start) * fps + FRAME_TIME_EPS)))
 }
 
 function normalizeBox(a: number, b: number, max: number): [number, number] {
@@ -145,6 +150,8 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const lastReportedRef = useRef(frameIndex)
+  const playingRef = useRef(false)
+  const pendingSeekRef = useRef<{ frame: number; time: number; at: number } | null>(null)
   const maskCacheRef = useRef<Map<string, Rle | null>>(new Map())
   const [playing, setPlaying] = useState(false)
   const [rate, setRate] = useState(1)
@@ -197,9 +204,17 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
   const canPlay = proxyReady || browserPlayable
   const streamVersion = `${video.stream_version || `${video.proxy_state || 'none'}-${video.updated_at || 0}`}-${reloadNonce}`
   const prevCanPlayRef = useRef(canPlay)
+  const prevProxyReadyRef = useRef(proxyReady)
   const autoPlayOnReadyRef = useRef(false)
-  // 在 render 阶段同步记录「等待代理 -> 可播放」的切换：onLoadedMetadata 可能
-  // 在 passive effect 之前触发，放到 effect 里会错过自动起播。
+  // 在 render 阶段同步记录「等待代理 -> 可播放」/「源视频 -> 代理」的切换：
+  // onLoadedMetadata 可能在 passive effect 之前触发，放到 effect 里会错过自动起播。
+  // 若源视频原本正在播放、代理就绪后重挂载，也应继续从当前帧播放。
+  if (prevProxyReadyRef.current !== proxyReady) {
+    if (proxyReady && (playing || !prevCanPlayRef.current)) {
+      autoPlayOnReadyRef.current = true
+    }
+    prevProxyReadyRef.current = proxyReady
+  }
   if (prevCanPlayRef.current !== canPlay) {
     if (!prevCanPlayRef.current && canPlay && video.proxy_state === 'ready') {
       autoPlayOnReadyRef.current = true
@@ -217,6 +232,44 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
       }
     },
     [maxFrame, onFrameChange],
+  )
+
+  /**
+   * 程序化 seek：记录目标帧与目标时间，避免浏览器 seeked/ended 事件把帧号
+   * 改回旧值或最后一帧；同时把目标时间限制在媒体末尾之前，防止暂停时定位
+   * 靠近结尾触发 ended 自锁。
+   */
+  const applyVideoSeek = useCallback(
+    (v: HTMLVideoElement, frame: number): number => {
+      const clamped = Math.max(0, Math.min(maxFrame, Math.floor(frame)))
+      const target = frameToTime(video, clamped, timing)
+      if (!Number.isFinite(target)) return clamped
+      let safe = Math.max(0, target)
+      const duration = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0
+      if (duration > 0) {
+        const fps = Math.max(0.1, analysisFps(video))
+        const guard = Math.min(0.25, Math.max(0.02, 0.5 / fps))
+        const lastSafe = Math.max(0, duration - guard)
+        if (safe >= duration - 1e-3 || safe > lastSafe) safe = lastSafe
+      }
+      const sameTime = Math.abs(v.currentTime - safe) <= 1e-3
+      const pending = pendingSeekRef.current
+      if (sameTime) {
+        if (
+          pending &&
+          pending.frame === clamped &&
+          Date.now() - pending.at < PENDING_SEEK_TTL_MS
+        ) {
+          return clamped
+        }
+        pendingSeekRef.current = null
+        return clamped
+      }
+      pendingSeekRef.current = { frame: clamped, time: safe, at: Date.now() }
+      v.currentTime = safe
+      return clamped
+    },
+    [maxFrame, timing, video],
   )
 
   // 拉取实际播放文件（代理/源视频）的帧时序映射；代理就绪/切换源后重新获取。
@@ -252,12 +305,20 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
   // currentTime 已前进，回写会反复 seek 导致明显卡顿；仅在暂停时对齐。
   useEffect(() => {
     const v = videoRef.current
-    if (!v || playing) return
+    if (!v || playing || playingRef.current) return
     if (frameIndex !== lastReportedRef.current) lastReportedRef.current = frameIndex
     if (v.readyState < 1) {
       // metadata 还没加载完，由 onLoadedMetadata 应用 frameIndex
       lastReportedRef.current = frameIndex
       return
+    }
+    if (v.seeking) return
+    const pending = pendingSeekRef.current
+    if (pending) {
+      if (pending.frame === frameIndex && Date.now() - pending.at < PENDING_SEEK_TTL_MS) {
+        return
+      }
+      pendingSeekRef.current = null
     }
     if (timing && timing.start_times.length > 0) {
       const idx = Math.max(0, Math.min(timing.start_times.length - 1, frameIndex))
@@ -272,20 +333,17 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
       // 因为 currentTime 偏离帧中心半帧而把画面往回跳。
       const inside =
         Number.isFinite(lo) &&
-        t >= lo - 1e-3 &&
+        t >= lo - FRAME_TIME_EPS &&
         (!Number.isFinite(hiRaw) || t < hiRaw - 1e-4)
-      if (!inside) {
-        const target = frameToTime(video, idx, timing)
-        if (Number.isFinite(target)) v.currentTime = target
-      }
+      if (!inside) applyVideoSeek(v, frameIndex)
       return
     }
     const target = frameToTime(video, frameIndex, timing)
     const fps = analysisFps(video)
-    if (Math.abs(v.currentTime - target) > 1.1 / fps) {
-      v.currentTime = target
+    if (Math.abs(v.currentTime - target) > Math.min(1.1 / fps, 0.25)) {
+      applyVideoSeek(v, frameIndex)
     }
-  }, [frameIndex, video, maxFrame, playing, timing])
+  }, [frameIndex, video, maxFrame, playing, timing, applyVideoSeek])
 
   // 播放中定时向父组件汇报帧号（限速约 10 次/秒，避免高频重渲染）。
   // 优先使用 rVFC 回调确认的呈现帧号，而不是可能领先于画面的 currentTime。
@@ -319,10 +377,16 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
   }, [rate])
 
   useEffect(() => {
+    playingRef.current = playing
+  }, [playing])
+
+  useEffect(() => {
     setMediaError('')
     setPlaying(false)
+    playingRef.current = false
     setAutoMuted(false)
     presentedFrameRef.current = -1
+    pendingSeekRef.current = null
   }, [video.id, streamVersion])
 
 
@@ -337,21 +401,25 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
   const seekFrame = useCallback(
     (fi: number, keepPlaying = false) => {
       const v = videoRef.current
-      const clamped = Math.max(0, Math.min(maxFrame, fi))
-      const wasPlaying = Boolean(keepPlaying && v && !v.paused)
+      const clamped = Math.max(0, Math.min(maxFrame, Math.floor(fi)))
+      const wasPlaying = Boolean(keepPlaying && v && !v.paused && !v.ended)
       const changed = clamped !== lastReportedRef.current
       if (v) {
-        if (!wasPlaying) v.pause()
+        if (!wasPlaying) {
+          if (!v.paused) v.pause()
+        }
         if (v.readyState >= 1) {
-          const target = frameToTime(video, clamped, timing)
-          if (Number.isFinite(target)) v.currentTime = target
+          applyVideoSeek(v, clamped)
+        } else {
+          // metadata 未加载时记录目标帧，由 onLoadedMetadata 应用
+          pendingSeekRef.current = { frame: clamped, time: 0, at: Date.now() }
         }
       }
       lastReportedRef.current = clamped
+      presentedFrameRef.current = clamped
       if (changed) {
         // 目标帧叠层尚未就绪时先清掉旧帧残影，避免新画面配旧框/旧掩码。
         clearOverlayCanvas()
-        presentedFrameRef.current = clamped
         if (wasPlaying) playbackFrameRef.current = -1
       }
       onFrameChange(clamped)
@@ -362,7 +430,7 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
         void v.play().catch(() => undefined)
       }
     },
-    [clearOverlayCanvas, maxFrame, onFrameChange, timing, video],
+    [applyVideoSeek, clearOverlayCanvas, maxFrame, onFrameChange],
   )
 
   useImperativeHandle(
@@ -809,6 +877,11 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
     const currentVideo = () => videoRef.current as FrameVideo | null
     const consume = (time: number) => {
       if (cancelled) return
+      const pending = pendingSeekRef.current
+      if (pending) {
+        if (Date.now() - pending.at < PENDING_SEEK_TTL_MS) return
+        pendingSeekRef.current = null
+      }
       try {
         const fi = timeToFrame(video, time, timing)
         if (fi === playbackFrameRef.current) return
@@ -1000,8 +1073,12 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget
                 v.playbackRate = rate
-                const target = frameToTime(video, frameIndex, timing)
-                if (target > 0) v.currentTime = target
+                const pending = pendingSeekRef.current
+                const targetFrame =
+                  pending && Date.now() - pending.at < PENDING_SEEK_TTL_MS
+                    ? pending.frame
+                    : frameIndex
+                applyVideoSeek(v, targetFrame)
                 setLayoutTick((x) => x + 1)
                 if (autoPlayOnReadyRef.current) {
                   autoPlayOnReadyRef.current = false
@@ -1017,30 +1094,73 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
                 }
               }}
               onLoadedData={() => setLayoutTick((x) => x + 1)}
-              onPlay={() => setPlaying(true)}
+              onPlay={() => {
+                playingRef.current = true
+                setPlaying(true)
+              }}
               onPause={() => {
+                playingRef.current = false
                 setPlaying(false)
                 const v = videoRef.current
+                if (!v || v.ended) return
+                const pending = pendingSeekRef.current
+                if (pending && Date.now() - pending.at < PENDING_SEEK_TTL_MS) return
+                if (v.seeking) return
                 if (presentedFrameRef.current >= 0) {
                   reportFrame(presentedFrameRef.current)
-                } else if (v) {
+                } else {
                   reportFrame(timeToFrame(video, v.currentTime, timing))
                 }
               }}
               onTimeUpdate={(e) => {
-                if (!playing) {
-                  reportFrame(timeToFrame(video, e.currentTarget.currentTime, timing))
+                if (playingRef.current) return
+                const v = e.currentTarget
+                if (v.seeking) return
+                const pending = pendingSeekRef.current
+                if (pending) {
+                  if (Date.now() - pending.at < PENDING_SEEK_TTL_MS) return
+                  pendingSeekRef.current = null
                 }
+                reportFrame(timeToFrame(video, v.currentTime, timing))
               }}
               onSeeked={(e) => {
+                const v = e.currentTarget
+                const pending = pendingSeekRef.current
+                if (pending) {
+                  const age = Date.now() - pending.at
+                  const fps = Math.max(0.1, analysisFps(video))
+                  const tolerance = Math.max(0.05, 0.5 / fps)
+                  if (age > PENDING_SEEK_TTL_MS) {
+                    pendingSeekRef.current = null
+                  } else if (Math.abs(v.currentTime - pending.time) > tolerance) {
+                    // 旧 seek 的 seeked 事件或浏览器还未到达最新目标：忽略，
+                    // 等目标时间对应的 seeked 再回报，避免把帧号改回最后一帧。
+                    return
+                  } else {
+                    pendingSeekRef.current = null
+                    presentedFrameRef.current = pending.frame
+                    reportFrame(pending.frame)
+                    return
+                  }
+                }
                 // 播放中 seek 由 rVFC/消费循环汇报呈现帧，避免用过期的 currentTime；
                 // 暂停时 onSeeked 用于校准帧号。
-                if (!playing) {
-                  reportFrame(timeToFrame(video, e.currentTarget.currentTime, timing))
+                if (!playingRef.current) {
+                  const fi = timeToFrame(video, v.currentTime, timing)
+                  presentedFrameRef.current = fi
+                  reportFrame(fi)
                 }
               }}
               onEnded={() => {
+                playingRef.current = false
                 setPlaying(false)
+                const pending = pendingSeekRef.current
+                if (pending && Date.now() - pending.at < PENDING_SEEK_TTL_MS) {
+                  // 程序化 seek 触发的 ended（如定位到末尾附近）：保持目标帧，
+                  // 不无条件跳到最后一帧造成时间轴自锁。
+                  return
+                }
+                pendingSeekRef.current = null
                 presentedFrameRef.current = maxFrame
                 reportFrame(maxFrame)
               }}
@@ -1230,6 +1350,28 @@ const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(function VideoS
               >
                 开启声音
               </button>
+            )}
+            {!proxyReady && browserPlayable && video.proxy_state !== 'pending' && (
+              <button
+                type="button"
+                className="btn-ghost tiny"
+                disabled={regenerating}
+                title={
+                  video.proxy_recommend_reason
+                    ? `源视频${video.proxy_recommend_reason}，生成 H.264 代理可减少播放卡顿`
+                    : '生成 H.264 低码率代理以提升播放流畅度'
+                }
+                onClick={() => void startRegenerateProxy()}
+              >
+                {regenerating
+                  ? '提交中…'
+                  : video.proxy_state === 'failed'
+                    ? '重新生成加速代理'
+                    : '生成加速代理'}
+              </button>
+            )}
+            {!proxyReady && browserPlayable && video.proxy_state === 'pending' && (
+              <span className="muted small">加速代理生成中…</span>
             )}
             <span className="muted small">
               {!canPlay

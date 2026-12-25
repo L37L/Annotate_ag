@@ -37,6 +37,7 @@ import type {
   VideoOperation,
   VideoOverlayAnnotation,
   VideoPlaybackTiming,
+  VideoPlanPreview,
   VideoImportOptions,
   VideoRow,
   VideoTrack,
@@ -485,6 +486,8 @@ export const api = {
     request<VideoPlaybackTiming>(`/api/videos/${videoId}/timing`),
   regenerateVideoProxy: (videoId: number) =>
     post<{ ok: boolean; video: VideoRow }>(`/api/videos/${videoId}/proxy`, {}),
+  previewVideoPlan: (body: { path: string; options: Partial<VideoImportOptions> }) =>
+    post<VideoPlanPreview>('/api/video-plan-preview', body),
   videoStreamUrl: (videoId: number, version?: string) =>
     `/api/videos/${videoId}/stream${version ? `?v=${encodeURIComponent(version)}` : ''}`,
   videoThumbUrl: (videoId: number, bust?: number) =>

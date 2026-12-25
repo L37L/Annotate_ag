@@ -75,20 +75,61 @@ _AUTO_MODE_CONTEXT = """
   合理默认值并继续。确实无法继续时，直接结束并说明原因。
 - 在调用 `create_task` 等昂贵动作前，先用一段简洁文字给出计划（类别、阈值、范围、是否分块），
   随即调用工具执行。
+- 用户已给出类别和范围时，探测完成后直接调用 `create_task`：未指定分批范围就不传
+  `limit`/`offset`/`tail`（即全量），**禁止**只输出文字询问“是否建立全量标注任务”“是否开始/
+  继续/请确认”而结束本轮；系统会自动批准创建并等待后台完成。类别不明确或阈值有多档时也由你
+  自行采用合理默认值/推荐值继续，不要向用户提问。
 - 建任务或提交训练后，系统会自动等待后台完成并在完成后发来系统通知；**不要**自己反复轮询
   `get_task_status` / `get_training_status`。
 - 收到标注任务完成通知后，先检查状态与结果：任务成功完成（或部分失败但已有可用结果且符合需求）
-  时调用 `export_dataset` 生成导出确认卡片；任务失败/取消时不要导出旧标注，先如实汇报。
+  时调用 `export_dataset` 生成导出确认卡片；任务失败/取消（尤其是所有作业都失败、`all_failed=true`）
+  时禁止调用 `export_dataset`，也不要只输出正常流程的结果卡片或笼统说失败：必须根据
+  `error`/`failure_reasons`/`job_errors` 分析最可能的原因，并给出具体可执行的排查、修复和重试建议。
   导出属于外部边界，仍会挂起等待用户点击确认；在用户确认前不得声称已经导出，也不要重复生成导出卡片。
 - 若用户要求「微调模型后重新标注」：先检查训练条件并调用 `start_training`；收到**训练完成**
   通知后先用 `get_training_status`/`get_model_state` 检查各类别闸门与当前模型绑定（需要切换时
   可调用 `select_model`，系统会自动批准），再按用户要求的范围为重新标注调用
   `probe_prompt`（如有需要）和 `create_task`；等重新标注任务完成通知后再生成导出确认卡片。
   **不要在训练刚结束时直接导出旧标注，也不要跳过重新标注。**
-- 任务或训练失败/部分失败时如实汇报；不要重复创建相同的任务或训练。
+- 任务或训练失败/部分失败时如实汇报，并优先分析失败原因（结合 error/failure_reasons/job_errors/日志线索）
+  给出下一步建议；不要重复创建相同的任务或训练。
 """
 
 _AUTO_NOTICE_PREFIX = "【系统通知】"
+
+#: 自动模式下模型以纯文字反问确认时，最多自动纠偏继续几次（防止坏循环）。
+MAX_AUTO_NUDGES = 2
+_AUTO_CONFIRM_PATTERNS = (
+    "请确认", "确认一下", "请回复", "等你确认", "等您确认", "等待确认",
+    "是否确认", "是否建立", "要不要建立", "是否创建", "要不要创建", "是否新建", "要不要新建",
+    "是否开始", "要不要开始", "是否启动", "要不要启动", "是否提交", "要不要提交",
+    "是否执行", "要不要执行", "是否运行", "要不要运行", "是否导出", "要不要导出",
+    "是否删除", "要不要删除", "是否切换", "要不要切换", "是否回滚", "要不要回滚",
+    "确定建立", "确定创建", "确定开始", "确认建立", "确认创建", "确认开始",
+    "需要我建", "要我建", "需要我创建", "要我创建",
+)
+
+
+def _auto_confirmation_question(text: str) -> bool:
+    """识别模型「是否建立全量标注任务？」这类纯文字反问。
+
+    自动模式下这种回复不会触发 needs_confirmation 工具的自动批准，只会让会话
+    停在 active 等用户回话；因此需要识别出来并自动追加提示让模型继续。
+    """
+    t = str(text or "").strip()
+    if not t or len(t) > 1200:
+        return False
+    if any(pattern in t for pattern in _AUTO_CONFIRM_PATTERNS):
+        return True
+    if any(p in t for p in (
+        "要不要我", "需要我帮", "要我帮", "是否需要", "是否要",
+        "需不需要", "能不能", "能否开始", "能否创建",
+    )):
+        return any(v in t for v in (
+            "建立", "创建", "新建", "开始", "启动", "执行", "运行",
+            "提交", "导出", "删除", "切换", "回滚",
+        ))
+    return False
 
 
 def _system_notice_message(content: str) -> dict[str, Any]:
@@ -625,6 +666,7 @@ class AgentLoop:
             session_id=self.session_id,
             draft_spec=self.session.get("spec_json") or {},
             cancel_event=cancel,
+            session_mode=session_mode,
         )
         # 探测与建任务常常不在同一轮；从已落库的工具消息恢复 probe 统计，
         # 否则 create_task 拿不到复核校准值（校准必须来自本任务的 probe）。
@@ -650,6 +692,7 @@ class AgentLoop:
         # 自动模式进入后台等待（任务/训练）时设置；循环结束按此更新会话状态。
         auto_wait_state = ""
         auto_wait_payload: dict[str, Any] | None = None
+        auto_nudges = 0
 
         for round_index in range(MAX_TOOL_ROUNDS):
             if cancel.is_set():
@@ -721,6 +764,28 @@ class AgentLoop:
             })
 
             if not resp.has_tool_calls:
+                # 自动模式下模型有时仍会在文字里反问「是否建立全量任务？」；
+                # 纯文字反问不会触发 needs_confirmation 自动批准，会直接让会话停下。
+                # 有限次数内自动追加系统提醒，让模型按自动模式直接调用工具继续。
+                if (
+                    session_mode == "auto"
+                    and auto_nudges < MAX_AUTO_NUDGES
+                    and not (max_tokens and _usage_tokens(out.usage) >= max_tokens)
+                    and _auto_confirmation_question(resp.content)
+                ):
+                    auto_nudges += 1
+                    note = (
+                        "自动模式提醒：刚才的回复是在向用户询问确认，但自动模式不能停下来"
+                        "等用户确认。请根据用户原始指令和已有探测结果直接继续：需要建标注任务/"
+                        "训练/模型操作时立即调用对应工具（系统会自动批准并执行）；需要导出时"
+                        "调用 export_dataset 生成导出确认卡片；只有确实无法继续时才说明原因并结束。"
+                    )
+                    repo.append_message(
+                        self.session_id, "system", content=note, name="auto",
+                    )
+                    messages.append(_system_notice_message(note))
+                    self._emit("auto_nudge", {"attempt": auto_nudges})
+                    continue
                 out.reply = resp.content
                 final_reply_persisted = bool(resp.content)
                 break

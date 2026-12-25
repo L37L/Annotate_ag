@@ -195,7 +195,6 @@ def load_delta_tensors(root: Path, manifest: dict[str, Any]) -> dict[str, Any]:
         return {}
     from safetensors.torch import load_file
 
-    mid = str(manifest["model_id"])
     path = root / str(manifest["delta_path"])
     try:
         tensors = load_file(str(path), device="cpu")
@@ -478,7 +477,6 @@ def ensure_default_binding(project_id: str, cfg=None) -> dict[str, Any]:
     """建项目时写基座 provisional 绑定（幂等）。"""
     if not model_memory_enabled(cfg):
         return {}
-    root = registry_root_from_config(cfg)
     base = ensure_base(cfg)
     if not base:
         raise ModelRegistryError("基座登记失败")

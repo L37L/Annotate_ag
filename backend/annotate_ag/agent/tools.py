@@ -80,6 +80,8 @@ class ToolContext:
     draft_spec: dict[str, Any] = field(default_factory=dict)
     # 用户点「停止」时由 loop 设置；长循环（probe）需定期检查
     cancel_event: Any = None
+    # 会话模式 manual|auto：自动模式下工具描述/结果提示不能要求用户确认内部动作
+    session_mode: str = "manual"
     # 最近一次 probe 统计，按 (prompt, tiling) 缓存；create_task 用它自动
     # 生成复核校准值，避免让 LLM 手抄数字。
     probe_cache: dict[tuple[str, bool], dict[str, Any]] = field(default_factory=dict)
@@ -988,6 +990,97 @@ def tool_schemas() -> list[dict[str, Any]]:
     ]
 
 
+# 自动模式下工具描述需要强调“系统会自动批准”，否则模型仍按手动模式在文字里反问。
+_AUTO_MODE_TOOL_PREFIX = {
+    "create_task": (
+        "【自动模式】调用后系统会立即自动批准并创建任务（随后等待后台完成），"
+        "不要等待用户确认，也禁止只输出文字询问是否建立全量/开始标注任务。"
+    ),
+    "create_comparison": (
+        "【自动模式】调用后系统会自动批准并创建对比任务；不要等待用户确认。"
+    ),
+    "delete_annotations": (
+        "【自动模式】调用后系统会自动批准并执行删除（可恢复）；不要等待用户确认。"
+    ),
+    "delete_tracks": (
+        "【自动模式】调用后系统会自动批准并执行轨道删除（可恢复）；不要等待用户确认。"
+    ),
+    "start_training": (
+        "【自动模式】调用后系统会自动批准并提交训练入队；不要等待用户确认。"
+    ),
+    "select_model": (
+        "【自动模式】调用后系统会自动批准并切换模型；不要等待用户确认。"
+    ),
+    "rollback_model": (
+        "【自动模式】调用后系统会自动批准并回滚模型；不要等待用户确认。"
+    ),
+    "set_model_automation": (
+        "【自动模式】调用后系统会自动批准并修改自动化设置；不要等待用户确认。"
+    ),
+    "export_dataset": (
+        "【自动模式】导出仍属于外部边界：调用后生成导出确认卡片，"
+        "仍须用户点击确认后才写盘；请直接调用本工具，不要在文字里逐项询问导出参数。"
+    ),
+}
+
+_AUTO_MODE_TOOL_REPLACEMENTS = (
+    (
+        "生成一张「标注计划卡片」等用户确认。**不会立刻开工**——用户在前端点头后任务才真正创建。",
+        "（自动模式）调用后由系统自动批准并立即创建任务，无需等待用户确认。",
+    ),
+    (
+        "生成一张「对比任务」确认卡片：",
+        "（自动模式）调用后系统自动批准并创建对比任务：",
+    ),
+    (
+        "用户确认后才真正创建；",
+        "无需等待用户确认；",
+    ),
+    (
+        "**不会立即执行**：会生成确认卡片，用户在前端点头后才真正删除。",
+        "（自动模式）调用后由系统自动批准并执行软删除，无需等待用户确认。",
+    ),
+    (
+        "**不会立即执行**：会生成确认卡片，用户确认后才真正删除。",
+        "（自动模式）调用后由系统自动批准并执行软删除，无需等待用户确认。",
+    ),
+    (
+        "（必须经用户确认后才会入队）",
+        "（自动模式：调用后由系统自动批准入队）",
+    ),
+    (
+        "（必须经用户确认）",
+        "（自动模式：调用后由系统自动批准执行）",
+    ),
+    (
+        "调用后请把处理范围、类别、阈值（及视频提示帧）清楚地告诉用户。",
+        "先用简洁文字说明处理范围、类别、阈值（及视频提示帧），随即调用本工具；不要询问用户是否创建。",
+    ),
+)
+
+
+def _auto_mode_tool_schemas(schemas: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """自动模式工具定义：去掉 ask_human，并把“等用户确认”的说明改为自动批准。"""
+    out: list[dict[str, Any]] = []
+    for schema in schemas:
+        fn = schema.get("function") or {}
+        name = str(fn.get("name") or "")
+        if name == "ask_human":
+            # 自动模式不能向用户提问；不提供给模型，避免它选择这个工具后卡住。
+            continue
+        desc = str(fn.get("description") or "")
+        for old, new in _AUTO_MODE_TOOL_REPLACEMENTS:
+            desc = desc.replace(old, new)
+        prefix = _AUTO_MODE_TOOL_PREFIX.get(name)
+        if prefix:
+            desc = prefix + desc
+        if desc != str(fn.get("description") or ""):
+            out.append({**schema, "function": {**fn, "description": desc}})
+        else:
+            out.append(schema)
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # 模型/训练结果精简
 # --------------------------------------------------------------------------- #
@@ -1117,8 +1210,23 @@ class ToolRegistry:
     def is_video(self) -> bool:
         return self.media_type == "video"
 
+    @property
+    def is_auto_mode(self) -> bool:
+        return str(self.ctx.session_mode or "manual").strip().lower() == "auto"
+
+    def _auto_mode_hint(self, text: str = "") -> str:
+        if not self.is_auto_mode:
+            return ""
+        body = text or (
+            "内部动作由系统自动批准执行；不要等待用户确认，直接调用工具继续。"
+        )
+        return f"\n【自动模式】{body}"
+
     def schemas(self) -> list[dict[str, Any]]:
-        return tool_schemas()
+        schemas = tool_schemas()
+        if self.is_auto_mode:
+            return _auto_mode_tool_schemas(schemas)
+        return schemas
 
     def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """执行一个工具。异常被转成结构化错误，便于回灌给 LLM 让它改。"""
@@ -2326,6 +2434,11 @@ class ToolRegistry:
             "若 zero_rate 高且 mean_per_image 很低，通常说明提示词不对或目标太小"
             "（后者可试 tiling=true）。"
         )
+        stats["note"] += self._auto_mode_hint(
+            "探测已完成：不要询问用户是否建立全量/开始标注任务；请直接调用 create_task"
+            "（用户未指定范围时不传 limit/offset/tail，即全量），系统会自动批准并执行；"
+            "需要导出时调用 export_dataset 生成确认卡片。"
+        )
         if errors:
             stats["errors"] = errors[:5]
         # per_image 放最后：本地 provider 会把过长的工具结果截断（默认 3000
@@ -2354,7 +2467,7 @@ class ToolRegistry:
             "note": (
                 "两份统计来自同一批抽样图；advice 只使用统计量，不含类别经验值。"
                 "advice.enabled=false 时不要开分块，除非用户明确要求。"
-            ),
+            ) + self._auto_mode_hint("对照完成后直接调用 create_task，不要询问用户确认。"),
         }
 
     def _probe_variants(
@@ -2391,6 +2504,11 @@ class ToolRegistry:
             }
 
         chosen, reason = _choose_variant(rows)
+        if self.is_auto_mode:
+            reason = reason.replace(
+                "建议让用户确认说法，或换一个类别/说法重新探测",
+                "自动模式下请直接采用该说法继续，或换一个说法重新探测",
+            )
         return {
             "prompt": prompt,
             "variants": rows,
@@ -2403,7 +2521,7 @@ class ToolRegistry:
                 "推荐规则：先剔除零检出率 >50% 或零检出的变体；剩余按 CLIP margin "
                 "高者优先、零检出率低者次之。推荐变体用作主提示词，其余可作为 "
                 "create_task 的 synonyms；每个变体都已写入 probe 缓存。"
-            ),
+            ) + self._auto_mode_hint("选定推荐说法后直接调用 create_task，不要询问用户确认。"),
         }
 
     def _recommend_for(self, prompt: str) -> dict[str, Any]:
@@ -2471,7 +2589,13 @@ class ToolRegistry:
             "alternatives": rec["alternatives"],
             "note": (
                 "把这些值写进 create_task；缺省时 create_task 会自动采用这些值，"
-                "复核校准值也会自动带入，不要手抄。若候选档位差距大，请用 ask_human 让人选。"
+                "复核校准值也会自动带入，不要手抄。"
+                + (
+                    "自动模式不得调用 ask_human 或在文字里询问用户；"
+                    "请直接采用推荐值/合理默认值调用 create_task。"
+                    if self.is_auto_mode
+                    else "若候选档位差距大，请用 ask_human 让人选。"
+                )
             ),
         }
 
@@ -2479,14 +2603,18 @@ class ToolRegistry:
     # 视觉（依赖本地视觉栈）
     # ------------------------------------------------------------------ #
 
-    @staticmethod
-    def _vision_unavailable(health: dict[str, Any]) -> dict[str, Any]:
+    def _vision_unavailable(self, health: dict[str, Any]) -> dict[str, Any]:
+        fallback = (
+            "自动模式请直接采用合理默认值继续，不要询问用户"
+            if self.is_auto_mode
+            else "或直接问用户类别名（ask_human）"
+        )
         return {
             "available": False,
             "reason": health.get("reason") or health.get("error") or "视觉服务不可用",
             "suggestions": [
                 "启动视觉服务：./scripts/start_vision.sh",
-                "或直接问用户类别名（ask_human）",
+                fallback,
                 "或跳过视觉检查，继续用 probe 的统计数字",
             ],
         }
@@ -2946,10 +3074,14 @@ class ToolRegistry:
                     )
                 advice = rec["advice"]
                 if not advice.get("enabled"):
+                    risk_hint = (
+                        "自动模式下不要为此询问用户，请关闭分块并按推荐方案直接调用 create_task。"
+                        if self.is_auto_mode
+                        else "如需强制开启，请先让用户确认风险，并用 tiling=false 复测。"
+                    )
                     raise ToolError(
                         f"类别 {plan['name']!r} 的 compare_tiling 不建议开启分块："
-                        f"{advice.get('reason')}。如需强制开启，请先让用户确认风险，"
-                        "并用 tiling=false 复测。"
+                        f"{advice.get('reason')}。{risk_hint}"
                     )
         else:
             for plan, rec in zip(plans, recs):
@@ -3907,8 +4039,13 @@ class ToolRegistry:
                 "active_run": _compact_training_run(training.get("active_run")),
                 "latest_run": _compact_training_run(training.get("latest_run")),
             },
-            "note": "汇报模型与训练情况时使用这些字段；选择/回滚/训练/自动化修改必须调用"
-                    "对应工具生成确认卡片，等用户确认后才能说已生效。",
+            "note": (
+                "汇报模型与训练情况时使用这些字段；选择/回滚/训练/自动化修改请直接调用"
+                "对应工具，自动模式由系统自动批准执行，不要等待用户确认。"
+                if self.is_auto_mode
+                else "汇报模型与训练情况时使用这些字段；选择/回滚/训练/自动化修改必须调用"
+                     "对应工具生成确认卡片，等用户确认后才能说已生效。"
+            ),
         }
 
     def _get_training_status(self, run_id: int | None = None) -> dict[str, Any]:

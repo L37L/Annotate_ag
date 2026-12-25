@@ -428,12 +428,21 @@ def complete_video_job(job_id: int, result: dict[str, Any], *,
             )
             if finished:
                 new_state = "done" if progress["failed"] == 0 else "partial"
+                err_msg = ""
+                if progress["failed"]:
+                    erow = conn.execute(
+                        "SELECT error FROM video_job WHERE task_id = ? AND state = 'failed' "
+                        "AND error != '' ORDER BY id LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    first = str((erow["error"] if erow else "") or "").strip()
+                    err_msg = f"{progress['failed']} 个视频失败" + (
+                        f"：{first[:300]}" if first else ""
+                    )
                 conn.execute(
                     "UPDATE task SET done=?, failed=?, state=?, finished_at=?, error=? "
                     "WHERE id = ?",
-                    (progress["done"], progress["failed"], new_state, ts,
-                     "" if new_state == "done" else f"{progress['failed']} 个视频失败",
-                     task_id),
+                    (progress["done"], progress["failed"], new_state, ts, err_msg, task_id),
                 )
                 task_state = new_state
             else:
@@ -542,7 +551,6 @@ def replace_auto_tracks(video_id: int, class_id: int, task_id: str,
       manual/edited/verified/imported）；
     - False：只替换当前 task 之前产生的 auto 轨道，便于追加式重跑。
     """
-    ts = db.now()
     ids: list[int] = []
     with db.transaction(immediate=True) as conn:
         if replace_previous:

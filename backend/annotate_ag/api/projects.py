@@ -850,7 +850,7 @@ def _warm_video_media(project_id: str) -> None:
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("视频缩略图生成失败 %s: %s", v["id"], exc)
                 need_proxy = proxy_mode == "always" or (
-                    proxy_mode == "auto" and not video_media.browser_playable(v)
+                    proxy_mode == "auto" and video_media.proxy_recommended(v)
                 )
                 if need_proxy and v.get("proxy_state") != "ready":
                     video_media.schedule_proxy(

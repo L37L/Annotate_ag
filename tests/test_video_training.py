@@ -288,7 +288,6 @@ def test_video_training_dataset_tracks_frames_groups_and_build(vtenv):
     env = vtenv
     tracks = _add_confirmed_tracks(env)
     pid = env["pid"]
-    tid = env["pid"]
 
     counts = env["td"].confirmed_image_counts(pid)
     assert counts["media_type"] == "video"
@@ -545,7 +544,6 @@ def test_video_adapter_switch_delta_and_worker_fallback(tmp_path):
     try:
         db.init_db()
         mr.ensure_base(cfg)
-        base_sha = mr.expected_base_sha(root)
 
         class _Detector(torch.nn.Module):
             def __init__(self):

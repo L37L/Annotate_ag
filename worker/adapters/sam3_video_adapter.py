@@ -73,6 +73,10 @@ class Sam3VideoAdapter(Adapter):
         predictor_factory: Callable[..., Any] | None = None,
         registry_root: str | Path | None = None,
         base_model_id: str = "base-sam3",
+        async_loading_frames: bool = True,
+        offload_video_to_cpu: bool = True,
+        offload_state_to_cpu: bool = True,
+        frame_cache_size: int = 8,
     ):
         super().__init__(device=device, dtype=dtype)
         self.repo_path = Path(repo_path)
@@ -80,6 +84,12 @@ class Sam3VideoAdapter(Adapter):
         self.bpe_path = Path(bpe_path) if bpe_path else None
         self.gpus_to_use = list(gpus_to_use) if gpus_to_use is not None else None
         self.vram_gb = float(vram_gb)
+        # 长视频保护：默认惰性加载帧（LRU）+ CPU 卸载，避免 3600 帧一次性
+        # 拷到显存（1008x1008 fp16 约 22GB）触发 OOM。
+        self.async_loading_frames = bool(async_loading_frames)
+        self.offload_video_to_cpu = bool(offload_video_to_cpu)
+        self.offload_state_to_cpu = bool(offload_state_to_cpu)
+        self.frame_cache_size = max(1, int(frame_cache_size or 8))
         self._predictor_factory = predictor_factory
         self.registry_root = Path(registry_root) if registry_root else None
         self.base_model_id = base_model_id
@@ -132,11 +142,17 @@ class Sam3VideoAdapter(Adapter):
             self.checkpoint, gpus, self.dtype,
         )
         t0 = time.time()
+        # sam3 的惰性帧加载器按环境变量决定 CPU 侧 LRU 容量（帧）。
+        import os
+
+        os.environ.setdefault(
+            "SAM3_IMAGE_FRAME_CACHE_SIZE", str(self.frame_cache_size),
+        )
         self.predictor = factory(
             gpus_to_use=gpus,
             checkpoint_path=str(self.checkpoint),
             bpe_path=bpe,
-            async_loading_frames=False,
+            async_loading_frames=self.async_loading_frames,
         )
         self._detector = self._find_detector(self.predictor)
         self._snapshot_base()
@@ -333,7 +349,13 @@ class Sam3VideoAdapter(Adapter):
         yield from self.predictor.handle_stream_request(request)
 
     def _start(self, frames_dir: Path) -> str:
-        resp = self._request({"type": "start_session", "resource_path": str(frames_dir)})
+        resp = self._request({
+            "type": "start_session",
+            "resource_path": str(frames_dir),
+            # 帧按需从磁盘读取；状态/记忆尽量放 CPU，长视频显存占用可控。
+            "offload_video_to_cpu": self.offload_video_to_cpu,
+            "offload_state_to_cpu": self.offload_state_to_cpu,
+        })
         sid = str(resp["session_id"])
         self._active_sessions.add(sid)
         return sid
@@ -685,7 +707,7 @@ class Sam3VideoAdapter(Adapter):
             sid = self._start(Path(frames_dir))
             try:
                 req["session_id"] = sid
-                resp = self._request(req)
+                self._request(req)
                 if progress_cb:
                     progress_cb({"stage": "track", "frames_done": 1,
                                  "frames_total": frame_count})

@@ -698,6 +698,14 @@ code, pre, kbd {
 }
 .task-result-stats { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12.5px; }
 .task-result-stats strong { color: var(--accent); }
+.task-failure-box {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px; border: 1px solid var(--danger); border-radius: 6px;
+  background: color-mix(in srgb, var(--danger) 6%, var(--panel));
+}
+.task-failure-reasons ul { margin: 3px 0 0; padding-left: 18px; }
+.task-failure-reasons li { word-break: break-word; }
+.task-partial-warning { display: flex; flex-direction: column; gap: 3px; }
 .result-thumbs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
 .result-thumbs button {
   position: relative; padding: 0; border: 1px solid var(--border); border-radius: 4px;
@@ -1126,6 +1134,13 @@ code, pre, kbd {
 .video-options-grid .field select { background: var(--panel); }
 .video-options-recursive { grid-column: 1 / -1; }
 .video-options-note { margin: 4px 0 0; line-height: 1.5; }
+.video-options-preview {
+  margin-top: 8px; padding: 6px 8px; border-radius: 4px;
+  background: var(--panel); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 2px; line-height: 1.45;
+}
+.video-options-preview.danger { border-color: var(--danger); }
+.video-options-preview-line { color: var(--text); }
 .video-file-picker { border-top: 1px solid var(--border); }
 .video-file-picker-head {
   display: flex; justify-content: space-between; align-items: center;
@@ -1224,6 +1239,10 @@ code, pre, kbd {
 }
 .video-timeline-ruler-row { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
 .video-timeline-label { width: 92px; flex: 0 0 92px; }
+.video-timeline-coverage {
+  flex: 0 0 auto; padding-left: 100px; line-height: 1.3;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .video-timeline-ruler {
   position: relative; flex: 1; height: 22px; cursor: pointer;
   background: var(--panel-2); border-radius: 4px; overflow: hidden;
@@ -1458,6 +1477,12 @@ label.check input[type="checkbox"] { width: auto; padding: 0; margin: 0; flex: 0
   overflow: hidden; margin-top: 2px;
 }
 .folder-video-files .video-file-picker-head { border-bottom: 1px solid var(--border); }
+.folder-picker-videos {
+  border: 1px solid var(--border); border-radius: var(--radius);
+  overflow: hidden; flex: 0 0 auto;
+}
+.folder-picker-videos .video-file-list { max-height: 150px; }
+.folder-picker-videos .video-file-picker-head { border-bottom: 1px solid var(--border); }
 
 
 /* 主页视频项目卡片摘要 */

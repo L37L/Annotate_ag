@@ -53,6 +53,9 @@ async def lifespan(app: FastAPI):
         resumed = video_media.resume_pending_proxies()
         if resumed:
             logger.info("恢复 %d 个待生成视频代理", resumed)
+        backfilled = video_media.backfill_recommended_proxies()
+        if backfilled:
+            logger.info("为 %d 个长/大/不可直放视频补排浏览器代理", backfilled)
     except Exception:  # noqa: BLE001 - 代理恢复失败不影响 API 启动
         logger.warning("恢复待生成视频代理失败（忽略）", exc_info=True)
     try:
@@ -215,6 +218,7 @@ def create_app() -> FastAPI:
         """前端启动时拉一次：拿到类别色板、上传限制、支持的导出格式等。"""
         from .services.exporters import FORMATS
         from .services.exporters.split import SPLITS
+        from .services import video_media
         from .services.storage import video_extensions
 
         cfg = get_config()
@@ -227,6 +231,15 @@ def create_app() -> FastAPI:
             "allowed_roots": [str(r) for r in cfg.allowed_roots],
             "thumbnail_size": cfg.get("storage.thumbnail_size"),
             "max_images_per_task": cfg.get("tasks.max_images_per_task"),
+            "max_video_analysis_frames": cfg.get(
+                "worker.video.max_analysis_frames", 6000,
+            ),
+            "video_proxy_recommend_duration_sec": (
+                video_media.PROXY_RECOMMEND_DURATION_SEC
+            ),
+            "video_proxy_recommend_size_bytes": (
+                video_media.PROXY_RECOMMEND_SIZE_BYTES
+            ),
             "verify": {
                 "low_confidence": cfg.get("verify.low_confidence"),
                 "review_score_threshold": cfg.get("verify.review_score_threshold"),

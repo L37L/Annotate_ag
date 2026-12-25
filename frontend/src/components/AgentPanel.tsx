@@ -324,6 +324,9 @@ function AgentPanel({
   const [taskCollapsed, setTaskCollapsed] = useState(false)
   // 用户主动关闭过的任务结果卡；持久化，避免每次打开项目都重新弹出旧任务
   const [taskDismissed, setTaskDismissed] = useState(false)
+  // 重试失败任务后触发任务轮询重新开始（任务进入 pending/running 后需要继续轮询）
+  const [taskPollNonce, setTaskPollNonce] = useState(0)
+  const [taskRetrying, setTaskRetrying] = useState(false)
   // 导出结果/历史卡片来自落库 tool 消息，刷新会话后仍可恢复；关闭只影响当前会话视图
   const [dismissedExportCardKey, setDismissedExportCardKey] = useState<string | null>(null)
   // SSE 流式草稿：逐字展示放在独立子组件内部，流式 token 只重渲染气泡本身，
@@ -533,7 +536,7 @@ function AgentPanel({
       cancelled = true
       if (timer != null) window.clearTimeout(timer)
     }
-  }, [taskId])
+  }, [taskId, taskPollNonce])
 
   const applySessionData = useCallback((
     data: Awaited<ReturnType<typeof api.getSession>>,
@@ -847,6 +850,25 @@ function AgentPanel({
     }
   }, [taskId])
 
+  /** 重试失败作业：重排失败 job 后恢复任务轮询，失败卡片据此更新为进行中。 */
+  const retryFailedTask = useCallback(async () => {
+    if (!taskId || taskRetrying) return
+    setTaskRetrying(true)
+    setError('')
+    try {
+      await api.retryTask(taskId)
+      const { task } = await api.getTask(taskId)
+      setTaskInfo(task)
+      setTaskSummary(null)
+      setTaskPollNonce((n) => n + 1)
+      onDataChanged?.()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setTaskRetrying(false)
+    }
+  }, [taskId, taskRetrying, onDataChanged])
+
   /** 换方案时明确丢弃本批自动标注（保留人工修改），再让 Agent 重新规划。 */
   const retryDiscard = async () => {
     setTaskCollapsed(true)
@@ -1113,7 +1135,7 @@ function AgentPanel({
               mediaType={mediaType}
               task={taskInfo}
               summary={taskSummary}
-              busy={busy || autoActive}
+              busy={busy || autoActive || taskRetrying}
               collapsed={taskCollapsed}
               onToggle={() => setTaskCollapsed((v) => !v)}
               onDismiss={dismissTask}
@@ -1156,6 +1178,15 @@ function AgentPanel({
                 )
               }}
               onRefresh={() => void refreshTaskSummary()}
+              onAnalyzeFailure={() => {
+                setTaskCollapsed(true)
+                void send(
+                  `任务 ${taskInfo.id} 失败或部分失败（状态：${taskInfo.state}，`
+                  + `成功 ${taskInfo.done}，失败 ${taskInfo.failed}）。请根据任务摘要分析失败原因，`
+                  + '给出具体的排查、修复和重试建议；不要导出未完成或不可用的结果。',
+                )
+              }}
+              onRetryTask={() => void retryFailedTask()}
             />
           )}
         </div>
@@ -1745,6 +1776,8 @@ function TaskResultCard({
   onRetryDiscard,
   onFeedback,
   onRefresh,
+  onAnalyzeFailure,
+  onRetryTask,
 }: {
   mediaType?: 'image' | 'video'
   task: Task
@@ -1762,6 +1795,8 @@ function TaskResultCard({
   onRetryDiscard: () => void
   onFeedback: () => void
   onRefresh: () => void
+  onAnalyzeFailure: () => void
+  onRetryTask: () => void
 }) {
   const [retryAsk, setRetryAsk] = useState(false)
   const progress = task.progress ?? {
@@ -1774,6 +1809,29 @@ function TaskResultCard({
   const pct = progress.total ? Math.round((finished / progress.total) * 100) : 0
   const terminal = ['done', 'partial', 'failed', 'cancelled'].includes(task.state)
   const results = summary?.results
+  const failedAll = task.state === 'failed'
+    || Boolean(summary?.all_failed)
+    || (
+      task.state === 'partial'
+      && progress.total > 0
+      && progress.done === 0
+      && progress.failed > 0
+    )
+  const cancelled = task.state === 'cancelled'
+  const partialFailed = task.state === 'partial' && !failedAll && progress.failed > 0
+  const failureReasons = summary?.failure_reasons ?? {}
+  const fallbackJobErrors: NonNullable<TaskSummary['job_errors']> = (task.jobs ?? [])
+    .filter((j) => j.state === 'failed' && j.error)
+    .map((j) => ({
+      job_id: j.id,
+      video_id: j.video_id,
+      stage: j.stage,
+      error: String(j.error),
+    }))
+  const jobErrors: NonNullable<TaskSummary['job_errors']> = summary?.job_errors?.length
+    ? summary.job_errors
+    : fallbackJobErrors
+  const failureMessage = summary?.error || task.error || ''
   const comparison = summary?.comparison
   const isComparison = Boolean(
     comparison || task.comparison_id || task.name.startsWith('对比：'),
@@ -1842,17 +1900,103 @@ function TaskResultCard({
         </div>
       )}
 
-      {terminal && !results && (
+      {terminal && (failedAll || cancelled) ? (
+        <div className="task-failure-box">
+          <div className="err small">
+            {cancelled
+              ? '任务已取消，未产生完整结果。'
+              : '任务失败：没有任何作业成功完成，当前没有可用的新标注结果。'}
+          </div>
+          {failureMessage && (
+            <div className="muted small">任务错误：{failureMessage}</div>
+          )}
+          {Object.keys(failureReasons).length > 0 && (
+            <div className="small task-failure-reasons">
+              <div className="muted small">失败原因统计：</div>
+              <ul>
+                {Object.entries(failureReasons).map(([reason, n]) => (
+                  <li key={reason}>
+                    <span className="err-inline">{reason}</span>
+                    {n > 1 ? ` × ${n}` : ''}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {jobErrors.length > 0 && (
+            <div className="small task-failure-reasons">
+              <div className="muted small">失败作业样例：</div>
+              <ul>
+                {jobErrors.slice(0, 3).map((je, i) => (
+                  <li key={`${je.job_id ?? 'job'}-${i}`}>
+                    {je.video_id
+                      ? `视频 #${je.video_id}`
+                      : je.image_id
+                        ? `图片 #${je.image_id}`
+                        : `作业 #${je.job_id ?? i + 1}`}
+                    {je.stage ? ` · ${je.stage}` : ''}：{je.error}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <p className="muted small">
+            可让 Agent 结合上述错误信息分析最可能的根因并给出排查/重试建议；
+            或检查视频/图片、显存、worker 日志与导入参数后重试失败任务。
+          </p>
+          <div className="result-actions">
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={busy}
+              onClick={onAnalyzeFailure}
+            >
+              让 Agent 分析失败原因
+            </button>
+            {!cancelled && (
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={busy}
+                onClick={onRetryTask}
+              >
+                重试失败任务
+              </button>
+            )}
+            <button type="button" className="btn-ghost" disabled={busy} onClick={onRefresh}>
+              刷新
+            </button>
+          </div>
+        </div>
+      ) : terminal && !results ? (
         <div className="muted small">
           任务已结束，正在读取结果统计…
           <button type="button" className="btn-ghost tiny" onClick={onRefresh}>
             刷新
           </button>
         </div>
-      )}
-
-      {terminal && results && (
+      ) : terminal && results ? (
         <>
+          {partialFailed && (
+            <div className="warn-box small task-partial-warning">
+              <div>
+                <strong>部分失败：</strong>
+                {progress.failed}/{progress.total} 个作业失败，以下结果仅来自成功作业。
+              </div>
+              {Object.keys(failureReasons).length > 0 && (
+                <div>
+                  失败原因：
+                  {Object.entries(failureReasons)
+                    .map(([reason, n]) => `${reason}${n > 1 ? ` × ${n}` : ''}`)
+                    .join('；')}
+                </div>
+              )}
+              {(summary?.error || task.error) && (
+                <div>错误摘要：{summary?.error || task.error}</div>
+              )}
+              <div>可让 Agent 分析失败原因，或先重试失败作业后再导出完整结果。</div>
+            </div>
+          )}
           {isComparison && comparison ? (
             <>
               <div className="task-result-stats">
@@ -1970,7 +2114,17 @@ function TaskResultCard({
               </button>
             ) : (
               <button type="button" className="btn-primary" disabled={busy} onClick={onOpenExport}>
-                去导出数据集
+                {partialFailed ? '导出已成功的结果' : '去导出数据集'}
+              </button>
+            )}
+            {partialFailed && (
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={busy}
+                onClick={onAnalyzeFailure}
+              >
+                让 Agent 分析失败原因
               </button>
             )}
             {!isComparison && !isVideo && (
@@ -2054,7 +2208,7 @@ function TaskResultCard({
             </div>
           )}
         </>
-      )}
+      ) : null}
         </>
       )}
     </div>

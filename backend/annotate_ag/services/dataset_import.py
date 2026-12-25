@@ -202,7 +202,6 @@ def preview(project_id: str, path: str | Path, fmt: str = "auto",
         fmt_error = str(exc)
         actual_fmt = None
     if actual_fmt is not None:
-        base = "coco" if actual_fmt == "coco" else "yolo"
         try:
             import_preview = label_import.preview(
                 project_id, p, actual_fmt, classes_path=classes_path,

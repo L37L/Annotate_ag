@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from annotate_ag.agent.tools import ToolContext, ToolError, ToolRegistry
 

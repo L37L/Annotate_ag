@@ -29,13 +29,21 @@ export default function VideoTimeline({
   const total = Math.max(1, Number(video.analysis_frame_count || 1))
   const fps = Number(video.analysis_fps || video.fps || 25) || 25
   const start = Number(video.start_sec || 0)
-  const pct = (fi: number) => `${Math.max(0, Math.min(100, (fi / total) * 100))}%`
+  const sourceDuration = Number(video.duration || 0)
+  const gridEnd = start + total / fps
+  const gridEndRounded = Number.isFinite(gridEnd) ? gridEnd : start
+  const coverageTruncated =
+    sourceDuration > 0 && sourceDuration - gridEndRounded > Math.max(0.5, 0.5 / fps)
+  const coveragePct =
+    sourceDuration > 0 ? Math.min(100, Math.max(0, (gridEndRounded / sourceDuration) * 100)) : 100
+  const clampPct = (v: number) => Math.max(0, Math.min(100, v))
+  const pct = (fi: number) => `${clampPct((fi / total) * 100)}%`
 
   const seekFromEvent = (e: ReactMouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect()
     if (rect.width <= 0) return
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-    onSeek(Math.min(total - 1, Math.floor(ratio * total)))
+    onSeek(Math.max(0, Math.min(total - 1, Math.floor(ratio * total))))
   }
 
   const visibleTracks = useMemo(
@@ -93,6 +101,12 @@ export default function VideoTimeline({
           <div className="video-playhead" style={{ left: pct(frameIndex) }} />
         </div>
       </div>
+      <div className={`video-timeline-coverage small${coverageTruncated ? ' warn' : ' muted'}`}>
+        分析网格 {total} 帧 @ {fps.toFixed(2)} fps · 覆盖 {start.toFixed(1)}–{gridEndRounded.toFixed(1)}s
+        {coverageTruncated
+          ? `（源视频 ${sourceDuration.toFixed(1)}s，仅覆盖前 ${coveragePct.toFixed(0)}%；可降低分析帧率或提高 max_frames 后重新导入）`
+          : ''}
+      </div>
 
       {visibleTracks.length === 0 ? (
         <div className="video-timeline-empty muted small">
@@ -102,8 +116,15 @@ export default function VideoTimeline({
         <div className="video-timeline-lanes" ref={lanesRef}>
           {visibleTracks.map((t) => {
             const selected = t.id === selectedTrackId
-            const left = (t.start_frame / total) * 100
-            const width = Math.max(0.4, ((t.end_frame - t.start_frame + 1) / total) * 100)
+            const startFrame = Math.max(0, Math.min(total - 1, Number(t.start_frame) || 0))
+            const endFrame = Math.max(
+              startFrame,
+              Math.min(total - 1, Number(t.end_frame) || startFrame),
+            )
+            const left = clampPct((startFrame / total) * 100)
+            const rawWidth = ((endFrame - startFrame + 1) / total) * 100
+            const width =
+              left >= 100 ? 0 : Math.max(0.4, Math.min(100 - left, rawWidth))
             return (
               <div key={t.id} className={`video-timeline-row${selected ? ' selected' : ''}`}>
                 <button
@@ -112,7 +133,7 @@ export default function VideoTimeline({
                   title={`${t.class_name || t.class_id} #${t.id}`}
                   onClick={() => {
                     onSelectTrack(t.id)
-                    onSeek(t.start_frame)
+                    onSeek(startFrame)
                   }}
                 >
                   <span

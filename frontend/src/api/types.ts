@@ -95,6 +95,8 @@ export interface VideoRow {
   browser_playable?: boolean
   playable_source?: 'proxy' | 'source' | ''
   stream_version?: string
+  proxy_recommended?: boolean
+  proxy_recommend_reason?: string
   updated_at?: number
   status: string
   split: string
@@ -113,6 +115,43 @@ export interface VideoPlaybackTiming {
   start_times: number[]
   /** 分析帧 i 对应播放帧的中心时间（用于 seek，避免帧边界歧义） */
   seek_times: number[]
+}
+
+export interface VideoPlanPreview {
+  path: string
+  probe: {
+    width: number
+    height: number
+    fps: number
+    duration: number
+    frame_count: number
+    rotation?: number
+    codec?: string
+    container?: string
+    size_bytes: number
+  }
+  plan: {
+    analysis_fps: number
+    analysis_width: number
+    analysis_height: number
+    analysis_frame_count: number
+    start_sec: number
+    end_sec: number | null
+    max_frames: number
+    requested_analysis_fps: number
+    requested_end_sec: number | null
+    requested_frame_count: number
+    coverage_sec: number
+    truncated: boolean
+    fps_adjusted: boolean
+  }
+  max_analysis_frames: number
+  exceeds_limit: boolean
+  estimated_frame_bytes: number
+  estimated_disk_bytes: number
+  proxy_recommended: boolean
+  proxy_recommend_reason: string
+  warnings: string[]
 }
 
 export interface VideoTrack {
@@ -573,7 +612,19 @@ export interface TaskSummary {
     }[]
   }
   percent: number
+  /** 任务级错误摘要（部分失败可能包含首个失败作业的错误） */
+  error?: string
+  /** true 表示任务已完成收尾但没有任何成功作业 */
+  all_failed?: boolean
   failure_reasons: Record<string, number>
+  /** 失败作业样例（供 Agent/失败卡片分析根因） */
+  job_errors?: {
+    job_id?: number
+    image_id?: number
+    video_id?: number
+    stage?: string
+    error: string
+  }[]
   results: TaskResultStats | TaskVideoResultStats
   elapsed_seconds: number | null
   /** 对比任务才有：差异统计与待处理数 */
@@ -955,6 +1006,9 @@ export interface RuntimeConfig {
   allowed_roots: string[]
   thumbnail_size: number
   max_images_per_task: number
+  max_video_analysis_frames?: number
+  video_proxy_recommend_duration_sec?: number
+  video_proxy_recommend_size_bytes?: number
 }
 
 export interface ReviewItem {

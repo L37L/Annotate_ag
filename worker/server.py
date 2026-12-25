@@ -242,6 +242,10 @@ def _register_adapters(rt: Runtime, cfg: Config) -> None:
                 gpus_to_use=[int(rt.gpu.index)],
                 vram_gb=float(cfg.get("worker.video.vram_estimate_gb", 12.0)),
                 registry_root=registry_root,
+                async_loading_frames=bool(cfg.get("worker.video.async_loading_frames", True)),
+                offload_video_to_cpu=bool(cfg.get("worker.video.offload_video_to_cpu", True)),
+                offload_state_to_cpu=bool(cfg.get("worker.video.offload_state_to_cpu", True)),
+                frame_cache_size=int(cfg.get("worker.video.frame_cache_size", 8)),
             )
 
         rt.register("sam3_video", make_sam3_video)

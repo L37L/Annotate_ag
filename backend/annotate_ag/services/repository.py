@@ -1604,10 +1604,21 @@ def complete_job_and_advance(
         )
         if finished:
             new_state = "done" if progress["failed"] == 0 else "partial"
+            err_msg = ""
+            if progress["failed"]:
+                erow = conn.execute(
+                    "SELECT error FROM job WHERE task_id = ? AND state = 'failed' "
+                    "AND error != '' ORDER BY id LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                first = str((erow["error"] if erow else "") or "").strip()
+                err_msg = f"{progress['failed']} 个作业失败" + (
+                    f"：{first[:300]}" if first else ""
+                )
             conn.execute(
-                "UPDATE task SET done = ?, failed = ?, state = ?, finished_at = ? "
-                "WHERE id = ?",
-                (progress["done"], progress["failed"], new_state, ts, task_id),
+                "UPDATE task SET done = ?, failed = ?, state = ?, finished_at = ?, "
+                "error = ? WHERE id = ?",
+                (progress["done"], progress["failed"], new_state, ts, err_msg, task_id),
             )
             task_state = new_state
         elif task_row is not None:

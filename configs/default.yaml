@@ -163,6 +163,14 @@ worker:
     vram_estimate_gb: 12.0
     idle_poll_interval: 5.0
     job_lease_seconds: 3600
+    # 单视频规范分析帧数保护：超过此值 worker 在执行前直接报错并提示降低
+    # analysis_fps / max_frames 或截取时间段（0=不限制）。长视频建议 6000~10000。
+    max_analysis_frames: 6000
+    # SAM3 视频帧懒加载（CPU LRU，单位：帧）与状态/帧 CPU 卸载。
+    async_loading_frames: true
+    offload_video_to_cpu: true
+    offload_state_to_cpu: true
+    frame_cache_size: 8
 
   # 从 API 主动拉取任务（见 worker/pull.py）。
   # worker 是「拉」而不是「被推」：可随时启停、API 重启不影响在跑的任务。

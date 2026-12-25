@@ -178,11 +178,18 @@ def maybe_finish(task_id: str) -> dict[str, Any] | None:
         p = task_progress(task_id)
         if p["total"] and p["done"] + p["failed"] >= p["total"]:
             new_state = "done" if p["failed"] == 0 else "partial"
+            err_msg = ""
+            if p["failed"]:
+                failed_videos = [j for j in video_store.list_video_jobs(task_id=task_id)
+                                 if j.get("state") == "failed"]
+                first = str((failed_videos[0].get("error")
+                             if failed_videos else "") or "").strip()
+                err_msg = f"{p['failed']} 个视频失败" + (
+                    f"：{first[:300]}" if first else ""
+                )
             db.update("task", {
                 "state": new_state, "done": p["done"], "failed": p["failed"],
-                "finished_at": db.now(), "error": "" if new_state == "done" else (
-                    f"{p['failed']} 个视频失败"
-                ),
+                "finished_at": db.now(), "error": err_msg,
             }, "id = ?", (task_id,))
             db.emit_event("task_finished", p, task_id=task_id)
     return video_store.get_task(task_id)
@@ -251,10 +258,18 @@ def summarize(task_id: str) -> dict[str, Any]:
     if not video_ids and spec.get("video_ids"):
         video_ids = [int(v) for v in spec["video_ids"]][:1]
     reasons: dict[str, int] = {}
+    job_errors: list[dict[str, Any]] = []
     for j in jobs:
         if j.get("state") == "failed":
             key = (j.get("error") or "未知")[:80]
             reasons[key] = reasons.get(key, 0) + 1
+            if len(job_errors) < 5:
+                job_errors.append({
+                    "job_id": int(j.get("id") or 0),
+                    "video_id": int(j.get("video_id") or 0),
+                    "stage": str(j.get("stage") or ""),
+                    "error": str(j.get("error") or "未知")[:500],
+                })
 
     sources: dict[str, int] = {}
     total_tracks = 0
@@ -308,6 +323,11 @@ def summarize(task_id: str) -> dict[str, Any]:
         "task_kind": "video",
         "media_type": "video",
         "state": task["state"],
+        "error": task.get("error") or "",
+        "all_failed": bool(
+            p.get("total") and p.get("done") == 0 and p.get("failed", 0) > 0
+            and task["state"] in ("partial", "failed")
+        ),
         "model_id": task.get("model_id") or spec.get("model_id") or "",
         "classes": classes,
         "prompt": (spec.get("method") or {}).get("prompt") if isinstance(spec.get("method"), dict) else None,
@@ -315,6 +335,7 @@ def summarize(task_id: str) -> dict[str, Any]:
         "progress": p,
         "percent": round((p["done"] + p["failed"]) / p["total"] * 100, 1) if p.get("total") else 0.0,
         "failure_reasons": reasons,
+        "job_errors": job_errors,
         "results": results,
         "elapsed_seconds": (
             round((task.get("finished_at") or db.now()) - (task.get("started_at") or 0), 1)
