@@ -59,7 +59,13 @@ export default function VideoExportPanel({ projectId, project, classes }: VideoE
   const [existing, setExisting] = useState<ExportHistoryItem[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const resultRef = useRef<HTMLDivElement | null>(null)
   const exportKeyRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (result) resultRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [result])
 
   useEffect(() => {
     exportKeyRef.current = null
@@ -78,24 +84,34 @@ export default function VideoExportPanel({ projectId, project, classes }: VideoE
     void loadHistory()
   }, [loadHistory])
 
-  const refreshPreview = useCallback(async () => {
+  const refreshPreview = useCallback(async (signal: AbortSignal) => {
     try {
-      const p = await api.previewVideoExport(projectId, {
-        export: spec,
-        output_name: outName.trim() || undefined,
-        class_names: classNames,
-      })
+      const p = await api.previewVideoExport(
+        projectId,
+        {
+          export: spec,
+          output_name: outName.trim() || undefined,
+          class_names: classNames,
+        },
+        signal,
+      )
+      if (signal.aborted) return
       setPreview(p)
       setError('')
     } catch (e) {
+      if (signal.aborted) return
       setError(errorText(e))
       setPreview(null)
     }
   }, [projectId, spec, classNames, outName])
 
   useEffect(() => {
-    const t = window.setTimeout(() => void refreshPreview(), 200)
-    return () => window.clearTimeout(t)
+    const controller = new AbortController()
+    const t = window.setTimeout(() => void refreshPreview(controller.signal), 200)
+    return () => {
+      window.clearTimeout(t)
+      controller.abort()
+    }
   }, [refreshPreview])
 
   const set = <K extends keyof VideoExportSpecPayload>(
@@ -106,6 +122,8 @@ export default function VideoExportPanel({ projectId, project, classes }: VideoE
   const runExport = async () => {
     setBusy(true)
     setError('')
+    setNotice('')
+    setResult(null)
     try {
       const key = exportKeyRef.current ?? (
         globalThis.crypto?.randomUUID?.() ??
@@ -123,6 +141,7 @@ export default function VideoExportPanel({ projectId, project, classes }: VideoE
       )
       exportKeyRef.current = null
       setResult(r)
+      setNotice(`导出完成：${r.out_dir}`)
       await loadHistory()
     } catch (e) {
       setError(errorText(e))
@@ -147,6 +166,14 @@ export default function VideoExportPanel({ projectId, project, classes }: VideoE
       </header>
 
       {error && <div className="err">{error}</div>}
+      {notice && (
+        <div className="notice export-done-notice" role="status" aria-live="polite">
+          <span>{notice}</span>
+          <button type="button" className="btn-ghost tiny" onClick={() => setNotice('')}>
+            知道了
+          </button>
+        </div>
+      )}
 
       <div className="export-layout">
         <section className="export-options">
@@ -531,7 +558,7 @@ export default function VideoExportPanel({ projectId, project, classes }: VideoE
           )}
 
           {result && (
-            <div className="result-box">
+            <div className="result-box" ref={resultRef} role="status" aria-live="polite">
               <h3>导出完成（{KIND_LABEL[result.kind as VideoExportSpecPayload['kind']] ?? result.kind}）</h3>
               <div>
                 输出目录：<code>{result.out_dir}</code>

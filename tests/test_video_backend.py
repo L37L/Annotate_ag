@@ -1379,3 +1379,56 @@ def test_sam3_lazy_frame_loader_lru(tmp_path, monkeypatch):
     from sam3.model.utils.misc import copy_data_to_device
 
     assert copy_data_to_device(loader, torch.device("cpu")) is loader
+
+
+def test_manual_video_task_spec_creates_task_without_probe_or_agent(video_env):
+    """人工交互面板直接提交的 VideoTaskSpec：不需要 probe，也不创建 Agent 会话。"""
+    from annotate_ag.api import tasks as tasks_api
+    from annotate_ag.services import repository as repo, video_store
+
+    pid = video_env["project_id"]
+    video = video_store.list_videos(pid, limit=1)[0]
+    spec = {
+        "intent": "annotate",
+        "project_id": pid,
+        "video_ids": [int(video["id"])],
+        "classes": [
+            {
+                "name": "person",
+                "name_en": "person",
+                "synonyms_en": ["pedestrian"],
+                "negative_en": ["car"],
+                "confidence": 0.45,
+            },
+        ],
+        "method": {
+            "prompt": "person",
+            "prompt_frame": 2,
+            "confidence": 0.4,
+            "min_track_frames": 2,
+            "propagation_direction": "both",
+            "replace_auto": False,
+        },
+    }
+    body = tasks_api.TaskCreateIn(spec=spec, name="人工视频标注")
+    created = tasks_api.create_task(pid, body, None)
+    task = created["task"]
+
+    assert task["media_type"] == "video"
+    assert task["total"] == 1
+    assert task["state"] == "pending"
+    stored = task["spec_json"]
+    assert stored["video_ids"] == [int(video["id"])]
+    assert stored["method"]["prompt_frame"] == 2
+    assert stored["method"]["propagation_direction"] == "both"
+    assert stored["method"]["replace_auto"] is False
+    resolved = stored["resolved_classes"]
+    assert resolved[0]["name"] == "person"
+    assert resolved[0]["prompt"] == "person"
+    assert resolved[0]["confidence"] == pytest.approx(0.45)
+
+    jobs = video_store.list_video_jobs(task_id=task["id"])
+    assert len(jobs) == 1
+    assert jobs[0]["kind"] == "annotate"
+    assert jobs[0]["state"] == "queued"
+    assert repo.list_sessions(pid) == []

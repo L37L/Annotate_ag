@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.2.27（2026-12-24）
+> 版本：0.2.29（2026-12-25）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -71,12 +71,12 @@
 | `WorkspacePage` | 图库 + 当前图片只读预览 + Agent 对话；顶栏按是否选中图片显示「编辑当前图」/「复核队列」，画布右下角有「编辑此图」；模型与导入标注同时存在时中央自动上下对照 |
 | `ImageGrid` | 行虚拟化图库；当前显示图片带高亮框 + 「当前」徽标，切换图片自动滚动到可见区域；悬停 400ms 预取 `/display` 显示 WebP（约 100KB，全局限 2 并发、离开取消） |
 | `ReviewPage` | 三栏编辑器：待复核队列 + 画布 + 复核/标注属性；手动/SAM 标注、接受/忽略/修正；支持 `?image=<id>` 直接编辑 |
-| `ExportPage` | 按项目媒体类型分流：图片项目选格式、划分、导出（与 Agent 导出卡片共用 `ExportSpec`、预览与导出接口）；视频项目渲染 `VideoExportPanel` |
+| `ExportPage` | 按项目媒体类型分流：图片项目选格式、划分、导出（与 Agent 导出卡片共用 `ExportSpec`、预览与导出接口）；视频项目渲染 `VideoExportPanel`；导出预览请求带 `AbortController`（选项变化/卸载取消旧请求、忽略 abort 错误）与 120s 超时，导出执行 POST 不设 10s 客户端超时；导出开始清空旧结果，成功后在右下角固定显示可关闭的「导出完成：<输出目录>」通知并把结果卡滚入视野，导出历史刷新失败不覆盖成功结果 |
 | `VideoWorkspacePage` | 独立视频工作台（左/中/右 + TaskProgress + AgentPanel；`AgentPanel` 懒加载）：左侧轨道面板（交互新增、当前帧目标/编辑模式下复用 `AnnotationList`、筛选/改类/确认/删除/恢复、类别管理弹窗复用 `ClassPanel`），中间在「播放」与「编辑本帧」间切换（播放用 `VideoStage`，编辑复用 `EditorToolbar` + `AnnotationCanvas`，时间轴/帧导航切帧并做 dirty 保存确认），右侧 `TaskProgress` + `AgentPanel(mediaType=video)`；轨道行「定位」「帧编辑」与 `?frame=` 定位，确认仍按整条轨道执行；两条 `.splitter` 宽度持久化；拼图查看暂停视频并传 `closeLabel="返回视频"` |
 | `VideoStage` | 原生 `<video>` + 对齐的叠加 Canvas：当前帧框/类别/轨道号常显；挂载/代理就绪后拉取 `GET /api/videos/{id}/timing`（实际播放文件的 `start_times`/`seek_times`），暂停 seek 用 `seek_times[frame]`（帧中心，避免帧边界歧义），播放时 `timeToFrame` 对 `start_times` 二分找对应分析帧，不再假设 `analysis_fps` 与实际播放 fps 一致；`requestVideoFrameCallback` 的 `mediaTime` 用该映射逐帧绘制框与降采样 mask（无 rVFC 时回退 rAF），并以最近呈现帧号（`presentedFrameRef`）驱动侧栏/帧号回报与暂停校准；播放同步链可自愈：绘制异常被捕获不中断循环，播放中 seek 通过 `playbackEpoch` 重建 rVFC 链，500ms rAF 看门狗检测回调丢失后重挂并按 `currentTime` 补画；暂停时按需加载当前帧 RLE mask 并做 LRU 缓存；播放时按约 1 秒帧块调用 `GET /api/videos/{id}/overlay` 预取后续 2 块（请求带 `mask_max_side=320` 由后端按前端绘制分辨率降采样 RLE，单块含逐帧 bbox + RLE；LRU 10 块且淘汰保护当前块；`OVERLAY_INFLIGHT_LIMIT=2` 限制分块并发为 2 以给视频流/轮询留出 HTTP/1.1 连接；暂停定位后立即预取当前/下一块），单次块请求 6s 超时中止、失败 800ms 后可重试；当前帧块未到达时先清空旧叠层避免残影，seek 时清理旧帧画布；暂停叠层用父组件传入的 `annotationsFrame` 门控，等当前帧标注返回后再绘制；播放 mask 按最长边 320 降采样采样解码并裁剪外接框，复用单个离屏 scratch canvas（避免大面积噪点 mask 每帧全分辨率解码阻塞主线程），暂停仍用全分辨率 mask；播放期间父组件不再轮询当前帧 annotations（由叠层分块驱动，暂停/结束/定位后立即拉取精确当前帧）；支持拉框/点选交互新增提示、播放/暂停、逐帧、倍速与代理/原视频标识；播放中不回写 `currentTime`，时间轴 seek 传 `keepPlaying` 从目标位置继续播放。不可播源（如 HEVC）在代理未就绪时不挂载 `<video>`，显示缩略图与生成中/失败原因/重新生成按钮；流 URL 带 `stream_version` 与重试 nonce，代理 `pending → ready` 自动重挂载并静音起播（提供「开启声音」），重试不复用旧缓存 |
 | `VideoTimeline` | 时间标尺、播放头、每轨道的起止跨度条与行标签；轨道区出现纵向滚动条时量出滚动条占宽并同步为刻度尺行右内边距（`scrollbar-gutter: stable`），保证刻度尺与轨道条/播放头 x 轴严格对齐；点击刻度、空白轨道区或轨道条均按点击 x 位置精确 seek（点轨道条同时选中该轨道），点击左侧轨道标签跳到轨道首帧；空轨道提示引导通过右侧 Agent 对话创建任务或交互新增 |
 | `FolderPickerDialog` | 服务器端文件夹选择器（portal 弹窗）：只浏览 `paths.allowed_roots` 内目录，支持根目录快捷入口、上级、当前目录图片/视频计数与根目录警告；新建项目/添加图片统一通过它「选择文件夹」，无需手动输入路径；`media=video` 时请求并展示当前目录视频文件单选列表（单文件自动选中，多文件未选时禁用确认并提示），确认回传 `file_path` |
-| `VideoExportPanel` | 视频导出表单（COCO-Video JSON / 帧图像数据集 / 叠加预览 MP4）、实时预览、产物树、导出结果与历史；一视频一项目不划分 train/val/test（移除 split 表单/预览） |
+| `VideoExportPanel` | 视频导出表单（COCO-Video JSON / 帧图像数据集 / 叠加预览 MP4）、实时预览、产物树、导出结果与历史；一视频一项目不划分 train/val/test（移除 split 表单/预览）；视频预览同样可取消/120s 超时、导出 POST 无 10s 超时，成功后显示「导出完成：<输出目录>」固定通知与结果卡 |
 | `EditorToolbar` | 画布上方常驻工具栏：工具、类别、撤销/重做、保存；按 `editorStore.refineEnabled` 隐藏视频帧不支持的 SAM 点/框提示；复核页专用 |
 | `AnnotationCanvas` | Konva 画布：框、多边形、Stage 级拖拽/缩放、SAM 提示；Ctrl+滚轮缩放、滚轮平移；`readOnly` 供工作台复用；`showLegend` 显示当前图类别颜色/数量；底图/缩略图读 store 的 `displayUrl`/`thumbnailUrl`（图片或视频分析帧），mask 按 `docKey` 命名并在 Web Worker 解码/共享 LRU 缓存（无 Worker 时回退主线程）；`refineEnabled=false`（视频帧）时禁用 SAM 点/框与精修 |
 | `SplitCanvas` | 通用上下两栏只读画布：同一底图、共享缩放/平移，逐栏传 masks + 形状；两栏统一用调用方给的类别颜色；mask 与普通画布共用 Worker 解码/缓存，先出框/轮廓后补 mask |
@@ -84,7 +84,9 @@
 | `WorkspaceSplitCanvas` | 工作台适配层：按 `import_id` 拆分模型 / 导入标注；两边都有时用 `SplitCanvas` 上下对照，只有导入标签时回退整图预览 |
 | `AddImagesDialog` | 往已有项目追加图片目录：浏览白名单目录、递归开关、扫描后刷新图库；root 外目录作为额外来源 |
 | `editorStore` | 当前文档的标注状态、选中项、撤销/重做；`mediaKind` 区分图片（`loadImage`/`replaceAnnotations`）与视频帧（`loadVideoFrame`/`saveVideoFrameEditor`），带 `docKey`/`videoId`/`frameIndex`/`displayUrl`/`thumbnailUrl`/`refineEnabled`/`docMeta`；图片元数据与稀疏 mask 并行请求，元数据先回立即画框/轮廓、mask 回来再补（`masksLoading`，失败不阻塞编辑）；复核队列项带底图 hint 可立即切图；视频帧保存带乐观锁指纹 |
-| `AgentPanel` | 对话（Markdown 渲染 + SSE 流式草稿）、工具轨迹、确认卡片（含「其他」自由输入）、任务进度；支持 `mediaType=image/video`：视频项目复用同一面板并按媒体分派 `VideoPlanCard`（类别/提示帧/置信度/最小轨道帧数/传播方向/替换自动轨道 + 抽样帧探测摘要与拼图，无 tiling/precision/NMS）、`DeleteCard(action=delete_tracks)`、`TaskResultCard` 视频轨道/帧统计、`ExportCard` 视频实时预览（无 split）；草稿按 rAF + 字符预算平滑逐字显示，事件驱动刷新/流断开回退轮询；卡片区 `.agent-cards` 不参与压缩；导出结果/历史卡片由落库 tool 消息恢复并显示视频计数/类型。会话级「手动/自动」模式切换（`api.setSessionMode`，自动执行/等待中禁用），自动模式后台续跑期间轮询 `getSession` 更新消息/导出卡片、显示自动状态条（等待任务进度/训练/恢复）与停止按钮、渲染 `role=system` 自动回执为紧凑记录；导出确认卡片绝不自动点击；`TaskResultCard` 对全部失败/取消显示专用失败卡片（错误/失败原因/失败作业样例 + 让 Agent 分析失败原因/重试失败任务），部分失败显示警告与原因，不再使用正常完成流程按钮 |
+| `AgentPanel` | 对话（Markdown 渲染 + SSE 流式草稿）、工具轨迹、确认卡片（含「其他」自由输入）、任务进度；支持 `mediaType=image/video`：视频项目复用同一面板并按媒体分派 `VideoPlanCard`（类别/提示帧/置信度/最小轨道帧数/传播方向/替换自动轨道 + 抽样帧探测摘要与拼图，无 tiling/precision/NMS）、`DeleteCard(action=delete_tracks)`、`TaskResultCard` 视频轨道/帧统计、`ExportCard` 视频实时预览（无 split）；草稿按 rAF + 字符预算平滑逐字显示，事件驱动刷新/流断开回退轮询；卡片区 `.agent-cards` 不参与压缩；导出结果/历史卡片由落库 tool 消息恢复并显示视频计数/类型。会话级「手动/自动」模式切换（`api.setSessionMode`，自动执行/等待中禁用），自动模式后台续跑期间轮询 `getSession` 更新消息/导出卡片、显示自动状态条（等待任务进度/训练/恢复）与停止按钮、渲染 `role=system` 自动回执为紧凑记录；导出确认卡片绝不自动点击；`TaskResultCard` 对全部失败/取消显示专用失败卡片（错误/失败原因/失败作业样例 + 让 Agent 分析失败原因/重试失败任务），部分失败显示警告与原因，不再使用正常完成流程按钮；无 LLM 时保留「Agent 不可用」API 提示并在其下提供「是否进入人工交互流程？」入口（`manualFlow` 状态）；配置齐全但服务不可达时在不可达告警旁提供「改用人工交互流程」；人工流程期间健康检查持续轮询但不创建/恢复 Agent 会话，仅在服务恢复时显示提示与「切回 Agent」按钮；健康恢复不自动丢弃人工表单。`VideoWorkspacePage` 向 `AgentPanel` 传 `initialFrame` 作为人工视频表单提示帧默认值 |
+| `ManualAnnotationPanel` | 无 LLM/VLM 时的人工交互标注面板（`AgentPanel` 在人工流程分支渲染）：读取 `GET /api/projects/{id}` 预填项目类别、图片数或视频元数据；图片/视频两套表单复用 `.plan-*` 样式（类别名/英文提示词/类别级置信度/同义词/负向词、图片任务级置信度/处理张数上限/高级 NMS/分块/精确边缘；视频置信度/提示帧/最小轨道帧数/传播方向/替换自动轨道），字段校验不通过禁用「开始标注/开始视频标注」；不做抽样探测/拼图预览，视频分析网格由导入时固定。提交时构建现有 `TaskSpec`（`images.source=""` + 可选 `limit` 复用项目已索引图片）或 `VideoTaskSpec`，通过 `api.createTask` 带表单指纹幂等键直接调用 `POST /api/projects/{id}/tasks`，不创建 Agent 会话/消息；成功后每 2 秒轮询 `GET /api/tasks/{id}` 与终态 `GET /api/tasks/{id}/summary`，支持 `POST /api/tasks/{id}/retry`，用 `TaskResultCard mode="manual"` 展示进度/失败/结果并跳转复核、工作台或导出页；顶部在 Agent 恢复时提示并允许手动切回对话（保留当前表单）。面板独立滚动区保证底部动作区始终可见 |
+| `TaskResultCard` | 从 `AgentPanel` 抽出的共享任务进度/结果/失败卡片：保留 Agent 侧全部原行为，增加 `mode?: 'agent' | 'manual'`；`manual` 模式隐藏所有 Agent 专属按钮/引导（让 Agent 分析失败原因、满意继续全量、Agent 重试/反馈、轨道清理等），保留统计、刷新、失败原因/失败作业样例/失败作业重试、部分失败重试与导出入口；全部失败时不显示正常导出引导并给人工排查说明 |
 | `SheetViewer` | 中央区域查看探测拼图；Ctrl+滚轮缩放、滚轮/Shift+滚轮平移、拖动、`F` 适应窗口；顶栏自动换行并支持 `closeLabel`（视频工作台显示「返回视频」） |
 
 ### 3.2 API（FastAPI）
@@ -98,7 +100,7 @@
 | `api/internal.py` | worker 专用：claim/heartbeat/release/progress/result；结果落库合并（单事务批量写 + 类别映射去重 + 任务推进） |
 | `api/review.py` | 复核队列与处理结果 |
 | `api/quality.py` | 重复/嵌套分析与清理预览 |
-| `api/exports.py` | 导出预览、执行与历史读取共享核心：`build_export_preview` / `execute_export` / `resolve_export_target` / `list_export_records`，导出路由与 Agent 共用；预览不创建目录；视频项目分流到 `services/video_export.py`（单视频不划分），并在导出历史/统计中保留 `media_type`/`export_kind` |
+| `api/exports.py` | 导出预览、执行与历史读取共享核心：`build_export_preview` / `execute_export` / `resolve_export_target` / `list_export_records`，导出路由与 Agent 共用；预览不创建目录；`_build_snapshot(..., load_masks=...)` 支持跳过 mask 读取：预览一律不读 mask，实际导出仅 `yolo-segment`/`coco` 读取 RLE（`yolo-detect`/`voc`/`labelme` 仅用框/类别/多边形），避免慢盘大项目预览/导出无谓 IO；视频项目分流到 `services/video_export.py`（单视频不划分），并在导出历史/统计中保留 `media_type`/`export_kind` |
 | `api/videos.py` | 视频列表/详情/删除、Range 流与缩略图、代理重新生成、播放时序映射（`GET /api/videos/{id}/timing`，无可用播放源返回 409）、轨道列表/PATCH/软删/恢复、当前帧标注、按需 RLE mask、批量播放叠层（`GET /api/videos/{id}/overlay?start_frame=&end_frame=&mask_max_side=`，最多 120 帧，返回各帧 bbox 与解码 RLE mask；`mask_max_side>0` 时服务端先按中心采样降采样 mask，前端播放传 320，后段最大块 gzip 约 210KB→33KB）、逐帧编辑器 `GET /api/videos/{id}/frames/{fi}/image` + `GET/PUT /api/videos/{id}/frames/{fi}/editor`（409 乐观锁冲突、保存后发事件并 `notify_track_change`）、交互新增轨道与操作查询；视频行统一补 `browser_playable`/`playable_source`/`stream_version`；`/stream` 支持 HEAD/Range/206/416，代理就绪后优先代理，不可播源在代理未就绪/失败时返回 409 JSON + `Cache-Control: no-store`（不返回坏字节）；`POST /api/videos/{id}/proxy` 手动重建代理；`POST /api/video-plan-preview`（`VideoPlanPreviewIn`）在导入前按同一 `compute_analysis_plan` 返回预览网格、`max_analysis_frames`/`exceeds_limit`、估算分析帧缓存磁盘、`proxy_recommended`/`proxy_recommend_reason` 与 `warnings` |
 | `api/internal_video.py` | worker 视频作业内部接口：`/internal/video/claim / release / heartbeat / progress / partial_result / result` |
 | `api/imports.py` | COCO/YOLO 标签预览、导入、批次列表/删除 |
@@ -742,6 +744,86 @@ zlib 存储，导出或前端按目标分辨率缩放。逐帧编辑器对外统
 
 ---
 
+### 4.8 无 LLM 时的人工交互标注降级（2026-12-25）
+
+```text
+无 LLM / LLM 服务不可达
+  → AgentPanel 调 GET /api/agent/health
+  → available=false：在「Agent 不可用」+ API key 提示下显示
+     「是否进入人工交互流程？」→「进入人工交互流程」
+     available=true && reachable=false：在「模型服务暂时不可达」告警旁显示
+     「改用人工交互流程」
+  → 用户点击 → AgentPanel.manualFlow=true → 渲染 ManualAnnotationPanel
+     （不创建 agent_session / agent_message；原 Agent 正常流程不变）
+
+人工参数表单
+  → GET /api/projects/{id} → classes / coverage / video
+  → 图片：类别行（名/提示词/类别置信度/同义词/负向词）+ 任务置信度 +
+     处理张数上限 + 高级 NMS + 分块放大 + 精确边缘
+  → 视频：类别行 + 置信度 + 提示帧（初始值取 VideoWorkspacePage 当前安全帧并夹到网格范围）+
+     最小轨道帧数 + 传播方向 + 替换自动轨道
+  → 前端校验后构建现有 TaskSpec / VideoTaskSpec：
+     图片 images.source=""（resolve_image_ids 走已索引项目图片，不重新 index）+ 可选 limit；
+     视频 video_ids=[video.id]、method.prompt_frame/confidence/min_track_frames/
+     propagation_direction/replace_auto；不要求 probe
+  → POST /api/projects/{id}/tasks（Idempotency-Key 按表单指纹变化重置）
+  → 现有服务层 services/tasks.py 或 services/video_tasks.py 创建普通 task / video_job
+  → GPU worker 正常 pull/claim 执行 SAM3 图片或视频跟踪（与 Agent 创建的任务完全同路径）
+
+任务进度 / 结果（无 Agent 工具）
+  → ManualAnnotationPanel 每 2 秒 GET /api/tasks/{id}
+  → 终态后 GET /api/tasks/{id}/summary
+  → TaskResultCard mode="manual"：
+       成功/部分失败：统计、导出/复核/工作台入口、失败作业重试、刷新；
+       全部失败：错误/失败原因统计/失败作业样例/人工排查提示/重试，不显示正常导出引导；
+       Agent 专属动作（分析失败原因、继续全量、轨道清理等）全部隐藏
+  → POST /api/tasks/{id}/retry 重试失败作业；「调整参数再建一个任务」回到表单
+
+健康恢复
+  → manualFlow 期间每 4 秒继续 health 探测（不创建会话）
+  → Agent 恢复 available=true && reachable!=false：
+       只显示横幅「Agent 模型服务已恢复，当前人工参数不会丢失」与「切回 Agent」
+  → 用户点击「切回 Agent」才设置 manualFlow=false，恢复/创建 Agent 会话；
+     否则保留当前人工表单与参数
+```
+
+设计边界：不新增后端 API、不改 worker/SAM3 适配器；人工模式不做抽样探测/拼图预览，
+图片以「处理张数上限」小批量试跑，视频分析网格由导入参数固定；`POST /tasks` 仍走既有
+校验、幂等与任务归类，人工任务同样出现在工作台任务面板/历史中。表单样式复用
+`.plan-fields`/`.plan-class-row` 并修正窄栏网格与输入宽度（`minmax(0, 1fr)`、`min-width: 0`、
+`width: 100%`，同义词/负向词置于跨列 `.plan-class-extra`），不影响 Agent 计划卡片字段语义。
+
+---
+
+### 4.9 导出请求超时、预览 IO 与完成反馈（2026-12-25）
+
+```text
+导出页选项变化
+  → 200ms 防抖 → AbortController + POST /api/projects/{id}/export/preview
+  → 前端 request: GET 默认 10s/3 次；非 GET 默认无总超时；预览显式 120s
+  → 后端 build_export_preview → _build_snapshot(load_masks=False)
+      只读 DB 图片/标注元数据（不打开 mask 文件）→ 划分/统计/产物树
+  → 成功 setPreview；abort/过期响应直接丢弃；旧预览被新请求取消，不覆盖新选项
+
+点击「开始导出」
+  → 质量检查 POST（失败不阻断，非 GET 不再被 10s 超时误杀）
+  → POST /api/projects/{id}/export + Idempotency-Key（前端不设总超时）
+  → 后端 execute_export → _build_snapshot(load_masks=format in ("yolo-segment","coco"))
+      yolo-detect / voc / labelme 不读取 mask；COCO 读 RLE/面积；yolo-segment 保留 mask→polygon 回退
+  → 写盘并返回 ExportResult → 前端 setResult + 右下角固定通知
+     「导出完成：<输出目录>」（role=status，可关闭），result-box 自动滚入视野
+  → 历史列表刷新失败被隔离，不把成功导出显示成错误；新导出开始时清空旧结果/通知
+```
+
+排查结论：旧实现把 `GET_TIMEOUT_MS=10000` 的定时器无条件应用在 POST 上，长耗时导出/预览
+客户侧 10s 即被 abort，而服务端继续执行并写盘，导致页面报「请求超时（10s）」且完成时无提示。
+修复后图片导出页与 `VideoExportPanel` 共用同一 `api/client.ts::request` 策略；长时间导出保持
+「导出中…」并在真实返回后提示。后端 `_build_snapshot` 跳过 mask 读取后，GBA 项目（425 图/
+274 标注）预览实测从 14.69s 降至约 0.36s；该后端优化需重启 API 生效，前端超时与完成通知
+刷新页面即生效。
+
+---
+
 ## 5. 关键设计决策
 
 | 决策 | 原因 | 代价 |
@@ -840,6 +922,8 @@ zlib 存储，导出或前端按目标分辨率缩放。逐帧编辑器对外统
 | 轨道级复核 + 软删除 | 第一阶段不做逐帧手绘/轨道拆分合并，复核以整条轨道为单位；改类别/确认/删除/恢复足够清理自动结果 | 局部错误只能删整轨后交互补轨；无轨道精修 |
 | 视频导出保留视频语义 | COCO-Video JSON 以 videos/images/annotations + RLE/polygon 表达轨道，帧数据集只在需要训练图片时抽帧复用既有导出器，overlay 只作人工检查；Agent 导出卡与导出页共用 `VideoExportIn`/预览/执行，确认前不写盘 | 视频导出与图片导出参数/预览分支不同，测试需分别覆盖 |
 | 视频复用图片 Agent 协议而非另起一套 | 视频与图片共用 `AgentPanel`/SSE/确认卡片/幂等/待确认恢复/导出确认流程；后端用 `services/media.py` 按媒体分派任务/导出，`probe_prompt` 复用图片 SAM3 探测内核与拼图，前端按 `media_type` 分派 VideoPlanCard/ExportCard/DeleteCard/TaskResultCard；仅视频特有的轨道复核工具、提示词与视频导出形态单独扩展 | 需要维护媒体感知的卡片分支与工具描述；抽样帧探测只代表预览，真正跨帧跟踪由视频任务执行 |
+| 无 LLM 降级走现有任务 API 而非嵌入 Agent | `ManualAnnotationPanel` 直接构建 `TaskSpec`/`VideoTaskSpec` 调用现有 `POST /projects/{id}/tasks`，不创建 Agent 会话、不依赖工具/LLM/VLM；任务进度/结果复用抽出的 `TaskResultCard mode="manual"`，健康恢复只提示不自动切走 | 人工模式无 probe/拼图推荐，默认阈值较保守；后续若要人工探测预览需另加无 Agent 的探测入口 |
+| 客户端超时按方法区分 | 仅幂等 GET 默认 10s 超时 + 重试；非 GET 默认不设总超时，避免长耗时导出/预览/导入被客户端误杀；需要限制的只读预览用 120s 超时 + AbortController 取消旧请求 | 真正卡死的写请求不会自动超时，需用户取消/刷新；导出依赖服务端同步返回结果，不支持断线后自动恢复提示 |
 
 ---
 
@@ -971,6 +1055,7 @@ Annotate_ag/
 - 多类别 UI/计划卡片仍以单类为主；
 - stuff/语义分割、3D 尚未实现；
 - 视频项目固定一视频一项目、不做图片+视频混合；不做逐帧手绘 mask、已有轨道精修/拆分/合并、跨视频重识别、VLM 视频轨道复核；自动任务每类仅在一个提示帧检测后传播，后出现目标用交互新增；Agent 视频能力覆盖主流程与轨道复核清理（探测/计划/任务/查询确认改类删除恢复/导出），交互拉框/加点仍在前端画面完成；
+- 无 LLM/VLM 时的人工交互流程只提供保守默认参数与直接建任务，不做抽样探测/拼图预览，也不能让 Agent 分析失败原因或检查/清理轨道；这些操作需人工查看失败原因/工作台轨道或恢复 LLM 后切回 Agent；
 - 视频任务依赖 ffmpeg/ffprobe 与 GPU 显存（SAM3 视频预测器），多类别串行，长视频受 `max_frames` 限制；
 - 导入 v0.2 同步执行，默认 10 万条 / 512MB 上限；
 - 导入仍在前端对话框完成；对比由 Agent 发起（`list_imports` → `create_comparison`），

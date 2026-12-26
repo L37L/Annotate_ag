@@ -96,21 +96,37 @@ function recordPerf(entry: PerfEntry): void {
 
 const GET_TIMEOUT_MS = 10000
 const GET_MAX_ATTEMPTS = 3
+const EXPORT_PREVIEW_TIMEOUT_MS = 120000
 const RETRYABLE_GET_STATUS = new Set([502, 503, 504])
+
+export interface RequestOptions {
+  /** 传 null 关闭超时；不传时 GET 用 10s、非 GET 不设超时。 */
+  timeoutMs?: number | null
+  maxAttempts?: number
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms))
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  opts?: RequestOptions,
+): Promise<T> {
   const started = performance.now()
   const method = (init?.method ?? 'GET').toUpperCase()
-  // 只对幂等 GET 做超时+重试，避免 POST/PUT 重复提交。
+  // 只对幂等 GET 做超时+重试，避免 POST/PUT 重复提交或把长耗时导出误杀；
+  // POST 等非 GET 默认不设总超时（导出/预览/质量检查可能远超 10s），
+  // 需要限制的调用方可通过 opts.timeoutMs 显式指定。
   // 调用方 signal（例如叠层分块的 6s AbortController、切换帧时取消旧注解请求）
   // 仍然生效：外部主动 abort 时立即停止且不再重试；网络错误/超时才重试。
   const externalSignal = init?.signal ?? null
   const canRetry = method === 'GET'
-  const maxAttempts = canRetry ? GET_MAX_ATTEMPTS : 1
+  const maxAttempts = opts?.maxAttempts ?? (canRetry ? GET_MAX_ATTEMPTS : 1)
+  const timeoutMs = opts?.timeoutMs === undefined
+    ? (canRetry ? GET_TIMEOUT_MS : null)
+    : opts.timeoutMs
   let status = 0
   let serverMs: number | null = null
   let lastError: unknown = null
@@ -123,8 +139,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         if (externalSignal.aborted) controller.abort()
         else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
       }
-      const timer = controller
-        ? window.setTimeout(() => controller.abort(), GET_TIMEOUT_MS)
+      const timer = controller && timeoutMs != null
+        ? window.setTimeout(() => controller.abort(), timeoutMs)
         : 0
       try {
         const res = await fetch(path, {
@@ -173,7 +189,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         const externalAborted = Boolean(externalSignal?.aborted)
         const timedOut = Boolean(controller?.signal.aborted) && !externalAborted
         const failure: unknown = timedOut
-          ? new Error(`请求超时（${GET_TIMEOUT_MS / 1000}s）`)
+          ? new Error(`请求超时（${(timeoutMs ?? GET_TIMEOUT_MS) / 1000}s）`)
           : err
         lastError = failure
         if (!externalAborted && canRetry && attempt < maxAttempts) {
@@ -201,8 +217,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 }
 
-const post = <T>(path: string, body?: unknown) =>
-  request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) })
+const post = <T>(path: string, body?: unknown, opts?: RequestOptions) =>
+  request<T>(
+    path,
+    { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) },
+    opts,
+  )
 const put = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: 'PUT', body: body === undefined ? undefined : JSON.stringify(body) })
 const patch = <T>(path: string, body?: unknown) =>
@@ -594,7 +614,12 @@ export const api = {
       video_ids?: number[]
       class_names?: Record<number, string>
     },
-  ) => post<VideoExportPreview>(`/api/projects/${projectId}/export/preview`, body),
+    signal?: AbortSignal,
+  ) => request<VideoExportPreview>(
+    `/api/projects/${projectId}/export/preview`,
+    { method: 'POST', body: JSON.stringify(body), signal },
+    { timeoutMs: EXPORT_PREVIEW_TIMEOUT_MS },
+  ),
   runVideoExport: (
     projectId: string,
     body: {
@@ -676,7 +701,12 @@ export const api = {
       image_ids?: number[]
       class_names?: Record<number, string>
     },
-  ) => post<ExportPreview>(`/api/projects/${projectId}/export/preview`, body),
+    signal?: AbortSignal,
+  ) => request<ExportPreview>(
+    `/api/projects/${projectId}/export/preview`,
+    { method: 'POST', body: JSON.stringify(body), signal },
+    { timeoutMs: EXPORT_PREVIEW_TIMEOUT_MS },
+  ),
   runExport: (
     projectId: string,
     body: {

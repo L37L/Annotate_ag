@@ -179,3 +179,53 @@ def test_export_snapshot_roundtrip(tmp_project_db, tmp_path):
     assert len(split_rows) == 2
     split_dirs = [p.name for p in split_out.glob("labels/*") if p.is_dir()]
     assert split_dirs, "ratios 模式应生成 split 子目录"
+
+
+def test_preview_and_non_mask_formats_skip_mask_reads(tmp_project_db, monkeypatch):
+    """预览只读元数据；yolo-detect/voc/labelme 不需要 RLE mask，避免大项目慢 IO。"""
+    from annotate_ag.api import exports as exports_api
+
+    ExportIn = exports_api.ExportIn
+
+    pid = tmp_project_db["project"]["id"]
+    image_ids = tmp_project_db["image_ids"]
+    ship = repo.add_class(pid, "船", "ship")
+    mask = np.zeros((120, 200), dtype=bool)
+    mask[30:90, 50:130] = True
+    repo.write_masks(pid, image_ids[0], [rle.encode(mask)])
+    repo.add_annotation(
+        image_ids[0], ship["id"], (50, 30, 130, 90),
+        polygon=None, mask_index=0, score=0.9, source="auto",
+    )
+    read_calls: list[int] = []
+    original = repo.read_masks
+
+    def spy(project_id: str, image_id: int):
+        read_calls.append(int(image_id))
+        return original(project_id, image_id)
+
+    monkeypatch.setattr(repo, "read_masks", spy)
+
+    preview = exports_api.build_export_preview(
+        pid,
+        ExportIn(export={"format": "yolo-detect", "split_mode": "none", "image_mode": "none"},
+                 output_name="preview_only"),
+    )
+    assert preview["counts"] == {"images": 3, "annotations": 1}
+    assert read_calls == [], "预览不应读取 mask 文件"
+
+    detect = exports_api.execute_export(
+        pid,
+        ExportIn(export={"format": "yolo-detect", "split_mode": "none", "image_mode": "none"},
+                 output_name="detect_no_mask"),
+    )
+    assert detect["counts"]["images"] == 3
+    assert read_calls == [], "yolo-detect 导出不应读取 mask 文件"
+
+    coco = exports_api.execute_export(
+        pid,
+        ExportIn(export={"format": "coco", "split_mode": "none", "image_mode": "none"},
+                 output_name="coco_with_mask"),
+    )
+    assert coco["counts"]["images"] == 3
+    assert read_calls == [int(image_ids[0])], "COCO 导出仍需读取 mask 以写 RLE/面积"

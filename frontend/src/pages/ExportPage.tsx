@@ -25,10 +25,16 @@ function ImageExportPage() {
   const [outName, setOutName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [qualityNote, setQualityNote] = useState('')
   const [existing, setExisting] = useState<{ name: string; size_bytes: number; modified: number }[]>([])
+  const resultRef = useRef<HTMLDivElement | null>(null)
   // 同一次导出提交的幂等键：失败后原样重试时复用；改过选项就作废。
   const exportKeyRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (result) resultRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [result])
 
   useEffect(() => {
     exportKeyRef.current = null
@@ -63,30 +69,42 @@ function ImageExportPage() {
   // 选项一变就重新预览——这是这个页面的意义所在：
   // 用户能在勾选的同时看到划分后每个 split 有多少图、类别分布是否均衡，
   // 而不是导完了才发现 val 里一个目标都没有。
-  const refreshPreview = useCallback(async () => {
+  const refreshPreview = useCallback(async (signal: AbortSignal) => {
     try {
-      const p = await api.previewExport(projectId, {
-        export: spec,
-        output_name: outName,
-        class_names: classNames,
-      })
+      const p = await api.previewExport(
+        projectId,
+        {
+          export: spec,
+          output_name: outName,
+          class_names: classNames,
+        },
+        signal,
+      )
+      if (signal.aborted) return
       setPreview(p)
       setError('')
     } catch (e) {
+      if (signal.aborted) return
       setError(errorText(e))
       setPreview(null)
     }
   }, [projectId, spec, classNames, outName])
 
   useEffect(() => {
-    const t = window.setTimeout(() => void refreshPreview(), 200)
-    return () => window.clearTimeout(t)
+    const controller = new AbortController()
+    const t = window.setTimeout(() => void refreshPreview(controller.signal), 200)
+    return () => {
+      window.clearTimeout(t)
+      controller.abort()
+    }
   }, [refreshPreview])
 
   const runExport = async () => {
     setBusy(true)
     setError('')
+    setNotice('')
     setQualityNote('')
+    setResult(null)
     try {
       // 导出前自动做一次重复标注检查；检查失败不阻断导出。
       try {
@@ -129,8 +147,13 @@ function ImageExportPage() {
       )
       exportKeyRef.current = null
       setResult(r)
-      const e = await api.listExports()
-      setExisting(e.exports)
+      setNotice(`导出完成：${r.out_dir}`)
+      try {
+        const e = await api.listExports()
+        setExisting(e.exports)
+      } catch {
+        /* 导出已完成；历史列表刷新失败不影响结果展示 */
+      }
     } catch (e) {
       // 保留 exportKeyRef：用户原样重试时服务端能识别同一次导出
       setError(errorText(e))
@@ -155,6 +178,14 @@ function ImageExportPage() {
       </header>
 
       {error && <div className="err">{error}</div>}
+      {notice && (
+        <div className="notice export-done-notice" role="status" aria-live="polite">
+          <span>{notice}</span>
+          <button type="button" className="btn-ghost tiny" onClick={() => setNotice('')}>
+            知道了
+          </button>
+        </div>
+      )}
       {qualityNote && <div className="warn-box">{qualityNote}</div>}
 
       <div className="export-layout">
@@ -397,7 +428,7 @@ function ImageExportPage() {
           )}
 
           {result && (
-            <div className="result-box">
+            <div className="result-box" ref={resultRef} role="status" aria-live="polite">
               <h3>导出完成</h3>
               <div>
                 输出目录：<code>{result.out_dir}</code>

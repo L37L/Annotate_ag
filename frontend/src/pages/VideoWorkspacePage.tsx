@@ -1401,6 +1401,7 @@ export default function VideoWorkspacePage() {
               <AgentPanel
                 projectId={projectId}
                 mediaType="video"
+                initialFrame={safeFrame}
                 onOpenSheet={openSheet}
                 onDataChanged={refreshWorkspace}
                 onTaskCreated={handleTaskCreated}

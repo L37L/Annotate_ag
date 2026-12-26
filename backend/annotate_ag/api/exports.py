@@ -43,6 +43,7 @@ def _build_snapshot(project_id: str, image_ids: list[int] | None = None,
                     only_verified: bool = False,
                     include_empty: bool = True,
                     class_names: dict[int, str] | None = None,
+                    load_masks: bool = True,
                     ) -> tuple[list[ExportImage], list[dict]]:
     """从数据库构造导出快照（与 DB 解耦，便于测试与复用）。
 
@@ -79,8 +80,9 @@ def _build_snapshot(project_id: str, image_ids: list[int] | None = None,
         if not anns and not include_empty:
             continue
 
-        # 只有真正用到 mask 时才去读 mask 文件，避免无谓 IO
-        needs_masks = any(a.get("mask_index", -1) >= 0 for a in anns)
+        # 只有真正用到 mask 时才去读 mask 文件，避免无谓 IO。
+        # 预览只统计数量/划分；yolo-detect/voc/labelme 不使用 RLE，均无需读取 mask。
+        needs_masks = load_masks and any(a.get("mask_index", -1) >= 0 for a in anns)
         mask_list = repo.read_masks(project_id, r["id"]) if needs_masks else []
 
         export_anns = []
@@ -150,10 +152,11 @@ def build_export_preview(project_id: str, body: ExportIn) -> dict:
     前端与 Agent 确认卡片共用这一份逻辑：用户在勾选项的同时就能看到
     划分后每个 split 有多少张图、类别分布是否均衡，确认后实际导出也走同一快照。
     """
+    # 预览只统计图片/标注数量、划分与类别分布，不需要读取任何 mask 文件。
     images, classes = _build_snapshot(project_id, body.image_ids,
                                       body.export.only_verified,
                                       body.export.include_empty,
-                                      body.class_names)
+                                      body.class_names, load_masks=False)
 
     items = [(img.image_id, [a.class_id for a in img.annotations]) for img in images]
     result = assign_splits(
@@ -309,7 +312,8 @@ def execute_export(project_id: str, body: ExportIn,
     images, classes = _build_snapshot(project_id, body.image_ids,
                                       body.export.only_verified,
                                       body.export.include_empty,
-                                      body.class_names)
+                                      body.class_names,
+                                      load_masks=body.export.format in ("yolo-segment", "coco"))
     if not images:
         raise HTTPException(
             status_code=400,
