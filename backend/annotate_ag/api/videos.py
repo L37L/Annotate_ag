@@ -458,6 +458,10 @@ def save_frame_editor(video_id: int, frame_index: int,
             video_id, frame_index,
             [a.model_dump() for a in body.annotations],
             expected_fingerprint=body.expected_fingerprint,
+            revision_meta={
+                "operation": "video_frame_save", "actor": "api",
+                "reason_code": body.reason_code, "note": body.note,
+            },
         )
     except video_store.FrameEditConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -545,9 +549,20 @@ def patch_track(track_id: int, body: VideoTrackPatch) -> dict[str, Any]:
                 source = "edited"
             track = video_store.update_track(
                 track_id, class_id=int(body.class_id), source=source,
+                revision_meta={
+                    "operation": "video_track_patch", "actor": "api",
+                    "reason_code": body.reason_code, "note": body.note,
+                },
             )
     if body.verified is not None:
-        track = video_store.verify_track(track_id, bool(body.verified))
+        track = video_store.verify_track(
+            track_id, bool(body.verified),
+            revision_meta={
+                "operation": "video_track_verify" if body.verified
+                else "video_track_unverify",
+                "actor": "api", "reason_code": body.reason_code, "note": body.note,
+            },
+        )
     track = video_store.get_track(track_id)
     db.emit_event(
         "video_track_updated",
@@ -558,12 +573,18 @@ def patch_track(track_id: int, body: VideoTrackPatch) -> dict[str, Any]:
 
 
 @router.delete("/video-tracks/{track_id}")
-def delete_track(track_id: int) -> dict[str, Any]:
+def delete_track(track_id: int, reason_code: str = "", note: str = "") -> dict[str, Any]:
     track = video_store.get_track(track_id)
     if track is None:
         raise HTTPException(status_code=404, detail="轨道不存在")
     video = video_store.get_video(int(track["video_id"]))
-    video_store.soft_delete_track(track_id)
+    video_store.soft_delete_track(
+        track_id,
+        revision_meta={
+            "operation": "video_track_delete", "actor": "api",
+            "reason_code": reason_code, "note": note,
+        },
+    )
     db.emit_event("video_track_deleted", {
         "video_id": int(track["video_id"]), "track_id": int(track_id),
     })
@@ -573,11 +594,17 @@ def delete_track(track_id: int) -> dict[str, Any]:
 
 
 @router.post("/video-tracks/{track_id}/restore")
-def restore_track(track_id: int) -> dict[str, Any]:
+def restore_track(track_id: int, reason_code: str = "", note: str = "") -> dict[str, Any]:
     track = video_store.get_track(track_id)
     if track is None:
         raise HTTPException(status_code=404, detail="轨道不存在")
-    video_store.restore_track(track_id)
+    video_store.restore_track(
+        track_id,
+        revision_meta={
+            "operation": "video_track_restore", "actor": "api",
+            "reason_code": reason_code, "note": note,
+        },
+    )
     video = video_store.get_video(int(track["video_id"]))
     if video is not None:
         video_tasks.notify_track_change(str(video["project_id"]))

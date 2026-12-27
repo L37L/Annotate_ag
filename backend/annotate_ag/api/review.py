@@ -27,6 +27,8 @@ _REVIEW_STATES = ("accepted", "fixed", "ignored")
 
 class ResolveIn(BaseModel):
     state: str = "accepted"
+    reason_code: str = ""
+    note: str = ""
 
 
 @router.get("/projects/{project_id}/review")
@@ -102,6 +104,14 @@ def resolve_review(review_id: int, body: ResolveIn) -> dict:
         # 写 accepted/fixed，这里以用户明确选择（尤其 ignored）为最终状态。
         if not repo.resolve_review_item(review_id, body.state):
             raise HTTPException(status_code=404, detail="复核项不存在")
+        try:
+            from ..services import annotation_history
+
+            annotation_history.record_review_feedback(
+                item, body.state, reason_code=body.reason_code, note=body.note,
+            )
+        except Exception:  # noqa: BLE001 - 反馈记录失败不反向阻断复核
+            logger.exception("记录复核反馈失败 review=%s", review_id)
         # 不覆盖 image.status/review_score：导入标签的状态由导入批次维护
         image = repo.get_image(image_id)
         counts = repo.review_counts(image["project_id"]) if image else {}
@@ -112,6 +122,14 @@ def resolve_review(review_id: int, body: ResolveIn) -> dict:
 
     if not repo.resolve_review_item(review_id, body.state):
         raise HTTPException(status_code=404, detail="复核项不存在")
+    try:
+        from ..services import annotation_history
+
+        annotation_history.record_review_feedback(
+            item, body.state, reason_code=body.reason_code, note=body.note,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("记录复核反馈失败 review=%s", review_id)
 
     if body.state == "accepted":
         repo.set_image_status(image_id, "verified")

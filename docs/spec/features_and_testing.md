@@ -1,6 +1,6 @@
 # Annotate_ag 功能与测试文档
 
-> 版本：0.2.29（2026-12-25）
+> 版本：0.2.30（2026-12-26）
 > 本文同时回答两个问题：**现在有什么功能**、**怎么验证它没坏**。
 
 ---
@@ -26,6 +26,7 @@
 | 导出 | YOLO detect/segment、COCO、VOC、LabelMe | 导出页 / Agent 导出卡片 | ✅ |
 | 视频项目 | 一视频一独立项目（文件夹内单选一个视频 + 分析网格/代理参数）；代理生成中显示占位、就绪后自动播放；播放时框与掩码逐帧同步；工作台 = 左侧轨道复核 + 中间播放器/时间轴 + 右侧 `TaskProgress`/`AgentPanel`；交互框/点新增轨道；有 LLM 时 SAM3 原生视频跟踪任务由 Agent 对话创建，无 LLM/服务不可达时在 Agent 不可用提示/不可达告警进入人工交互流程填写参数直接建视频任务 | 首页视频项目卡片 / 视频工作台 | ✅（轨道级复核 + 逐帧/关键帧复核编辑；不含 tracker 重传播/拆分合并） |
 | 人工交互降级（无 LLM/VLM） | Agent 不可用或服务不可达时，在右栏原 API 提示下/不可达告警旁显示「是否进入人工交互流程？」入口；进入后把对话框替换为与计划卡片一致的人工参数表单（图片/视频两套字段，预填项目类别），填写后直接调用现有任务 API 创建普通 SAM3 任务，不创建 Agent 会话、不依赖 LLM/VLM；面板内轮询进度并展示人工模式任务结果/失败卡（无 Agent 专属按钮，失败不引导导出）；Agent 恢复时只提示不自动切走，可手动「切回 Agent」 | 图片/视频工作台右侧 Agent 面板 | ✅（不做抽样探测/拼图预览；图片可用处理张数上限小批量试跑；视频分析网格由导入固定） |
+| 修订与反馈（Agent 自主性阶段 0） | 图片/视频全链路的标注修订历史（逻辑前后快照+差异摘要）、人工修改/复核语义反馈（漏检/误检/串类/边界/框调整/确认等）、任务级策略实验账本；可选 `reason_code`/`note` API 字段；内部查询脚本与指标口径 | `services/annotation_history.py`、`scripts/annotation_feedback_report.py`（无公开 API/前端界面） | ✅（图片+视频；自动轨道替换只存轨道摘要；不做自动回滚/规则学习） |
 | 视频 Agent | 与图片一致的对话流程：抽样分析帧探测 → 视频计划卡 → 任务/进度/结果 → 轨道查询/筛选/确认/改类/删除恢复 → 导出卡片；复用媒体分派服务与卡片组件 | 视频工作台右侧 Agent 面板 | ✅（VLM 轨道复核不在首版） |
 | 视频导出 | 单视频不划分（`split=all`）：COCO-Video JSON、帧图像数据集（复用图片导出器）、叠加预览 MP4；媒体感知 `ExportCard` 预览/执行/历史 | Agent 导出卡片 / 视频导出页 | ✅ |
 | 视频模型微调 | 已确认轨道帧构建帧级多类训练集（时间段分组、上限抽样、gate/val 分离）、自动触发训练与按类闸门绑定、视频任务模型/绑定阈值解析、单 GPU 视频 detector delta 热切换与失败回退、工作台模型状态卡/训练进度/提示、Agent 模型工具（确认卡片） | 视频工作台 / Agent | ✅（图片/视频模型按媒体隔离；多 GPU 视频热切换暂不支持） |
@@ -486,6 +487,56 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 - **2026-12-21 远程/网络优化验证**：`/overlay` 新增 `mask_max_side` 服务端降采样（`rle.downsample` 与前端 `decodeMaskPixelsScaled` 中心采样网格一致）；实测 video 3 帧 1800–1829 块 gzip 210.3KB→33.2KB（约 6.3×），帧 1500–1529 块 41.8KB→7.4KB，服务端耗时约 +50ms/块；Firefox headless 播放帧 1220→1298 期间父级 `/frames/*/annotations` 请求 0 次（此前约每 300ms 一次），叠层 `/overlay` 请求全部带 `mask_max_side=320`，canvas mask 像素持续非零；暂停后立即请求当前帧 annotations 与全分辨率 track mask 并重绘。`tests/test_rle.py` 与 `tests/test_video_backend.py` 21 项通过，全量 pytest 406 项通过，`npm run typecheck` / `npm run build` 通过；生产预览（`vite preview` 默认 5174）`/p/<project>` SPA 回退、静态 `dist` 与 `/api` 代理（含 `mask_max_side=320` 返回 200）验证通过，可用于 SSH 远程访问替代 dev 逐模块加载。本机对 preview 代理 91 次并发轮询 + keep-alive 6.2s 空闲复用全部成功；浏览器模拟连续两次 fetch 失败后 annotations 第 3 次成功（3 次请求，canvas mask 非零），验证 GET 重试生效。SSH 远程场景若 DevTools 出现 `初始连接` 数十秒或 `ERR_EMPTY_RESPONSE` 而 API 日志全 200，说明是本地端口转发/网络链路问题而非应用请求失败，需改用独立 `ssh -L` 转发或排查本地代理/VPN。另以 1600×900 与 1180×760 非全屏视口 headless 验证 11 轨道时刻度尺与轨道 lane 宽度一致（726px/306px）、点击轨道条不再跳回 0 帧，ruler 与 lane 同一 x 比例定位到同一帧（50%→985，80%→1574/1571，差异仅像素取整）。
 - **2026-12-18 播放叠层验证**：隔离项目 `13627879afe5`（video 3，11 轨道，船 #7 / 人 #8）Firefox headless：主页首次加载资源 57→28 项、传输约 4.5MB→2.3MB、项目卡片 0.2–0.5s 出现；视频页首屏约 0.3s、Agent 面板懒加载正常；播放后段 frame 1733→1863（船 mask 为约 1280×720/8600 段噪点 mask）期间 132 帧仅丢 1 帧，canvas 非透明/半透明 mask 像素持续变化且截图可见 mask 与框；`requestVideoFrameCallback` 的 `mediaTime` 回调与呈现帧一致（约 29 帧/秒），暂停后仍显示全分辨率当前帧 mask；此前 frame 590→750 早期区间与 `/overlay` 30 帧块（15–54ms）验证保持通过。`test_video_backend.py` 11 项通过，全量 pytest 404 通过，typecheck/build 通过。
 - **2026-12-18 播放帧时序同步修复验证**：确认根因是 `analysis_fps=29.977198` 与实际代理流 fps=`30000/1001≈29.97003` 的差异——按分析 fps 计算的 seek 时间在帧 1615 为 53.874s，落在上一帧（1614，区间起点 53.8538s）内，暂停/逐帧/拖动时间轴时画面比标注/帧号慢一帧，后段误差可达近半帧。新增 `/api/videos/3/timing` 返回 1971 个分析帧的 `start_times`（PTS 0→65.732333，对应代理 1972 帧）与 `seek_times`（帧中心 0.016683→65.749017）。Firefox headless 回归：时间轴定位到高运动帧 1949/1947/1948、轨道定位与逐帧 ±1 时实际视频帧与帧号/叠加框帧完全一致；从 0.82 定位后立即播放及播放中跳到 0.5 时，叠层帧在帧块到位后与实际呈现帧一致（`/timing` 帧号匹配），旧帧残留已清除、暂停后（如 1033/1689/1826）实际帧=帧号=叠层帧；侧栏帧号回报改由 rVFC 呈现帧驱动（10Hz 节流），暂停叠层不再先画旧帧标注。后端新增 `/timing` 409/数组单调/seek 落在对应帧区间断言，全量 pytest 404 项通过，`npm run typecheck` 与 `npm run build` 通过。
+### 2.11 Agent 自主性阶段 0：修订历史、人工反馈与策略账本（v0.2.30，2026-12-26）
+
+这一阶段只建立可信的数据底座，不改变现有标注行为、Agent 决策、Workflow 与导出。
+需求背景与后续阶段见 `docs/ops/agent_autonomy_roadmap.md`。
+
+**记录范围**
+
+- 新表（SQLite v13，`db.init_db` 自动创建）：
+  - `annotation_revision`：项目/媒体/目标类型、`image_id`/`video_id`/`frame_index`、`operation`、`actor`、`task_id`/`session_id`/`review_id`、预留 `change_set_id`、可选 `reason_code`/`note`、前后逻辑快照 `before_json`/`after_json`、差异摘要 `diff_json`、`meta_json`；
+  - `annotation_feedback`：按修订 + `kind` 聚合，含 `count`、`from_class_id`/`class_id`、`source`、原因、`payload_json`（示例）；
+  - `strategy_trial`：任务级策略参数（规范化 classes/method/verification/model/threshold_source）、样本数量/指纹、进度/结果、review/修订/反馈统计。
+- 图片全链路写入点：`repository.replace_annotations`（人工整图保存）、`update_annotation`（PATCH）、`soft_delete_annotation`/`restore_annotation`（删除/恢复，含 API/Agent/质量入口）、`persist_auto_annotations`（worker 结果）、`discard_task_results`、`comparison._resolve_items`（逐实例采用/保留/两者都留/删原）、`import_store.activate_import`（项目级摘要）、`clip_review` 补分（只记修订不派生反馈）；
+- 视频全链路写入点：`video_store.replace_auto_tracks`（轨道摘要）、`insert_manual_track`（交互新增）、`replace_frame_annotations`（帧级观测）、`update_track`/`verify_track`（改类/验证）、`soft_delete_track`/`restore_track`、内部 `add_track` 结果；
+- 修订与原有标注写入在**同一 SQLite 事务**内提交；事务失败时修订一起回滚；`annotation`/`video_track` 的人工来源保护语义不变。
+
+**差异与反馈规则**
+
+- `services/annotation_history.py::diff_instances`：先按稳定 id（同一行/`track_id`）配对，再按 bbox IoU≥0.5 贪心配对；输出 `added_count`/`removed_count`/`class_changed_count`/`boundary_changed_count`/`box_changed_count`/`unchanged_count` 及截断示例（`mask_index` 重排不算边界修改，分数单独变化不算几何修改）。
+- `diff_tracks`：按 `track_key`（其次 id）比较轨道摘要，输出新增/删除/串类/起止帧变化/来源变化。
+- 人工来源（人工保存、PATCH、删除/恢复、逐帧编辑、轨道删除/改类/验证、对比采用）派生反馈：新增→`missed_detection`、删除→`false_positive`、同位置换类→`class_confusion`、polygon/面积变化→`boundary_adjust`、bbox 变化→`box_adjust`；轨道验证写入 `confirmed`；复核 `POST /api/review/{id}/resolve` 写 `confirmed`/`marked_fixed`/`ignored`（`source=review`，不伪造内容修订）。
+- worker 自动回写、丢弃任务结果、导入激活、质量去重默认只记修订不派生人工反馈，避免把自动结果当成人纠正。
+- 可选原因字段：`PUT /api/images/{id}/annotations`（`ReplaceIn`）、`PATCH /api/annotations/{id}`（`PatchIn`）、`DELETE`/`POST restore` query、`POST /api/review/{id}/resolve`（`ResolveIn`）、`PUT /api/videos/{id}/frames/{fi}/editor`（`VideoFrameEditIn`）、`PATCH/DELETE/restore /api/video-tracks/{id}` 均支持可选 `reason_code`/`note`；现有前端不传，行为不变。
+- 修订/反馈关联任务：人工操作未显式给 `task_id` 时通过最近 `review_item.task_id` 或 `job`/`video_job` 关联最近任务。
+
+**策略账本与查询**
+
+- `annotation_history.sync_strategy_trial` 在任务创建、完成、取消、丢弃、状态轮询与视频作业完成时同步；`strategy_trial` 记录样本指纹（图片 id 排序 SHA1、预览前 10 个；视频 id 列表）、规范化策略、review 状态计数、修订操作计数、反馈 kind 计数。阶段 1 试点可扩展 `trial_kind`。
+- 只提供内部函数：`list_revisions`、`get_revision`、`list_feedback`、`feedback_summary`、`get_strategy_trial`、`list_strategy_trials`、`sync_project_strategy_trials`。
+- 内部查询脚本（无公开 API、无前端）：
+  - `python scripts/annotation_feedback_report.py --project-id <pid>`
+  - `python scripts/annotation_feedback_report.py --project-id <pid> --json --refresh-trials --task-id <tid> --since 2026-12-26`
+  输出修订/反馈汇总、修正构成、复核率与策略账本；脚本直接读当前配置的 SQLite。
+
+**评测口径（复用固定回归集）**
+
+- 沿用 `scripts/bench_regression.py` 的 2000 张固定集与现有质量指标，不改动基线判定；新增 `scripts/bench_metrics.py::feedback_metrics(by_kind)` 输出人工修正数、五类修正构成 `correction_mix`、复核动作数、`review_accept_rate`/`review_fix_rate`，供阶段 1+ 的 A/B 与项目纵向实验使用（详见 `docs/spec/benchmarks.md` §5）。
+- 阶段 1 起实验必须区分真实验证集与用于选参的样本；本阶段不产生自动替换，因此不改变现有导出与模型训练数据。
+
+**限制**
+
+- 快照只存逻辑标注/轨道摘要/帧观测，不复制原始 mask 像素；视频自动轨道替换不保存逐帧 RLE；导入激活只记录项目级摘要（old/new import_id 与数量、统计），不逐图复制大快照；像素级回滚与 ChangeSet 留待阶段 1；
+- 阶段 0 不自动生成规则、不写 Mem0、不改变 Agent 提示词/工具行为；反馈数据只记录和统计。
+
+**验证（2026-12-26）**
+
+- 新增/更新测试：`tests/test_annotation_history.py`（图片保存/PATCH/删除恢复/复核/worker/丢弃/导入/策略账本/报告脚本）、`tests/test_video_frame_edit.py::test_video_revision_and_feedback`（视频自动替换/帧编辑/验证/删除恢复/账本）、`tests/test_comparison_actions.py::test_adopt_records_annotation_revision_and_feedback`、`tests/test_migration.py`（v13 新表迁移）、`tests/test_bench_metrics.py::test_feedback_metrics_mix_and_review_rates`；
+- 全量后端测试 `.venv-mem0/bin/python -m pytest tests -q`：**487 passed**（2026-12-26，39.19s）；`ruff check` 对改动/新增文件通过；本次无前端改动，未运行前端构建。
+
+---
+
 ---
 
 ## 3. 测试体系
@@ -499,6 +550,7 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 | `test_exporters.py` | YOLO/COCO/VOC/LabelMe 产物与退化/越界/负样本；COCO/LabelMe 图片落盘、`file_name`/`imagePath`、同名图片去重、`image_mode=none` 只写 JSON |
 | `test_export_roundtrip.py` | 真实 DB 快照导出回读：活动/软删标注、polygon/bbox/mask、五种格式、split；`test_preview_and_non_mask_formats_skip_mask_reads` 验证导出预览与 yolo-detect 导出不调用 `repo.read_masks`，COCO 导出仍读取 mask 写 RLE/面积 |
 | `test_annotation_save.py` | 整图保存原子性：插入中途失败时原标注完整保留；成功替换时旧行仍是软删除 |
+| `test_annotation_history.py` | 阶段 0 修订/反馈/策略账本：图片人工保存的漏检/误检/串类/边界/框差异与原因传播、PATCH/删除/恢复、复核结论反馈、worker 自动修订不派生反馈、丢弃任务修订、导入激活项目级修订、策略账本同步与样本指纹、报告脚本汇总与 --since 解析、API reason 字段可选 |
 | `test_annotations_read.py` | 标注读取拆分：`masks=0` 只返元数据且 fingerprint 一致；`/masks` 只返活动标注引用的绝对下标（过滤孤儿/已删引用）；无 mask 文件返回空；gzip 响应；fingerprint 复用已加载 annotations 不再查库 |
 | `test_image_assets.py` | 画布显示 WebP 生成/缓存/ETag 304/mtime 失效；等比缩小；缩略图内存 LRU；本地模型目录完整副本优先与回退；只读连接复用可见新提交；选择性 gzip（只压 JSON，图片/SSE 直通）；缩略图预热 limit 只计新生成并续跑 |
 | `test_agent_stream.py` | 流式输出：provider 正文增量与分片 tool_calls/usage 解析、取消提前关流、异常→LLMError；AgentLoop 事件顺序/工具生命周期/取消不落半截；SSE 端点帧/心跳/409 忙/confirm 幂等重放/旧 JSON 兼容 |
@@ -509,8 +561,8 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 | `test_import_lifecycle.py` | 预览、staging 不可见、激活失败清理、重导入保留 edited、批次删除、未关闭对比拦截 |
 | `test_import_parsers.py` | COCO 单段/多段 polygon、bbox-only、未压缩/压缩 RLE、iscrowd；YOLO detect/segment、非法行、split、负样本提示、class.txt 自动识别、类别文件缺失/显式 ID/1 起行号、部分名称不按行号猜、历史映射建议、占位类别名拒绝、source_names 写入 external_class |
 | `test_comparison_match.py` | 五类差异、同类别优先、mask 优先、阈值上下、空 baseline/候选 |
-| `test_comparison_actions.py` | 五种决策、重复/非法动作、stale baseline、批量 resolve-all（多候选一次写入）、finalize（保留原/全部采用新、候选清理、missing 保留）、recompute、cancel/retry/delete、迟到回传 |
-| `test_bench_metrics.py` | 回归指标：PRF/IoU、贪心实例匹配、语义连通域、YOLO GT、零检出、复核命中/召回、严重错误图、复核召回@预算、边际精度、修正率；timing 加权合并 |
+| `test_comparison_actions.py` | 五种决策、重复/非法动作、stale baseline、批量 resolve-all（多候选一次写入）、finalize（保留原/全部采用新、候选清理、missing 保留）、recompute、cancel/retry/delete、迟到回传；对比采用写 `comparison_adopt` 修订与反馈 |
+| `test_bench_metrics.py` | 回归指标：PRF/IoU、贪心实例匹配、语义连通域、YOLO GT、零检出、复核命中/召回、严重错误图、复核召回@预算、边际精度、修正率；timing 加权合并；`feedback_metrics` 修正构成与复核接受/修正率 |
 | `test_annotate_timing.py` | annotate_image 阶段耗时合并：非 tiling / tiling 累加、encoder 命中标记、NMS 计时 |
 | `test_adapter_text_grounding.py` | 文本路径只编码不提前 grounding：annotate / annotate_with_boxes / refine（含纯几何）只调用一次 `_grounding`；失败回退库的 `_forward_grounding`（只重跑 grounding、不重复文本编码），回退再失败必须上抛；逐框 append 回退按框累计 grounding 数；空框+空文本返回空 |
 | `test_task_timing.py` | 任务级耗时聚合：sum/mean/p50/p90、阶段和、encode/text 缓存命中率、非推理开销、缺失 timings 容忍、墙钟时间；流水线 `decode_prefetched_rate/decode_wait_s/serialize_wait_*/pipeline_overlap_*` 聚合 |
@@ -522,7 +574,7 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 | `test_plan_policy.py` | probe 驱动的阈值/分块/复核校准纯函数（无类别常量）；大目标分块否决、期望每图均值取最近阈值档 |
 | `test_video_backend.py` | 一视频一项目创建/单视频校验/多视频与追加索引 400/项目视频摘要、导入参数校验、分析帧缓存与网格、播放流状态（待代理/失败 409 no-store、可播源回退、Range/HEAD/416、代理 schedule 去重与恢复、`stream_version`）、播放区间叠层（`/overlay` bbox+RLE、`include_masks=0` 与缺失帧）、视频任务创建/worker claim/心跳/结果回传/取消/重试/幂等、统一任务摘要、轨道 API（改类别/确认/软删除/恢复）、交互 `add_track` 操作、单视频三种导出（COCO-Video `instances_all.json` `split=all`/帧数据集/overlay）与 split 拒绝、视频 Agent 流程（`folder_stats`/抽样帧探测/无探测拒绝/计划卡 spec/确认建任务/轨道工具与删除确认卡/恢复/导出确认卡执行/历史字段/视频提示词）、fake predictor 多类别会话/坐标缩放/RLE 与适配器框→中心正点/点标签归一化；视频任务自动模式等待续跑到视频导出确认卡片；分析网格覆盖范围/source fps 自动降级、代理推荐与启动回填、规划预览与 worker 帧数保护、外部 SAM3 懒加载帧加载器 LRU（缺外部仓库/torch 时跳过）与适配器 async/offload 参数断言；browse 返回多视频文件列表与显式选择第二个视频创建项目；视频全部失败摘要（error/all_failed/failure_reasons/job_errors）与自动续跑通知禁止导出并要求分析诊断；人工视频 spec 无需 probe 直接建任务（`test_manual_video_task_spec_creates_task_without_probe_or_agent`：`video_ids`、`prompt_frame`、传播方向、替换自动轨道、类别置信度、唯一排队 `video_job`、无 Agent 会话） |
 | `test_video_training.py` | 视频模型微调：自动轨道排除、确认轨道帧计数/每类计数、源像素→分析帧坐标换算、缺失类负样本、按连续时间段分组不泄漏、上限抽样与指纹变化、确认/取消 auto 轨道触发自动训练、`build_dataset` 实际帧/多类 COCO/gate 文件；`training_state`/`training_hint`/Agent 模型工具帧口径与确认卡；patch verify 触发 `label_growth` 自动训练；假 trainer+gate 注册视频模型/绑定 person、模型 API provenance/选项、跨媒体禁用、视频任务 `model_id` 与绑定阈值、混合绑定回退基座、交互 prompt 带 `model_id`；真实 torch 小 detector 的 safetensors delta 切换/恢复/backbone 不变/坏形状拒绝，`VideoJobRunner._switch_model` 失败回退基座标记 |
-| `test_video_frame_edit.py` | 视频帧级编辑：分析帧 editor payload/mask/坐标换算、帧图像端点、修改单帧 bbox 只影响该帧并清 mask、保留其他帧与未改 mask、多边形编辑生成源像素 polygon 与分析 RLE、auto→edited 审计且进入已确认统计、无变化 no-op；指纹冲突 409、未知轨道 400、删除单帧重算轨道统计并触发 `notify_track_change`、删空软删除、新增框/多边形生成单帧 manual 轨道、训练集选择/指纹变化与导出预览联动 |
+| `test_video_frame_edit.py` | 视频帧级编辑：分析帧 editor payload/mask/坐标换算、帧图像端点、修改单帧 bbox 只影响该帧并清 mask、保留其他帧与未改 mask、多边形编辑生成源像素 polygon 与分析 RLE、auto→edited 审计且进入已确认统计、无变化 no-op；指纹冲突 409、未知轨道 400、删除单帧重算轨道统计并触发 `notify_track_change`、删空软删除、新增框/多边形生成单帧 manual 轨道、训练集选择/指纹变化与导出预览联动；视频修订/反馈：自动轨道替换只记 worker 修订、帧编辑派生漏检/误检/串类/框修正、轨道验证 confirmed、删除/恢复与策略账本 |
 | `test_probe_tools.py` | probe threshold_scan、compare_tiling、recommend_params、create_task 附带 verification.review；协议强制（无 probe/无 compare_tiling 拒绝、缺省用推荐值、偏离给警告）；多类别计划（逐类 probe、重复类名拒绝、混合分块建议关闭、复核校准聚合、逐类 confidence/NMS 写入与任务级继承）；probe_variants 选优与 negatives |
 | `test_class_params.py` | `ClassSpec` 逐类参数回退 method；worker 主调用与同义词兜底都使用逐类值、timings 记录 class_params；`basic_signals_by_class` 单类等价、多类取最大分、逐类灰区/零检出校准 |
 | `test_class_rename.py` | 类别改名同步属性/旧名进 synonyms、重名拒绝、pending 任务 spec 同步、PATCH 跨项目 404、导出 class_names 覆盖 preview 与 classes.txt |
@@ -545,7 +597,7 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 | `test_agent_probe_context.py` | 待确认卡片的探测拼图上下文：ask_human / 导出 / 删除 / 对比卡片不继承历史旧拼图；计划卡片仍按 prompt/tiling 恢复匹配拼图；同一轮探测后的 ask_human 保留本轮拼图；API 读取旧 pending 时清理不相关拼图字段并移除内部标记 |
 | `test_reliability.py` | 确认幂等键重放、stale running 回收（超时后可重新占坑、未过期仍 409）、pending 原子认领、job 最大尝试次数与手动重试归零、中断的 tool_call 自动补结果且不误伤等待确认的卡片 |
 | `test_session_summary.py` | `list_messages` 返回最近 N 条、摘要按 user 边界切窗、合并旧摘要、失败/空回复保留旧摘要、阈值与限频、同会话并发去重、摘要注入顺序、截止点后 tool_call 成对保留 |
-| `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、v3 会话补摘要字段与 v12 `mode/auto_wait_json` 默认值、v9 训练任务补 `progress_json`、拒绝更高版本库 |
+| `test_migration.py` | v1 库升级到当前版本（列/索引/新表/数据保留/幂等）、v3 会话补摘要字段与 v12 `mode/auto_wait_json` 默认值、v9 训练任务补 `progress_json`、v13 修订/反馈/策略账本表、拒绝更高版本库 |
 | `test_llm_provider.py` | 本地 provider 无 key 可用、云端强制 key、JSON 模式开关、tool_choice、extra_body、`<PROVIDER>_EXTRA_BODY` 环境合并、YAML 布尔占位符展开、dict 工具参数、缓存用量解析、探测缓存、Mem0 跟随主 provider |
 | `test_manual_fallback.py` | 无 LLM 人工交互降级：用人工图片 spec（`images.source=""`、`limit=2`、类别/方法/verification、无 review 校准）直接调用任务创建 API，断言任务总数/状态/spec/类别正确、同 `Idempotency-Key` 重放返回同一任务且不重复建任务、全程不产生 Agent 会话 |
 
@@ -593,7 +645,7 @@ Agent 导出卡片复用同一套 `ExportSpec`、预览与 `execute_export`：�
 
 | 层级 | 命令 | 覆盖 | 最近结果 |
 |---|---|---|---|
-| 单元 | `.venv-mem0/bin/python -m pytest tests -q`（drop 环境同；当前用 `PYTHONPATH=backend /home/ddc/miniconda3/envs/drop/bin/python -m pytest -q` 在仓库根目录运行） | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/多类别计划/分层抽样/耗时聚合/多来源索引/VOC GT/标注读取拆分/SSE 流式/图像资产加速/Agent 导出卡片/卡片探测拼图隔离/Agent 自动模式/视频一视频一项目/播放状态与代理/视频项目与 SAM3 视频适配器/单视频导出/视频 Agent 全流程/视频逐帧编辑/无 LLM 人工交互降级/导出预览跳过 mask 读取 | **478 通过 / 0 失败**（2026-12-25 复跑；`.venv-mem0/bin/python -m pytest tests -q`，55.50s，含此前 Agent 自动模式 10 项、视频自动续跑 1 项、视频网格/代理/预览/懒加载 4 项、多视频选择与失败诊断 2 项、新增人工图片/视频任务 spec 2 项及导出 mask 跳过测试 1 项；`test_migration` 补 v12 列检查） |
+| 单元 | `.venv-mem0/bin/python -m pytest tests -q`（drop 环境同；当前用 `PYTHONPATH=backend /home/ddc/miniconda3/envs/drop/bin/python -m pytest -q` 在仓库根目录运行） | RLE/划分/导出回读/沙箱/质量/视觉/记忆/导入/对比/可靠性/迁移/回归评测/LLM provider/会话摘要/分块后处理/多类别计划/分层抽样/耗时聚合/多来源索引/VOC GT/标注读取拆分/SSE 流式/图像资产加速/Agent 导出卡片/卡片探测拼图隔离/Agent 自动模式/视频一视频一项目/播放状态与代理/视频项目与 SAM3 视频适配器/单视频导出/视频 Agent 全流程/视频逐帧编辑/无 LLM 人工交互降级/导出预览跳过 mask 读取/阶段 0 修订反馈与策略账本 | **487 通过 / 0 失败**（2026-12-26 复跑；`.venv-mem0/bin/python -m pytest tests -q`，39.19s；新增阶段 0 修订/反馈/策略账本、视频修订、对比采用修订、v13 迁移与反馈指标测试） |
 | 导入对比 | `python scripts/smoke_import_compare.py` | 导入、三类差异、三种决策、复核收尾、候选清理、导出、删除 | 29/29（2026-12-02） |
 | 编排 | `HF_HUB_OFFLINE=1 python scripts/smoke_agent.py` | Agent 循环、挂起、确认、取消 | 38/38（2026-12-03，需离线模型缓存） |
 | 工具 | `python scripts/smoke_tools.py` | 32 工具（当前）、探测、复核、删除、对比工具定义 | 42/42（2026-11-24 历史记录；2026-12-17 工具 schema 断言 32 个通过 `test_vlm_review.py`） |
@@ -959,6 +1011,7 @@ Agent 自动模式（2026-12-22，2026-12-24 补充防文字反问修复）：`t
 | 启动脚本/端口 | `./scripts/start_all.sh status` + 确认 5173 监听进程 cwd 为当前工作区；端口环境变量与运行中 API/Worker/Vision 监听端口不一致时 `start_all.sh` 应立即报错并提示 `unset` 而不是等待超时（回归：`env API_PORT=8011 WORKER_PORT=9103 ./scripts/start_all.sh`） |
 | 部署/网络 | `/health`、`/api/config`、WebSocket、一张自动标注 |
 | 数据模型 | `pytest tests/test_quality.py tests/test_rle.py` + e2e |
+| 修订/反馈/策略账本 | `pytest tests/test_annotation_history.py tests/test_comparison_actions.py tests/test_video_frame_edit.py tests/test_migration.py tests/test_bench_metrics.py` + `python scripts/annotation_feedback_report.py --project-id <pid> --refresh-trials`；改动断言已有标注/轨道行为与人工保护不变 |
 | 索引/目录浏览 | `pytest tests/test_sandbox.py` + 在一个 1000+ 图目录上测 `/api/browse` 与建项目耗时 |
 | 导入解析/批次 | `pytest tests/test_import_lifecycle.py tests/test_import_parsers.py tests/test_migration.py` |
 | 对比匹配/决策 | `pytest tests/test_comparison_match.py tests/test_comparison_actions.py` + `smoke_import_compare.py` |

@@ -181,8 +181,23 @@ def activate_import(import_id: str, *, mask_updates: Sequence[tuple[int, int]],
     mask_updates: [(annotation_id, new_mask_index)]
     image_flags: [(image_id, has_annotations)]
     """
+    from . import annotation_history as history
+
     ts = _now()
     with db.transaction() as conn:
+        imp = conn.execute(
+            "SELECT project_id FROM label_import WHERE id = ?", (import_id,),
+        ).fetchone()
+        old_count = int(conn.execute(
+            "SELECT COUNT(*) FROM annotation WHERE import_id = ? "
+            "AND source = 'imported' AND deleted_at IS NULL",
+            (old_import_id,),
+        ).fetchone()[0] or 0) if old_import_id else 0
+        new_count = int(conn.execute(
+            "SELECT COUNT(*) FROM annotation WHERE import_id = ? "
+            "AND source = 'imported'",
+            (import_id,),
+        ).fetchone()[0] or 0)
         # 先释放 active 唯一索引，再激活新批次
         if old_import_id:
             conn.execute(
@@ -216,6 +231,26 @@ def activate_import(import_id: str, *, mask_updates: Sequence[tuple[int, int]],
             "updated_at = ? WHERE id = ?",
             (json.dumps(stats, ensure_ascii=False), ts, import_id),
         )
+        if imp is not None:
+            # 批量导入按项目级事件记录摘要；旧批次标注行仍保留为软删，
+            # 可通过 import_id + before/after 统计追溯，不复制逐图大快照。
+            history.record_project_revision(
+                str(imp["project_id"]), "import_activate",
+                media_type="image", actor="import",
+                before={"import_id": old_import_id or "", "annotation_count": old_count},
+                after={"import_id": import_id, "annotation_count": new_count},
+                diff={
+                    "added_count": new_count,
+                    "removed_count": old_count,
+                    "image_count": len(image_flags),
+                },
+                meta={
+                    "import_id": import_id,
+                    "old_import_id": old_import_id or "",
+                    "stats": stats,
+                },
+                conn=conn,
+            )
 
 
 def image_statuses(image_ids: Sequence[int]) -> dict[int, str]:

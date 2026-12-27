@@ -12,7 +12,7 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import cv2
 import numpy as np
@@ -641,6 +641,51 @@ def review_metrics_at_budget(
             "recall": round(hit / error_total, 4) if error_total else None,
         }
     return out
+
+
+_CORRECTION_KINDS = (
+    "missed_detection", "false_positive", "class_confusion",
+    "boundary_adjust", "box_adjust",
+)
+
+
+def feedback_metrics(by_kind: Mapping[str, int]) -> dict[str, Any]:
+    """把 annotation_feedback 的按 kind 汇总转成可比较的修正/复核指标。
+
+    纯函数，供固定评测与内部报告共用。`correction_mix` 表示人工修正构成；
+    `review_accept_rate` 只统计已明确给出复核结论的项（accepted/fixed/ignored）。
+    """
+    counts = {str(k): max(0, int(v or 0)) for k, v in (by_kind or {}).items()}
+    corrections = sum(counts.get(k, 0) for k in _CORRECTION_KINDS)
+    reviewed = (
+        counts.get("confirmed", 0)
+        + counts.get("marked_fixed", 0)
+        + counts.get("ignored", 0)
+    )
+    total = sum(counts.values())
+    return {
+        "total": total,
+        "corrections": corrections,
+        "review_actions": reviewed,
+        "confirmed": counts.get("confirmed", 0),
+        "marked_fixed": counts.get("marked_fixed", 0),
+        "ignored": counts.get("ignored", 0),
+        "missed_detection": counts.get("missed_detection", 0),
+        "false_positive": counts.get("false_positive", 0),
+        "class_confusion": counts.get("class_confusion", 0),
+        "boundary_adjust": counts.get("boundary_adjust", 0),
+        "box_adjust": counts.get("box_adjust", 0),
+        "correction_mix": {
+            k: round(counts.get(k, 0) / corrections, 4) if corrections else 0.0
+            for k in _CORRECTION_KINDS
+        },
+        "review_accept_rate": (
+            round(counts.get("confirmed", 0) / reviewed, 4) if reviewed else None
+        ),
+        "review_fix_rate": (
+            round(counts.get("marked_fixed", 0) / reviewed, 4) if reviewed else None
+        ),
+    }
 
 
 def marginal_precision(

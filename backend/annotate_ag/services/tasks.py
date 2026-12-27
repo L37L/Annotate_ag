@@ -182,6 +182,12 @@ def create_annotation_task(
     )
     db.emit_event("task_created", {"task_id": task["id"], "total": len(ids)},
                   task_id=task["id"])
+    try:
+        from . import annotation_history
+
+        annotation_history.sync_strategy_trial(task["id"])
+    except Exception:  # noqa: BLE001 - 账本同步不阻塞建任务
+        logger.exception("同步策略账本失败 task=%s", task.get("id"))
     return task
 
 
@@ -224,6 +230,12 @@ def maybe_finish(task_id: str) -> None:
     )
     db.emit_event("task_finished", p, task_id=task_id)
     try:
+        from . import annotation_history
+
+        annotation_history.sync_strategy_trial(task_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("同步策略账本失败 task=%s", task_id)
+    try:
         from . import comparison as comparison_service
 
         comparison_service.sync_task_state(task_id)
@@ -247,6 +259,12 @@ def cancel_task(task_id: str) -> dict[str, Any]:
 
     repo.update_task(task_id, state="cancelled", finished_at=db.now(), error="用户取消")
     db.emit_event("task_cancelled", {"cancelled": cancelled}, task_id=task_id)
+    try:
+        from . import annotation_history
+
+        annotation_history.sync_strategy_trial(task_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("同步策略账本失败 task=%s", task_id)
     try:
         from . import comparison as comparison_service
 

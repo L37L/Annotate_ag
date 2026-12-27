@@ -1782,7 +1782,10 @@ class ToolRegistry:
             ann = repo.get_annotation(int(aid))
             if ann is None or ann.get("project_id") != self.ctx.project_id:
                 continue
-            if repo.soft_delete_annotation(int(aid)):
+            if repo.soft_delete_annotation(
+                int(aid),
+                revision_meta={"operation": "agent_delete", "actor": "agent"},
+            ):
                 deleted.append(int(aid))
         return {
             "ok": True,
@@ -1935,7 +1938,10 @@ class ToolRegistry:
             if self._project_track(tid) is None:
                 skipped.append(tid)
                 continue
-            video_store.verify_track(tid, bool(verified))
+            video_store.verify_track(
+                tid, bool(verified),
+                revision_meta={"operation": "agent_verify", "actor": "agent"},
+            )
             updated.append(tid)
         if not updated:
             raise ToolError("这些轨道不存在或不属于当前项目")
@@ -1973,7 +1979,10 @@ class ToolRegistry:
                 source = str(track.get("source") or "auto")
                 if source == "auto":
                     source = "edited"
-                video_store.update_track(tid, class_id=int(cls["id"]), source=source)
+                video_store.update_track(
+                    tid, class_id=int(cls["id"]), source=source,
+                    revision_meta={"operation": "agent_change_class", "actor": "agent"},
+                )
             updated.append(tid)
             db.emit_event("video_track_updated", {
                 "video_id": int(track["video_id"]), "track_id": int(tid),
@@ -2023,7 +2032,10 @@ class ToolRegistry:
         for tid in track_ids:
             if self._project_track(int(tid)) is None:
                 continue
-            if video_store.soft_delete_track(int(tid)):
+            if video_store.soft_delete_track(
+                int(tid),
+                revision_meta={"operation": "agent_delete", "actor": "agent"},
+            ):
                 deleted.append(int(tid))
         if deleted:
             self._notify_video_training()
@@ -2047,7 +2059,9 @@ class ToolRegistry:
             if track is None or not track.get("deleted_at"):
                 skipped.append(tid)
                 continue
-            if video_store.restore_track(tid):
+            if video_store.restore_track(
+                tid, revision_meta={"operation": "agent_restore", "actor": "agent"},
+            ):
                 restored.append(tid)
         if not restored:
             raise ToolError("这些轨道不存在或没有处于已删除状态")

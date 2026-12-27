@@ -427,3 +427,126 @@ def test_frame_editor_delete_add_conflict_and_export(fenv, monkeypatch):
     assert preview["counts"]["annotations"] == 2
     assert preview["counts"]["tracks"] == 2
 
+
+
+def test_video_revision_and_feedback(fenv):
+    """阶段 0：视频轨道/帧编辑修订与反馈、复核和删除可追溯。"""
+    from annotate_ag.api import videos as videos_api
+    from annotate_ag.services import annotation_history as history, video_store
+
+    env = fenv
+    vid = env["video_id"]
+    pid = env["pid"]
+    person = env["cid_person"]
+    car = env["cid_car"]
+
+    t_box = video_store.insert_manual_track(
+        vid, person, _frames(0, 4, [10, 10, 30, 30]), prompt="person",
+    )
+    t_class = video_store.insert_manual_track(
+        vid, car, _frames(0, 4, [40, 10, 60, 30]), prompt="car",
+    )
+    video_store.insert_manual_track(
+        vid, car, _frames(0, 4, [70, 10, 90, 30]), prompt="car",
+    )
+    # 自动轨道替换：只记 worker 修订、不产生人工反馈
+    env["db"].insert("task", {
+        "id": "auto-task", "project_id": pid, "name": "auto",
+        "spec_json": "{}", "state": "done", "total": 1, "created_at": 1.0,
+    })
+    auto_ids = video_store.replace_auto_tracks(
+        vid, car, "auto-task",
+        [{"obj_id": 1, "frames": _frames(6, 10, [12, 12, 28, 28])}],
+        prompt="car", model="sam3-video",
+    )
+    assert auto_ids
+    revs = history.list_revisions(pid, media_type="video", video_id=vid)
+    assert any(r["operation"] == "video_auto_replace"
+               and r["actor"] == "worker" and r["task_id"] == "auto-task"
+               for r in revs)
+    assert history.list_feedback(pid, media_type="video", video_id=vid) == []
+
+    payload = videos_api.frame_editor(vid, 1)
+    by_tid = {a["track_id"]: a for a in payload["annotations"]}
+    submit = []
+    for tid in (t_box, t_class):
+        a = by_tid[tid]
+        bbox = list(a["bbox"])
+        class_id = person if tid == t_class else person
+        if tid == t_box:
+            bbox = [bbox[0] + 1, bbox[1] + 1, bbox[2] + 1, bbox[3] + 1]
+        submit.append({
+            "track_id": tid, "class_id": class_id, "bbox": bbox,
+            "polygon": [], "score": a["score"],
+        })
+    # 新增一条单帧 manual 轨道；t_remove 不提交 -> 删除该帧观测
+    submit.append({
+        "track_id": None, "class_id": person,
+        "bbox": [20, 20, 30, 30], "polygon": [], "score": 0.9,
+    })
+    res = videos_api.save_frame_editor(vid, 1, videos_api.VideoFrameEditIn(
+        annotations=submit, expected_fingerprint=payload["fingerprint"],
+        reason_code="frame_fix", note="修正串类与漏检",
+    ))
+    assert res["changed"] and res["created"] == 1 and res["deleted"] == 1
+
+    frame_rev = history.list_revisions(
+        pid, media_type="video", video_id=vid, target_type="video_frame",
+    )[0]
+    assert frame_rev["operation"] == "video_frame_save"
+    assert frame_rev["actor"] == "api" and frame_rev["frame_index"] == 1
+    assert frame_rev["reason_code"] == "frame_fix"
+    diff = frame_rev["diff_json"]
+    assert diff["added_count"] == 1 and diff["removed_count"] == 1
+    assert diff["class_changed_count"] == 1 and diff["box_changed_count"] == 1
+    fb = history.list_feedback(pid, media_type="video", video_id=vid)
+    kinds = {f["kind"] for f in fb}
+    assert {"missed_detection", "false_positive", "class_confusion",
+            "box_adjust"} <= kinds
+    assert all(f["frame_index"] == 1 for f in fb)
+
+    # 复核轨道 -> confirmed 反馈
+    videos_api.patch_track(t_box, videos_api.VideoTrackPatch(
+        verified=True, reason_code="ok", note="人工确认",
+    ))
+    verified_rev = history.list_revisions(
+        pid, media_type="video", video_id=vid, operation="video_track_verify",
+    )[0]
+    assert verified_rev["reason_code"] == "ok"
+    confirmed = [
+        f for f in history.list_feedback(pid, media_type="video", video_id=vid)
+        if f["kind"] == "confirmed"
+    ]
+    assert len(confirmed) == 1 and confirmed[0]["source"] == "review"
+
+    # 删除/恢复轨道：删除产生误检反馈，恢复默认不再派生反馈
+    videos_api.delete_track(t_class, reason_code="duplicate", note="重复轨道")
+    del_fb = [
+        f for f in history.list_feedback(pid, media_type="video", video_id=vid)
+        if f["kind"] == "false_positive" and f["reason_code"] == "duplicate"
+    ]
+    assert len(del_fb) == 1
+    before_restore = len(history.list_feedback(pid, media_type="video", video_id=vid))
+    videos_api.restore_track(t_class)
+    assert len(history.list_feedback(pid, media_type="video", video_id=vid)) == before_restore
+    restore_rev = history.list_revisions(
+        pid, media_type="video", video_id=vid, operation="video_track_restore",
+    )[0]
+    assert restore_rev["diff_json"]["added_count"] == 1
+
+    summary = history.feedback_summary(pid, media_type="video")
+    assert summary["revisions_total"] >= 4
+    assert summary["feedback_total"] >= 5
+    assert summary["feedback_by_media_type"] == {"video": summary["feedback_total"]}
+
+    # 视频策略账本：创建任务后自动同步，样本为视频 id
+    task = video_store.create_video_task(
+        pid,
+        {"classes": [{"name": "person", "name_en": "person"}],
+         "method": {"confidence": 0.4, "min_track_frames": 2}},
+        [vid], name="视频账本任务",
+    )
+    trial = history.sync_strategy_trial(task["id"])
+    assert trial is not None and trial["media_type"] == "video"
+    assert trial["sample_json"]["video_ids"] == [vid]
+    assert trial["strategy_json"]["method"]["confidence"] == 0.4

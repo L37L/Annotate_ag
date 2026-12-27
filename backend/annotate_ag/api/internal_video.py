@@ -186,6 +186,9 @@ def video_result(body: VideoResultIn) -> dict[str, Any]:
             model=str(track.get("model") or ""),
             prompt_frame=int(track.get("prompt_frame") or 0),
             meta=dict(track.get("meta") or {}),
+            revision_meta={
+                "operation": "video_track_create", "actor": "interactive",
+            },
         )
         out = {"track_id": track_id, "frames": len(frames)}
         done = video_store.complete_video_job(body.job_id, out, state="done")

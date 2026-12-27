@@ -137,6 +137,12 @@ def create_video_task(
         "task_created", {"task_id": task["id"], "total": len(ids), "media_type": "video"},
         task_id=task["id"],
     )
+    try:
+        from . import annotation_history
+
+        annotation_history.sync_strategy_trial(task["id"])
+    except Exception:  # noqa: BLE001
+        logger.exception("同步策略账本失败 task=%s", task.get("id"))
     task["progress"] = task_progress(task["id"])
     task["jobs"] = video_store.list_video_jobs(task_id=task["id"])
     return task
@@ -192,6 +198,12 @@ def maybe_finish(task_id: str) -> dict[str, Any] | None:
                 "finished_at": db.now(), "error": err_msg,
             }, "id = ?", (task_id,))
             db.emit_event("task_finished", p, task_id=task_id)
+            try:
+                from . import annotation_history
+
+                annotation_history.sync_strategy_trial(task_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("同步策略账本失败 task=%s", task_id)
     return video_store.get_task(task_id)
 
 

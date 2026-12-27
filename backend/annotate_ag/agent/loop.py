@@ -1443,7 +1443,9 @@ class AgentLoop:
             video = video_store.get_video(int(track["video_id"]))
             if video is None or str(video.get("project_id")) != self.project_id:
                 continue
-            if video_store.soft_delete_track(tid):
+            if video_store.soft_delete_track(
+                tid, revision_meta={"operation": "agent_delete", "actor": "agent"},
+            ):
                 deleted.append(tid)
                 db.emit_event("video_track_deleted", {
                     "video_id": int(video["id"]), "track_id": tid,
@@ -1471,7 +1473,9 @@ class AgentLoop:
             ann = repo.get_annotation(aid)
             if ann is None or ann.get("project_id") != self.project_id:
                 continue
-            if repo.soft_delete_annotation(aid):
+            if repo.soft_delete_annotation(
+                aid, revision_meta={"operation": "agent_delete", "actor": "agent"},
+            ):
                 deleted.append(aid)
 
         return {

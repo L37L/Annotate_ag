@@ -23,6 +23,8 @@ from . import comparison_store, import_store, repository as repo, storage
 from . import quality
 from .tasks import TaskError, create_annotation_task
 
+_MAX_REVISION_ITEMS = 100
+
 logger = logging.getLogger(__name__)
 
 
@@ -654,6 +656,8 @@ def _resolve_items(comp: dict[str, Any], image_id: int,
     """
     if not jobs:
         return []
+    from . import annotation_history as history
+
     project_id = str(comp["project_id"])
     comp_id = str(comp["id"])
     merged: list[dict[str, Any]] = []
@@ -704,6 +708,11 @@ def _resolve_items(comp: dict[str, Any], image_id: int,
 
         ts = db.now()
         adopted_any = False
+        annotation_changed = False
+        before_snapshot = history.snapshot_image_rows(
+            [a for a in live.values() if a.get("deleted_at") is None]
+        )
+        action_log: list[dict[str, Any]] = []
         with db.transaction() as conn:
             for item, plan, exc in plans:
                 item_id = int(item["id"])
@@ -717,6 +726,16 @@ def _resolve_items(comp: dict[str, Any], image_id: int,
                         "error": str(exc), "exc": exc,
                     })
                     continue
+                annotation_changed = (
+                    annotation_changed
+                    or plan["delete_baseline"] is not None
+                    or plan["insert"] is not None
+                )
+                action_log.append({
+                    "item_id": item_id,
+                    "state": plan["state"],
+                    "deleted_annotation_id": plan["delete_baseline"],
+                })
                 if plan["delete_baseline"] is not None:
                     conn.execute(
                         "UPDATE annotation SET deleted_at = ?, updated_at = ? "
@@ -739,6 +758,18 @@ def _resolve_items(comp: dict[str, Any], image_id: int,
                     adopted_any = True
                 merged.append({"item_id": item_id, "state": plan["state"]})
 
+            if annotation_changed:
+                after_snapshot = history.build_image_snapshot_conn(conn, image_id)
+                history.record_image_revision_conn(
+                    conn, image_id, "comparison_adopt",
+                    before_snapshot, after_snapshot,
+                    actor="comparison", task_id=comp.get("task_id"),
+                    meta={
+                        "comparison_id": comp_id,
+                        "items": action_log[:_MAX_REVISION_ITEMS],
+                    },
+                    derive_feedback=True,
+                )
         if adopted_any:
             repo.set_image_status(image_id, "manual")
         if any(m["state"] != "conflict" for m in merged):

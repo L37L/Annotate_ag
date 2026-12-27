@@ -1,6 +1,6 @@
 # Annotate_ag 技术架构方案
 
-> 版本：0.2.29（2026-12-25）
+> 版本：0.2.30（2026-12-26）
 > 目标：讲清楚系统由哪些部分组成、请求怎么流动、为什么这样设计。
 
 ---
@@ -116,6 +116,7 @@
 | `services/tasks.py` | TaskSpec 解析、图片选择、拆 job、建任务；`summarize` 输出 `error`/`all_failed`/`failure_reasons`/`job_errors` 供 Agent 与失败卡片诊断 |
 | `services/storage.py` | 路径沙箱、索引、缩略图、显示图、拼图、目录；派生文件按路径锁串行并原子替换 |
 | `services/repository.py` | 所有 SQL 读写、软删除、复核、会话 |
+| `services/annotation_history.py` | 标注修订/人工反馈/策略实验账本：`snapshot_image_rows`/`snapshot_frame_rows`/`snapshot_track_rows` 逻辑快照，`diff_instances`/`diff_tracks` 实例与轨道差异（稳定 id 或 bbox IoU≥0.5 匹配），`record_image_revision_conn`/`record_video_frame_revision_conn`/`record_video_track_revision_conn`/`record_project_revision`/`record_review_feedback` 写入，`list_revisions`/`list_feedback`/`feedback_summary`/`sync_strategy_trial`/`list_strategy_trials` 查询 |
 | `services/quality.py` | 重复/嵌套/贴边/极小/低置信分析 |
 | `services/exporters/` | YOLO/COCO/VOC/LabelMe 导出与划分 |
 | `services/memory.py` | Mem0 封装、NullMemory 降级、记忆格式化 |
@@ -822,6 +823,57 @@ zlib 存储，导出或前端按目标分辨率缩放。逐帧编辑器对外统
 274 标注）预览实测从 14.69s 降至约 0.36s；该后端优化需重启 API 生效，前端超时与完成通知
 刷新页面即生效。
 
+### 4.10 标注修订、反馈与策略账本（阶段 0，2026-12-26）
+
+```text
+图片写入口
+  人工 PUT /images/{id}/annotations（整图保存）、PATCH /annotations/{id}、DELETE/restore
+  worker /internal/result → persist_auto_annotations
+  POST /tasks/{id}/discard → discard_task_results
+  对比采用 comparison._resolve_items；导入激活 import_store.activate_import
+  Agent/质量删除 → soft_delete_annotation（带 operation/actor）
+  视频写入口
+  自动轨道替换 replace_auto_tracks、交互新增 insert_manual_track
+  PUT /videos/{id}/frames/{fi}/editor → replace_frame_annotations
+  PATCH/DELETE/restore /video-tracks/{id} 与 Agent 轨道操作
+        │
+        ▼
+同一 SQLite 事务内：
+  读取 before 逻辑快照 → 执行原有标注/轨道写操作 → 读取 after 逻辑快照
+  → diff_instances / diff_tracks（id 或 bbox IoU 匹配；新增/删除/串类/边界/框/区间变化）
+  → annotation_revision(before/after/diff/meta, operation, actor, task/review, reason)
+  → 人工来源派生 annotation_feedback（missed_detection / false_positive /
+     class_confusion / boundary_adjust / box_adjust，按 kind 聚合 count+examples）
+  → 复核 API resolve 单独写 feedback(source=review, confirmed/marked_fixed/ignored)
+
+任务生命周期（创建/完成/取消/丢弃/状态轮询）
+  → annotation_history.sync_strategy_trial(task_id)
+  → strategy_trial（规范化策略参数、样本数量/指纹、review/修订/反馈统计）
+
+读取（无公开 API/前端）
+  → services.annotation_history.list_revisions / list_feedback / feedback_summary /
+    list_strategy_trials
+  → scripts/annotation_feedback_report.py（文本/JSON；--refresh-trials）
+  → scripts/bench_metrics.py::feedback_metrics（修正构成/复核接受率等口径）
+```
+
+关键取舍：
+
+- **修订与标注写入同事务**：避免出现「标注已改但历史丢失」；保存失败时两者一起回滚。
+- **人工/自动来源分离**：worker 自动回写、丢弃任务结果、导入激活、质量去重默认只记修订，
+  不生成人工反馈，避免把自动结果当成人纠正；人工保存/PATCH/删除恢复、逐帧编辑、
+  轨道删除/改类/确认和对比采用按 diff 或显式反馈派生。
+- **视频快照粒度**：帧编辑保存前后帧内观测（track_id/类别/bbox/polygon/面积/分数/来源/
+  是否有 mask）；自动轨道替换与按轨操作存轨道摘要（轨道字段/起止帧/帧数/面积/分数）；
+  不复制逐帧 RLE，阶段 0 只做可审计记录，不做像素级回滚。
+- **导入按项目级事件**：激活批次记录 old/new import_id 与标注数、图片数与导入统计；
+  旧导入标注行仍为软删，可按 `import_id` 追溯，不逐图复制大快照。
+- **原因字段预留**：图片保存/PATCH、复核、视频帧编辑/轨道 PATCH/删除/恢复接受可选
+  `reason_code`/`note` 并写入修订/反馈；现有前端不传也不受影响。
+
+---
+
+
 ---
 
 ## 5. 关键设计决策
@@ -924,6 +976,9 @@ zlib 存储，导出或前端按目标分辨率缩放。逐帧编辑器对外统
 | 视频复用图片 Agent 协议而非另起一套 | 视频与图片共用 `AgentPanel`/SSE/确认卡片/幂等/待确认恢复/导出确认流程；后端用 `services/media.py` 按媒体分派任务/导出，`probe_prompt` 复用图片 SAM3 探测内核与拼图，前端按 `media_type` 分派 VideoPlanCard/ExportCard/DeleteCard/TaskResultCard；仅视频特有的轨道复核工具、提示词与视频导出形态单独扩展 | 需要维护媒体感知的卡片分支与工具描述；抽样帧探测只代表预览，真正跨帧跟踪由视频任务执行 |
 | 无 LLM 降级走现有任务 API 而非嵌入 Agent | `ManualAnnotationPanel` 直接构建 `TaskSpec`/`VideoTaskSpec` 调用现有 `POST /projects/{id}/tasks`，不创建 Agent 会话、不依赖工具/LLM/VLM；任务进度/结果复用抽出的 `TaskResultCard mode="manual"`，健康恢复只提示不自动切走 | 人工模式无 probe/拼图推荐，默认阈值较保守；后续若要人工探测预览需另加无 Agent 的探测入口 |
 | 客户端超时按方法区分 | 仅幂等 GET 默认 10s 超时 + 重试；非 GET 默认不设总超时，避免长耗时导出/预览/导入被客户端误杀；需要限制的只读预览用 120s 超时 + AbortController 取消旧请求 | 真正卡死的写请求不会自动超时，需用户取消/刷新；导出依赖服务端同步返回结果，不支持断线后自动恢复提示 |
+| 修订/反馈嵌入写事务而非旁路事件 | 每个写入口在事务内抓取前后逻辑快照并写 `annotation_revision`/`annotation_feedback`，保证审计与标注一致；自动来源不派生人工反馈，人工来源按 diff 或显式 reason 派生 | 每个写操作多一次快照读取与 JSON 序列化；大图上标注多时快照体积增加 |
+| 阶段 0 只记录不改行为 | 不实现规则注入、自动回滚、ChangeSet 或公开读取 API；只建立可信数据底座和内部报告脚本，避免在数据口径未稳定前引入自动修改风险 | 需要后续阶段把记录转成 Playbook/ChangeSet；视频像素级回滚暂不可用 |
+| 策略账本从任务派生而非另立实验系统 | `strategy_trial` 由 `task`/`job`/`video_job`/review/revision/feedback 同步，复用现有任务和固定回归评测；阶段 1 试点只需扩展 `trial_kind` 与参数 | 账本依赖任务收尾/丢弃/状态轮询触发同步，离线报告可用 `--refresh-trials` 补齐 |
 
 ---
 
@@ -952,6 +1007,9 @@ zlib 存储，导出或前端按目标分辨率缩放。逐帧编辑器对外统
 | `video_track` | id, video_id, class_id, track_key, task_id, source, prompt, model, prompt_frame, score, start_frame, end_frame, frame_count, area_avg, version, deleted_at, meta_json | 轨道级实体；source=auto/manual/edited/verified/imported |
 | `video_track_frame` | track_id, frame_index, orig_frame_index, timestamp, bbox_x1/y1/x2/y2, area, score, polygon_json, mask_rle_z | 轨道在规范分析帧上的观测；mask 为 zlib 压缩 RLE |
 | `video_job` | id, task_id, video_id, kind, state, worker_id, attempts, lease_until, stage, progress, progress_json, spec_json, result_json, error | 视频专用作业队列；kind=annotate/add_track，task_id 可空（交互新增） |
+| `annotation_revision` | id, project_id, media_type, target_type, image_id/video_id/frame_index, operation, actor, task_id, session_id, review_id, change_set_id, reason_code, note, before_json, after_json, diff_json, meta_json, created_at | 标注/轨道修订历史（v13）：逻辑前后快照 + 差异摘要；视频自动轨道替换为摘要级 |
+| `annotation_feedback` | id, project_id, media_type, target_type, image_id/video_id/frame_index, revision_id, task_id, review_id, class_id/from_class_id, kind, count, source, reason_code, note, payload_json, created_at | 人工修改与复核语义反馈（v13）；按修订+kind 聚合，`count` 为实例数 |
+| `strategy_trial` | task_id, project_id, media_type, trial_kind, intent, name, model_id, threshold_source, spec_json, strategy_json, sample_json, state, total/done/failed, stats_json, revision_stats_json, feedback_stats_json, error, started_at/finished_at | 策略实验账本（v13）；任务创建/完成/取消/丢弃/状态轮询同步 |
 
 mask 文件按图片存：`data/projects/<project_id>/masks/<image_id>.json`；
 缩略图存 `data/thumbs/<image_id>.webp`，画布显示图存 `data/display/<image_id>.webp`。
@@ -1060,3 +1118,4 @@ Annotate_ag/
 - 导入 v0.2 同步执行，默认 10 万条 / 512MB 上限；
 - 导入仍在前端对话框完成；对比由 Agent 发起（`list_imports` → `create_comparison`），
   没有独立对比入口；完成对比会删除候选几何，已关闭对比不能再展开候选。
+- 阶段 0 的修订/反馈只落库和内部脚本读取，无公开 API/前端历史面板；视频自动轨道替换仅记录轨道摘要、导入激活仅记录项目级摘要，尚不支持像素级回滚或自动规则学习；修订/反馈不会自动改变 Agent 决策（留待阶段 1+）。

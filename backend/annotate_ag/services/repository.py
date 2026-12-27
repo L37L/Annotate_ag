@@ -804,8 +804,11 @@ def add_annotation(
     })
 
 
-def update_annotation(annotation_id: int, *, expected_version: int | None = None,
-                      **fields: Any) -> tuple[bool, str]:
+def update_annotation(
+    annotation_id: int, *, expected_version: int | None = None,
+    revision_meta: dict[str, Any] | None = None,
+    **fields: Any,
+) -> tuple[bool, str]:
     """更新标注。带乐观锁：expected_version 不匹配则拒绝。
 
     并发场景：两个标签页同时改同一张图，或人工编辑时 Agent 正在写入。
@@ -814,6 +817,8 @@ def update_annotation(annotation_id: int, *, expected_version: int | None = None
     Returns:
         (是否成功, 失败原因)
     """
+    from . import annotation_history as history
+
     allowed = {"class_id", "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2",
                "polygon_json", "mask_index", "area", "score", "clip_score",
                "source", "model", "prompt", "deleted_at",
@@ -824,27 +829,94 @@ def update_annotation(annotation_id: int, *, expected_version: int | None = None
     if not values:
         return False, "没有可更新的字段"
 
-    row = db.query_one("SELECT version FROM annotation WHERE id = ?", (annotation_id,))
-    if row is None:
-        return False, "标注不存在"
-    if expected_version is not None and int(row["version"]) != int(expected_version):
-        return False, f"版本冲突：期望 {expected_version}，当前 {row['version']}"
+    kwargs = _revision_kwargs(
+        revision_meta, operation="patch", actor="api", derive_feedback=True,
+    )
+    with db.transaction(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT version, image_id FROM annotation WHERE id = ?",
+            (annotation_id,),
+        ).fetchone()
+        if row is None:
+            return False, "标注不存在"
+        if expected_version is not None and int(row["version"]) != int(expected_version):
+            return False, f"版本冲突：期望 {expected_version}，当前 {row['version']}"
 
-    values["version"] = int(row["version"]) + 1
-    values["updated_at"] = db.now()
-    db.update("annotation", values, "id = ?", (annotation_id,))
+        image_id = int(row["image_id"])
+        before = history.build_image_snapshot_conn(conn, image_id)
+        values["version"] = int(row["version"]) + 1
+        values["updated_at"] = db.now()
+        sets = ", ".join(f"{k} = ?" for k in values)
+        conn.execute(
+            f"UPDATE annotation SET {sets} WHERE id = ?",
+            [*values.values(), annotation_id],
+        )
+        after = history.build_image_snapshot_conn(conn, image_id)
+        history.record_image_revision_conn(
+            conn, image_id, before=before, after=after, **kwargs,
+        )
     return True, ""
 
 
-def soft_delete_annotation(annotation_id: int) -> bool:
-    """软删除（支持撤销）。"""
-    return db.update("annotation", {"deleted_at": db.now(), "updated_at": db.now()},
-                     "id = ?", (annotation_id,)) > 0
+def soft_delete_annotation(
+    annotation_id: int, *, revision_meta: dict[str, Any] | None = None,
+) -> bool:
+    """软删除（支持撤销），并记录一条删除修订。"""
+    from . import annotation_history as history
+
+    kwargs = _revision_kwargs(
+        revision_meta, operation="delete", actor="api", derive_feedback=True,
+    )
+    with db.transaction(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT image_id, deleted_at FROM annotation WHERE id = ?",
+            (annotation_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        image_id = int(row["image_id"])
+        before = history.build_image_snapshot_conn(conn, image_id)
+        ts = db.now()
+        conn.execute(
+            "UPDATE annotation SET deleted_at = ?, updated_at = ? WHERE id = ?",
+            (ts, ts, annotation_id),
+        )
+        after = history.build_image_snapshot_conn(conn, image_id)
+        if row["deleted_at"] is None:
+            history.record_image_revision_conn(
+                conn, image_id, before=before, after=after, **kwargs,
+            )
+    return True
 
 
-def restore_annotation(annotation_id: int) -> bool:
-    return db.update("annotation", {"deleted_at": None, "updated_at": db.now()},
-                     "id = ?", (annotation_id,)) > 0
+def restore_annotation(
+    annotation_id: int, *, revision_meta: dict[str, Any] | None = None,
+) -> bool:
+    from . import annotation_history as history
+
+    kwargs = _revision_kwargs(
+        revision_meta, operation="restore", actor="api", derive_feedback=True,
+    )
+    with db.transaction(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT image_id, deleted_at FROM annotation WHERE id = ?",
+            (annotation_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        image_id = int(row["image_id"])
+        before = history.build_image_snapshot_conn(conn, image_id)
+        ts = db.now()
+        conn.execute(
+            "UPDATE annotation SET deleted_at = NULL, updated_at = ? WHERE id = ?",
+            (ts, annotation_id),
+        )
+        after = history.build_image_snapshot_conn(conn, image_id)
+        if row["deleted_at"] is not None:
+            history.record_image_revision_conn(
+                conn, image_id, before=before, after=after, **kwargs,
+            )
+    return True
 
 
 def _norm_bbox(value: Sequence[float]) -> tuple[float, ...]:
@@ -937,22 +1009,53 @@ def annotations_equal(image_id: int, items: Sequence[dict[str, Any]]) -> bool:
     )
 
 
+def _revision_kwargs(
+    revision_meta: dict[str, Any] | None, *,
+    operation: str, actor: str, derive_feedback: bool,
+) -> dict[str, Any]:
+    meta = dict(revision_meta or {})
+    return {
+        "operation": str(meta.pop("operation", operation) or operation),
+        "actor": str(meta.pop("actor", actor) or actor),
+        "task_id": meta.pop("task_id", None) or None,
+        "session_id": meta.pop("session_id", None) or None,
+        "review_id": meta.pop("review_id", None),
+        "change_set_id": meta.pop("change_set_id", None) or None,
+        "reason_code": str(meta.pop("reason_code", "") or ""),
+        "note": str(meta.pop("note", "") or ""),
+        "derive_feedback": bool(meta.pop("derive_feedback", derive_feedback)),
+        "feedback_items": meta.pop("feedback_items", None),
+        "meta": meta,
+    }
+
+
 def persist_auto_annotations(
     image_id: int,
     class_ids: Sequence[int],
     items: Sequence[dict[str, Any]],
     *,
     status: str,
+    revision_meta: dict[str, Any] | None = None,
 ) -> int:
     """在一个写事务里完成 worker 结果的「清旧 auto + 插新 + 改图状态」。
 
     与逐条 ``add_annotation`` 相比少了 N 次连接/提交；保留人工标注
     （``source != 'auto'``）与既有覆盖语义。调用方应持有该图
     ``locked_image`` 锁，避免与人工保存/其他 worker 结果交错。
+
+    阶段 0：同一事务内写 `annotation_revision`（worker 自动回写默认不派生
+    人工反馈，只保留可审计的前后快照与差异）。
     """
+    from . import annotation_history as history
+
     cids = sorted({int(c) for c in class_ids})
     ts = db.now()
+    kwargs = _revision_kwargs(
+        revision_meta, operation="auto_annotate", actor="worker",
+        derive_feedback=False,
+    )
     with db.transaction(immediate=True) as conn:
+        before = history.build_image_snapshot_conn(conn, image_id)
         if cids:
             marks = ",".join("?" for _ in cids)
             conn.execute(
@@ -966,10 +1069,17 @@ def persist_auto_annotations(
         conn.execute(
             "UPDATE image SET status = ? WHERE id = ?", (status, image_id),
         )
+        after = history.build_image_snapshot_conn(conn, image_id)
+        history.record_image_revision_conn(
+            conn, image_id, before=before, after=after, **kwargs,
+        )
     return len(items)
 
 
-def replace_annotations(image_id: int, items: Sequence[dict[str, Any]]) -> int:
+def replace_annotations(
+    image_id: int, items: Sequence[dict[str, Any]], *,
+    revision_meta: dict[str, Any] | None = None,
+) -> int:
     """整图替换：把该图现有标注软删除，再写入新的一批。
 
     **软删 + 全部插入 + 状态更新必须在同一个事务里完成。** 旧实现先软删、
@@ -984,21 +1094,31 @@ def replace_annotations(image_id: int, items: Sequence[dict[str, Any]]) -> int:
     img = get_image(image_id)
     if img is None:
         # 保持旧行为：插入会因外键约束失败
-        return _write_replacement(image_id, list(items))
+        return _write_replacement(image_id, list(items), revision_meta=revision_meta)
 
     project_id = str(img["project_id"])
     with locked_image(project_id, image_id):
         prepared, masks = _prepare_compact_masks(project_id, image_id, items)
-        n = _write_replacement(image_id, prepared)
+        n = _write_replacement(image_id, prepared, revision_meta=revision_meta)
         if masks is not None:
             write_masks(project_id, image_id, masks)
     return n
 
 
-def _write_replacement(image_id: int, items: Sequence[dict[str, Any]]) -> int:
+def _write_replacement(
+    image_id: int, items: Sequence[dict[str, Any]], *,
+    revision_meta: dict[str, Any] | None = None,
+) -> int:
     """在一个写事务里完成整图替换；任何一步失败都整体回滚。"""
+    from . import annotation_history as history
+
     ts = db.now()
+    kwargs = _revision_kwargs(
+        revision_meta, operation="manual_save", actor="api",
+        derive_feedback=True,
+    )
     with db.transaction(immediate=True) as conn:
+        before = history.build_image_snapshot_conn(conn, image_id)
         conn.execute(
             "UPDATE annotation SET deleted_at = ?, updated_at = ? "
             "WHERE image_id = ? AND deleted_at IS NULL",
@@ -1009,6 +1129,10 @@ def _write_replacement(image_id: int, items: Sequence[dict[str, Any]]) -> int:
         if items:
             # 有任何人工标注就标记为 manual
             conn.execute("UPDATE image SET status = 'manual' WHERE id = ?", (image_id,))
+        after = history.build_image_snapshot_conn(conn, image_id)
+        history.record_image_revision_conn(
+            conn, image_id, before=before, after=after, **kwargs,
+        )
     return len(items)
 
 
@@ -1626,6 +1750,13 @@ def complete_job_and_advance(
                 "UPDATE task SET done = ?, failed = ? WHERE id = ?",
                 (progress["done"], progress["failed"], task_id),
             )
+    if finished:
+        try:
+            from . import annotation_history
+
+            annotation_history.sync_strategy_trial(task_id)
+        except Exception:  # noqa: BLE001 - 账本同步不阻塞任务收尾
+            logger.exception("同步策略账本失败 task=%s", task_id)
     return {
         "progress": progress,
         "finished": finished,
@@ -1669,12 +1800,16 @@ def count_task_images(task_id: str) -> int:
     ))
 
 
-def discard_task_results(task_id: str) -> dict[str, int]:
+def discard_task_results(
+    task_id: str, *, revision_meta: dict[str, Any] | None = None,
+) -> dict[str, int]:
     """丢弃一个任务的自动标注（保留人工修改）。
 
     用于「换方案重试」时用户明确选择不保留这批结果。只软删除 source='auto'
     的标注；manual/edited 是人手动改过的，不能被这次丢弃带走。
     """
+    from . import annotation_history as history
+
     rows = db.query_all("SELECT image_id FROM job WHERE task_id = ?", (task_id,))
     image_ids = sorted({int(r["image_id"]) for r in rows})
     if not image_ids:
@@ -1682,16 +1817,38 @@ def discard_task_results(task_id: str) -> dict[str, int]:
 
     ts = db.now()
     removed = 0
-    for start in range(0, len(image_ids), 500):
-        chunk = image_ids[start:start + 500]
+    kw = _revision_kwargs(
+        revision_meta, operation="discard_task", actor="api",
+        derive_feedback=False,
+    )
+    kw["task_id"] = kw.get("task_id") or task_id
+    rev_meta = kw.pop("meta", {}) or {}
+    rev_meta.setdefault("discarded_task_id", task_id)
+    kw["meta"] = rev_meta
+    for start in range(0, len(image_ids), 200):
+        chunk = image_ids[start:start + 200]
         marks = ",".join("?" for _ in chunk)
-        with db.transaction() as conn:
+        with db.transaction(immediate=True) as conn:
+            affected_rows = conn.execute(
+                f"SELECT DISTINCT image_id FROM annotation WHERE image_id IN ({marks}) "
+                f"AND source = 'auto' AND deleted_at IS NULL",
+                chunk,
+            ).fetchall()
+            affected = sorted({int(r["image_id"]) for r in affected_rows})
+            before_map = {
+                iid: history.build_image_snapshot_conn(conn, iid) for iid in affected
+            }
             cur = conn.execute(
                 f"UPDATE annotation SET deleted_at = ?, updated_at = ? "
                 f"WHERE image_id IN ({marks}) AND source = 'auto' AND deleted_at IS NULL",
                 [ts, ts, *chunk],
             )
             removed += cur.rowcount
+            for iid in affected:
+                after = history.build_image_snapshot_conn(conn, iid)
+                history.record_image_revision_conn(
+                    conn, iid, before=before_map[iid], after=after, **kw,
+                )
 
     # 图片状态、复核项同步：没有剩余标注就回到未标注；待复核项一并忽略。
     # 用一条 UPDATE + EXISTS 完成，避免几万张图时逐张开关事务。

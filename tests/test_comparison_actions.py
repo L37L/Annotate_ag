@@ -404,3 +404,25 @@ def test_late_result_after_decision_is_rejected_or_ignored(tmp_project_db):
             repo.get_task(s["task"]["id"]), s["image_id"],
             detections=detections, masks=[],
         )
+
+
+def test_adopt_records_annotation_revision_and_feedback(tmp_project_db):
+    from annotate_ag.services import annotation_history as history
+
+    s = _prepare(tmp_project_db, "added", with_baseline=False)
+    result = comparison.resolve_all(s["comp"]["id"], s["image_id"], "adopt_new")
+    assert result["results"][0]["state"] == "adopted"
+
+    revisions = history.list_revisions(
+        s["project_id"], image_id=s["image_id"], operation="comparison_adopt",
+    )
+    assert len(revisions) == 1
+    rev = revisions[0]
+    assert rev["actor"] == "comparison"
+    assert rev["task_id"] == s["task"]["id"]
+    assert rev["meta_json"]["comparison_id"] == s["comp"]["id"]
+    assert rev["diff_json"]["added_count"] == 1
+    feedback = history.list_feedback(
+        s["project_id"], image_id=s["image_id"], revision_id=rev["id"],
+    )
+    assert [(f["kind"], f["count"]) for f in feedback] == [("missed_detection", 1)]

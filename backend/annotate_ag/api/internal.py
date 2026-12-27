@@ -260,6 +260,11 @@ def submit_result(body: ResultIn) -> dict:
             list(class_rows.values()),
             items,
             status="auto" if written else "empty",
+            revision_meta={
+                "operation": "auto_annotate",
+                "actor": "worker",
+                "task_id": str(task["id"]),
+            },
         )
 
     # 基础校验信号：probe 校准 + 全局保守默认值

@@ -423,7 +423,13 @@ def dedupe(
     if not dry_run:
         for annotation_id in ids:
             try:
-                if repo.soft_delete_annotation(int(annotation_id)):
+                if repo.soft_delete_annotation(
+                    int(annotation_id),
+                    revision_meta={
+                        "operation": "dedupe", "actor": "quality",
+                        "derive_feedback": False,
+                    },
+                ):
                     removed += 1
             except Exception as exc:  # noqa: BLE001
                 logger.warning("软删除重复标注 %s 失败: %s", annotation_id, exc)

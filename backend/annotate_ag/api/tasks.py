@@ -273,5 +273,14 @@ def discard_task_results(task_id: str) -> dict:
             status_code=409,
             detail="对比任务不能丢弃结果；请关闭/删除对比，或逐实例处理",
         )
-    result = repo.discard_task_results(task_id)
+    result = repo.discard_task_results(
+        task_id,
+        revision_meta={"operation": "discard_task", "actor": "api"},
+    )
+    try:
+        from ..services import annotation_history
+
+        annotation_history.sync_strategy_trial(task_id)
+    except Exception:  # noqa: BLE001 - 账本同步不阻塞丢弃结果
+        logger.exception("同步策略账本失败 task=%s", task_id)
     return {"ok": True, **result}

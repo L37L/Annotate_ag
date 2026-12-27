@@ -24,7 +24,7 @@ from typing import Any
 
 from .config import get_config
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 # --------------------------------------------------------------------------- #
 # 表结构
@@ -590,6 +590,110 @@ CREATE INDEX IF NOT EXISTS idx_video_job_task
     ON video_job(task_id, state);
 CREATE INDEX IF NOT EXISTS idx_video_job_video
     ON video_job(video_id, id);
+
+-- ------------------------------------------------------------------ --
+-- v13：Agent 自主性阶段 0——标注修订/反馈历史与策略实验账本
+-- ------------------------------------------------------------------ --
+
+-- 一次标注内容变化（人工保存、自动回写、对比采用、帧编辑等）。
+-- before_json / after_json 保存逻辑标注快照（不含原始 mask 像素）；
+-- video 自动轨道替换只保存轨道摘要，避免在大视频上复制逐帧 mask。
+CREATE TABLE IF NOT EXISTS annotation_revision (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id    TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    media_type    TEXT NOT NULL DEFAULT 'image',       -- image|video
+    target_type   TEXT NOT NULL DEFAULT 'image',       -- image|video_frame|video_track|video|project
+    image_id      INTEGER REFERENCES image(id) ON DELETE CASCADE,
+    video_id      INTEGER REFERENCES video(id) ON DELETE CASCADE,
+    frame_index   INTEGER,
+    operation     TEXT NOT NULL DEFAULT '',
+    actor         TEXT NOT NULL DEFAULT 'system',      -- api|agent|worker|import|comparison|quality|system
+    task_id       TEXT,
+    session_id    TEXT,
+    review_id     INTEGER,
+    change_set_id TEXT,                                -- 阶段 1 ChangeSet 预留
+    reason_code   TEXT NOT NULL DEFAULT '',
+    note          TEXT NOT NULL DEFAULT '',
+    before_json   TEXT NOT NULL DEFAULT '{}',
+    after_json    TEXT NOT NULL DEFAULT '{}',
+    diff_json     TEXT NOT NULL DEFAULT '{}',
+    meta_json     TEXT NOT NULL DEFAULT '{}',
+    created_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_revision_project
+    ON annotation_revision(project_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_revision_image
+    ON annotation_revision(image_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_revision_video
+    ON annotation_revision(video_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_revision_task
+    ON annotation_revision(task_id, id DESC);
+
+-- 人工/复核产生的语义反馈。diff 派生反馈按「一次修订 + 一个 kind」聚合，
+-- count 表示该 kind 的实例数；examples 在 payload_json。
+CREATE TABLE IF NOT EXISTS annotation_feedback (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id    TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    media_type    TEXT NOT NULL DEFAULT 'image',
+    target_type   TEXT NOT NULL DEFAULT 'image',
+    image_id      INTEGER REFERENCES image(id) ON DELETE CASCADE,
+    video_id      INTEGER REFERENCES video(id) ON DELETE CASCADE,
+    frame_index   INTEGER,
+    revision_id   INTEGER REFERENCES annotation_revision(id) ON DELETE SET NULL,
+    task_id       TEXT,
+    review_id     INTEGER,
+    class_id      INTEGER,
+    from_class_id INTEGER,
+    kind          TEXT NOT NULL,   -- missed_detection|false_positive|class_confusion|boundary_adjust|box_adjust|confirmed|marked_fixed|ignored|note|other
+    count         INTEGER NOT NULL DEFAULT 1,
+    source        TEXT NOT NULL DEFAULT 'auto_diff', -- auto_diff|review|explicit
+    reason_code   TEXT NOT NULL DEFAULT '',
+    note          TEXT NOT NULL DEFAULT '',
+    payload_json  TEXT NOT NULL DEFAULT '{}',
+    created_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_project
+    ON annotation_feedback(project_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_feedback_task
+    ON annotation_feedback(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_feedback_kind
+    ON annotation_feedback(project_id, kind);
+CREATE INDEX IF NOT EXISTS idx_feedback_image
+    ON annotation_feedback(image_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_feedback_video
+    ON annotation_feedback(video_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_feedback_revision
+    ON annotation_feedback(revision_id);
+
+-- 策略实验账本：每个任务一份，记录参数、样本范围、进度/结果与人工反馈。
+-- 阶段 0 只负责任务级记录，后续 ChangeSet 试点可扩展 trial_kind。
+CREATE TABLE IF NOT EXISTS strategy_trial (
+    task_id              TEXT PRIMARY KEY,
+    project_id           TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    media_type           TEXT NOT NULL DEFAULT 'image',
+    trial_kind           TEXT NOT NULL DEFAULT 'task', -- task|pilot|reannotation
+    intent               TEXT NOT NULL DEFAULT '',
+    name                 TEXT NOT NULL DEFAULT '',
+    model_id             TEXT NOT NULL DEFAULT '',
+    threshold_source     TEXT NOT NULL DEFAULT '',
+    spec_json            TEXT NOT NULL DEFAULT '{}',
+    strategy_json        TEXT NOT NULL DEFAULT '{}',
+    sample_json          TEXT NOT NULL DEFAULT '{}',
+    state                TEXT NOT NULL DEFAULT 'pending',
+    total                INTEGER NOT NULL DEFAULT 0,
+    done                 INTEGER NOT NULL DEFAULT 0,
+    failed               INTEGER NOT NULL DEFAULT 0,
+    stats_json           TEXT NOT NULL DEFAULT '{}',
+    revision_stats_json  TEXT NOT NULL DEFAULT '{}',
+    feedback_stats_json  TEXT NOT NULL DEFAULT '{}',
+    error                TEXT NOT NULL DEFAULT '',
+    started_at           REAL,
+    finished_at          REAL,
+    created_at           REAL NOT NULL,
+    updated_at           REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trial_project
+    ON strategy_trial(project_id, created_at DESC);
 """
 
 

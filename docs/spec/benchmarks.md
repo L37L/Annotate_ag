@@ -1,6 +1,6 @@
 # 固定回归评测（regression v1）
 
-> 版本：2.4（2026-12-18）
+> 版本：2.5（2026-12-26）
 > 固定 2000 张、5 个数据集、9 个（数据集, 类别）任务。本文保留指标口径、结果数据和当前耗时口径。
 
 ## 1. 固定集与指标口径
@@ -251,3 +251,33 @@ sequential = 先跑完 `car` 再跑 `person`；concurrent = 两个任务同时�
 - 首次 12-15 sequential 复测中，car 任务完成后自动 VLM 抽查从 FUSE 加载 VLM 约 5.5 分钟，
   阻塞 API 导致 worker claim 超时、需等 900 s 租约回收；该轮作废，复测时临时关闭自动 VLM
   抽查（测试后已恢复 true）。建议后续把任务完成抽查异步化/限制加载并发，或缩短 claim 租约。
+
+
+---
+
+## 5. 修订/反馈指标口径（阶段 0，2026-12-26）
+
+阶段 0 不改变 §1.2 的固定回归质量指标与基线判定；新增的人工反馈指标用于阶段 1+ 的
+A/B 实验和项目纵向复盘，由 `scripts/annotation_feedback_report.py` 从
+`annotation_feedback` 汇总，纯函数实现在 `scripts/bench_metrics.py::feedback_metrics`。
+
+| 指标 | 定义 |
+|---|---|
+| 人工修正数 `corrections` | `missed_detection + false_positive + class_confusion + boundary_adjust + box_adjust` 的 `count` 之和（按修订+kind 聚合后的实例数） |
+| 修正构成 `correction_mix[type]` | 上述五类分别除以 `corrections`；`corrections=0` 时为 0 |
+| 复核动作数 `review_actions` | `confirmed + marked_fixed + ignored`（`source=review` 的显式人工复核结论） |
+| `review_accept_rate` | `confirmed / review_actions`；无复核动作时为 `null` |
+| `review_fix_rate` | `marked_fixed / review_actions`；无复核动作时为 `null` |
+| 反馈总数 `feedback_total` | 所有 `kind` 的 `count` 之和，含 `note` 等辅助记录；不直接当质量分数 |
+| 修订总数 `revisions_total` | `annotation_revision` 行数（按 operation/actor 分组），用于审计与成本分析 |
+
+说明：
+
+- 人工保存/逐帧编辑/删除恢复/对比采用派生五类修正；自动回写、丢弃任务、导入激活、
+  质量去重不派生人工反馈；复核结论不计入 `corrections`，单独看复核率，避免重复计数。
+- `missed_detection`/`false_positive` 是相对于「操作前快照」的语义归类（人工新增/删除），
+  不等于官方 GT 的漏检/误检；阶段 1+ 用固定真实测试集做质量门禁时，原 §1.2 的
+  GT 实例召回/精确率仍是主指标，修订/反馈指标用于定位人工成本、修正构成和规则/记忆效果。
+- 实验记录需同时报告：质量（GT 指标 + 分桶）、人工修正构成与复核率、自主性（轮数/人工确认次数）、
+  成本（图片数/GPU 分钟）与安全性（人工标注覆盖数/回滚率）；合成或故障注入数据只用于护栏测试，
+  不进入最终质量评测集。

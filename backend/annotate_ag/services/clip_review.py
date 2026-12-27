@@ -252,7 +252,13 @@ def rescore_task_clip(task_id: str, *, limit: int | None = None) -> dict[str, An
             if pos is None:
                 failed += 1
                 continue
-            ok, _ = repo.update_annotation(int(ann["id"]), clip_score=float(pos))
+            ok, _ = repo.update_annotation(
+                int(ann["id"]), clip_score=float(pos),
+                revision_meta={
+                    "operation": "clip_rescore", "actor": "system",
+                    "derive_feedback": False,
+                },
+            )
             if not ok:
                 failed += 1
                 continue

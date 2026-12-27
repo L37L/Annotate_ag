@@ -139,6 +139,8 @@ class VideoIndexIn(BaseModel):
 class VideoTrackPatch(BaseModel):
     class_id: int | None = None
     verified: bool | None = None
+    reason_code: str = ""
+    note: str = ""
 
 
 class VideoFrameAnnotationIn(BaseModel):
@@ -154,6 +156,8 @@ class VideoFrameAnnotationIn(BaseModel):
 class VideoFrameEditIn(BaseModel):
     annotations: list[VideoFrameAnnotationIn] = Field(default_factory=list)
     expected_fingerprint: str | None = None
+    reason_code: str = ""
+    note: str = ""
 
 
 # 图片导出 spec 仍由 api.exports 使用；这里补一个兼容别名，避免循环导入

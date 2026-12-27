@@ -101,7 +101,9 @@ def test_v1_db_migrates_to_current(tmp_path, monkeypatch):
         assert {"label_import", "label_import_image", "comparison",
                 "comparison_candidate", "comparison_item",
                 "idempotency_key", "model_artifact", "project_model_binding",
-                "training_run", "video", "video_track"} <= tables
+                "training_run", "video", "video_track",
+                "annotation_revision", "annotation_feedback",
+                "strategy_trial"} <= tables
         assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         session_cols = {
             r[1] for r in conn.execute("PRAGMA table_info(agent_session)")

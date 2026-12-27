@@ -459,6 +459,12 @@ def complete_video_job(job_id: int, result: dict[str, Any], *,
         )
         if finished:
             db.emit_event("task_finished", progress, task_id=str(task_id))
+            try:
+                from . import annotation_history
+
+                annotation_history.sync_strategy_trial(str(task_id))
+            except Exception:  # noqa: BLE001 - 账本同步不阻塞视频结果回传
+                logger.exception("同步策略账本失败 task=%s", task_id)
     return {"progress": progress, "finished": finished, "task_state": task_state}
 
 
@@ -485,6 +491,38 @@ def cancel_video_task(task_id: str) -> int:
 # --------------------------------------------------------------------------- #
 # 轨道与逐帧结果
 # --------------------------------------------------------------------------- #
+
+def _history_kwargs(
+    revision_meta: dict[str, Any] | None, *,
+    operation: str, actor: str, derive_feedback: bool,
+) -> dict[str, Any]:
+    meta = dict(revision_meta or {})
+    return {
+        "operation": str(meta.pop("operation", operation) or operation),
+        "actor": str(meta.pop("actor", actor) or actor),
+        "task_id": meta.pop("task_id", None) or None,
+        "session_id": meta.pop("session_id", None) or None,
+        "review_id": meta.pop("review_id", None),
+        "change_set_id": meta.pop("change_set_id", None) or None,
+        "reason_code": str(meta.pop("reason_code", "") or ""),
+        "note": str(meta.pop("note", "") or ""),
+        "frame_index": meta.pop("frame_index", None),
+        "derive_feedback": bool(meta.pop("derive_feedback", derive_feedback)),
+        "feedback_items": meta.pop("feedback_items", None),
+        "meta": meta,
+    }
+
+
+def _track_snapshot_conn(conn, track_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM video_track WHERE id = ?", (int(track_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    from . import annotation_history as history
+
+    return history.snapshot_track_row(row)
+
 
 def _track_frame_values(track_id: int, frames: Iterable[dict[str, Any]]) -> list[tuple]:
     out = []
@@ -544,15 +582,26 @@ def replace_auto_tracks(video_id: int, class_id: int, task_id: str,
                         prompt: str = "", model: str = "",
                         prompt_frame: int = 0,
                         replace_previous: bool = True,
-                        meta: dict[str, Any] | None = None) -> list[int]:
+                        meta: dict[str, Any] | None = None,
+                        revision_meta: dict[str, Any] | None = None) -> list[int]:
     """替换某视频某类别的自动轨道。
 
     - replace_previous=True：删除该视频该类别旧的 **auto** 轨道（保留
       manual/edited/verified/imported）；
     - False：只替换当前 task 之前产生的 auto 轨道，便于追加式重跑。
+
+    阶段 0：同一事务写 `annotation_revision`（轨道摘要级快照，不复制逐帧 RLE）。
     """
+    from . import annotation_history as history
+
     ids: list[int] = []
     with db.transaction(immediate=True) as conn:
+        before_rows = conn.execute(
+            "SELECT * FROM video_track WHERE video_id = ? AND class_id = ? "
+            "ORDER BY id",
+            (int(video_id), int(class_id)),
+        ).fetchall()
+        before_snap = history.snapshot_track_rows(before_rows)
         if replace_previous:
             conn.execute(
                 "DELETE FROM video_track WHERE video_id = ? AND class_id = ? "
@@ -584,20 +633,52 @@ def replace_auto_tracks(video_id: int, class_id: int, task_id: str,
                 frames=frames, meta=entry_meta,
             )
             ids.append(tid)
+        after_rows = conn.execute(
+            "SELECT * FROM video_track WHERE video_id = ? AND class_id = ? "
+            "ORDER BY id",
+            (int(video_id), int(class_id)),
+        ).fetchall()
+        after_snap = history.snapshot_track_rows(after_rows)
+        kw = _history_kwargs(
+            revision_meta, operation="video_auto_replace", actor="worker",
+            derive_feedback=False,
+        )
+        kw["task_id"] = kw.get("task_id") or str(task_id)
+        kw["meta"] = {
+            **kw.get("meta", {}),
+            "class_id": int(class_id),
+            "replace_previous": bool(replace_previous),
+        }
+        history.record_video_track_revision_conn(
+            conn, int(video_id), before=before_snap, after=after_snap,
+            target_type="video", **kw,
+        )
     return ids
 
 
 def insert_manual_track(video_id: int, class_id: int, frames: Sequence[dict[str, Any]], *,
                         track_key: str | None = None, prompt: str = "",
                         model: str = "", prompt_frame: int = 0,
-                        meta: dict[str, Any] | None = None) -> int:
+                        meta: dict[str, Any] | None = None,
+                        revision_meta: dict[str, Any] | None = None) -> int:
+    from . import annotation_history as history
+
     key = track_key or f"manual:{uuid.uuid4().hex[:12]}"
     with db.transaction(immediate=True) as conn:
-        return _insert_track_conn(
+        track_id = _insert_track_conn(
             conn, video_id=int(video_id), class_id=int(class_id), track_key=key,
             task_id=None, source="manual", prompt=prompt, model=model,
             prompt_frame=int(prompt_frame), frames=list(frames), meta=meta,
         )
+        after = _track_snapshot_conn(conn, track_id)
+        kw = _history_kwargs(
+            revision_meta, operation="video_track_create", actor="api",
+            derive_feedback=False,
+        )
+        history.record_video_track_revision_conn(
+            conn, int(video_id), before=[], after=[after] if after else [], **kw,
+        )
+        return track_id
 
 
 def get_track(track_id: int) -> dict[str, Any] | None:
@@ -626,18 +707,57 @@ def list_tracks(video_id: int, *, class_id: int | None = None,
     return db.rows_to_dicts(db.query_all(sql, params), json_fields=["meta_json"])
 
 
-def update_track(track_id: int, **fields: Any) -> dict[str, Any] | None:
+def update_track(
+    track_id: int, *, revision_meta: dict[str, Any] | None = None,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    from . import annotation_history as history
+
     allowed = {"class_id", "source", "deleted_at", "version"}
     values = {k: v for k, v in fields.items() if k in allowed}
     if "meta" in fields:
         values["meta_json"] = json.dumps(fields["meta"] or {}, ensure_ascii=False)
-    if values:
+    if not values:
+        return get_track(track_id)
+    with db.transaction(immediate=True) as conn:
+        before_row = conn.execute(
+            "SELECT * FROM video_track WHERE id = ?", (int(track_id),),
+        ).fetchone()
+        if before_row is None:
+            return None
+        before_snap = history.snapshot_track_row(before_row)
         values["updated_at"] = db.now()
-        db.update("video_track", values, "id = ?", (int(track_id),))
+        sets = ", ".join(f"{k} = ?" for k in values)
+        conn.execute(
+            f"UPDATE video_track SET {sets} WHERE id = ?",
+            [*values.values(), int(track_id)],
+        )
+        after_row = conn.execute(
+            "SELECT * FROM video_track WHERE id = ?", (int(track_id),),
+        ).fetchone()
+        if after_row is None:
+            return None
+        after_snap = history.snapshot_track_row(after_row)
+        changed = any(
+            str(before_row[k] if k in before_row.keys() else "") != str(v)
+            for k, v in values.items() if k != "updated_at"
+        )
+        if changed:
+            kw = _history_kwargs(
+                revision_meta, operation="video_track_patch", actor="api",
+                derive_feedback=True,
+            )
+            history.record_video_track_revision_conn(
+                conn, int(after_row["video_id"]),
+                before=[before_snap], after=[after_snap], **kw,
+            )
     return get_track(track_id)
 
 
-def verify_track(track_id: int, verified: bool) -> dict[str, Any] | None:
+def verify_track(
+    track_id: int, verified: bool, *,
+    revision_meta: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     track = get_track(track_id)
     if track is None:
         return None
@@ -655,21 +775,80 @@ def verify_track(track_id: int, verified: bool) -> dict[str, Any] | None:
             )
         else:
             source = current
-    return update_track(track_id, source=source, meta=meta)
+    rev = dict(revision_meta or {})
+    rev.setdefault(
+        "operation", "video_track_verify" if verified else "video_track_unverify",
+    )
+    rev.setdefault("actor", "api")
+    if verified and not rev.get("feedback_items"):
+        rev["feedback_items"] = [{
+            "kind": "confirmed", "count": 1, "source": "review",
+            "examples": [{
+                "track_id": int(track_id),
+                "class_id": int(track.get("class_id") or 0),
+            }],
+        }]
+    return update_track(track_id, source=source, meta=meta, revision_meta=rev)
 
 
-def soft_delete_track(track_id: int) -> bool:
-    return db.update(
-        "video_track", {"deleted_at": db.now(), "updated_at": db.now()},
-        "id = ? AND deleted_at IS NULL", (int(track_id),),
-    ) > 0
+def soft_delete_track(
+    track_id: int, *, revision_meta: dict[str, Any] | None = None,
+) -> bool:
+    from . import annotation_history as history
+
+    with db.transaction(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM video_track WHERE id = ?", (int(track_id),),
+        ).fetchone()
+        if row is None or row["deleted_at"] is not None:
+            return False
+        before = history.snapshot_track_row(row)
+        ts = db.now()
+        conn.execute(
+            "UPDATE video_track SET deleted_at = ?, updated_at = ? "
+            "WHERE id = ? AND deleted_at IS NULL",
+            (ts, ts, int(track_id)),
+        )
+        kw = _history_kwargs(
+            revision_meta, operation="video_track_delete", actor="api",
+            derive_feedback=True,
+        )
+        history.record_video_track_revision_conn(
+            conn, int(row["video_id"]), before=[before], after=[], **kw,
+        )
+    return True
 
 
-def restore_track(track_id: int) -> bool:
-    return db.update(
-        "video_track", {"deleted_at": None, "updated_at": db.now()},
-        "id = ? AND deleted_at IS NOT NULL", (int(track_id),),
-    ) > 0
+def restore_track(
+    track_id: int, *, revision_meta: dict[str, Any] | None = None,
+) -> bool:
+    from . import annotation_history as history
+
+    with db.transaction(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM video_track WHERE id = ?", (int(track_id),),
+        ).fetchone()
+        if row is None or row["deleted_at"] is None:
+            return False
+        ts = db.now()
+        conn.execute(
+            "UPDATE video_track SET deleted_at = NULL, updated_at = ? "
+            "WHERE id = ? AND deleted_at IS NOT NULL",
+            (ts, int(track_id)),
+        )
+        after_row = conn.execute(
+            "SELECT * FROM video_track WHERE id = ?", (int(track_id),),
+        ).fetchone()
+        after = history.snapshot_track_row(after_row) if after_row else None
+        kw = _history_kwargs(
+            revision_meta, operation="video_track_restore", actor="api",
+            derive_feedback=False,
+        )
+        history.record_video_track_revision_conn(
+            conn, int(row["video_id"]), before=[], after=[after] if after else [],
+            **kw,
+        )
+    return True
 
 
 def get_frame_annotations(video_id: int, frame_index: int,
@@ -1214,11 +1393,15 @@ def replace_frame_annotations(
     annotations: Sequence[dict[str, Any]],
     *,
     expected_fingerprint: str | None = None,
+    revision_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """整帧保存：按 track_id diff，更新/删除/新增当前帧的轨道观测。
 
     输入坐标是规范分析帧像素；DB 中 bbox/polygon 仍存源视频像素以兼容显示/导出。
+    阶段 0：同一事务写帧级 `annotation_revision` 与人工修改反馈。
     """
+    from . import annotation_history as history
+
     video = get_video(int(video_id))
     if video is None:
         raise FrameEditError("视频不存在")
@@ -1372,6 +1555,19 @@ def replace_frame_annotations(
         new_fp = _frame_fingerprint_from_rows(
             rows_after, video_id=int(video_id), frame_index=fi,
         )
+        changed = bool(updated_count or created_count or deleted_count)
+        if changed:
+            kw = _history_kwargs(
+                revision_meta, operation="video_frame_save", actor="api",
+                derive_feedback=True,
+            )
+            frame_index_ctx = kw.pop("frame_index", None)
+            if frame_index_ctx is None:
+                kw["meta"] = {**kw.get("meta", {}), "frame_index": fi}
+            history.record_video_frame_revision_conn(
+                conn, int(video_id), fi,
+                before=rows, after=rows_after, **kw,
+            )
 
     changed = bool(updated_count or created_count or deleted_count)
     return {

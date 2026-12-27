@@ -1,6 +1,6 @@
 # Annotate_ag 需求文档
 
-> 版本：0.2.29（2026-12-25）
+> 版本：0.2.30（2026-12-26）
 > 一句话：用自然语言驱动 SAM3，完成图像检测/分割标注、复核与导出的视觉标注工作台。
 
 ---
@@ -235,6 +235,12 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | 编号 | 需求 | 说明 |
 |---|---|---|
 | R81 | 导出预览/导出请求不再被 10s 超时误杀，完成后有明确提示 | **根因**：前端 `api/client.ts::request` 把 10s `GET_TIMEOUT_MS` 的 AbortController 定时器也套在 POST 请求上，导出预览、导出执行、导出前质量检查等耗时超过 10s 时客户端中断并显示「请求超时（10s）」，但服务端其实继续完成了导出；同时 `api/exports.py::_build_snapshot` 在预览和所有格式导出时都读取每张有标注图片的 mask 文件，慢盘/大项目下预览耗时可达十余秒，进一步触发超时；导出成功后页面缺少全局完成提醒，客户端已超时时也不会展示结果。**修复**：`request` 改为仅 GET 默认 10s 超时 + 最多 3 次重试，非 GET 默认不设总超时，新增 `RequestOptions.timeoutMs` 供个别调用显式覆盖；图片/视频导出预览 POST 显式设置 120s 超时并使用 `AbortController`，选项变化/组件卸载时取消旧预览并忽略 abort 错误，避免过期响应覆盖新预览；导出执行 POST 不设总超时，等待服务端返回真实结果；导出完成在页面右下角固定显示可关闭的「导出完成：<输出目录>」通知（`role=status`/`aria-live=polite`，样式 `.export-done-notice`），结果卡片 `result-box` 同步显示并自动滚入视野，新一次导出开始时清空旧结果/旧通知，历史列表刷新失败不影响成功结果展示；图片导出页与视频导出页/`VideoExportPanel` 同步处理。后端 `_build_snapshot(..., load_masks=True)` 增加开关：预览一律 `load_masks=False`；实际导出仅 `yolo-segment`/`coco` 读取 mask（其余 yolo-detect/voc/labelme 只用框/类别/多边形，不读 mask），保留 `yolo-segment` 的 mask→polygon 回退与 COCO 的 RLE/面积语义。GBA 项目（425 图/274 标注/161 个 mask 文件）实测预览由 14.69s 降至约 0.36s（`_build_snapshot` 0.026s）。**测试**：新增 `tests/test_export_roundtrip.py::test_preview_and_non_mask_formats_skip_mask_reads`（预览与 yolo-detect 导出不调用 `read_masks`，COCO 仍读取并写 RLE）；导出相关回归 38 项通过；前端 typecheck/build 通过；以延迟 12s 的 stub API + Vite preview + Firefox headless 验证预览 ~11.1s 返回、导出 ~12.1s 完成，无「请求超时」，右下角显示「导出完成：<目录>」通知、结果卡显示输出目录且按钮恢复「开始导出」。注意后端 mask 跳过优化需要重启 API 进程后生效；前端超时/通知修复刷新页面即生效 |
+### 3.26 Agent 自主性阶段 0：标注修订、反馈与策略账本（2026-12-26）
+
+| 编号 | 需求 | 说明 |
+|---|---|---|
+| R82 | 标注修订历史、人工反馈与策略实验账本（图片+视频全链路） | **数据表（SQLite v13）**：新增 `annotation_revision`（项目/媒体/目标类型/图片或视频与帧号、`operation`、`actor`、`task_id`、`session_id`、`review_id`、阶段 1 预留 `change_set_id`、`reason_code`/`note`、前后逻辑快照 `before_json`/`after_json`、差异摘要 `diff_json`、`meta_json`）、`annotation_feedback`（按修订+`kind` 聚合，含 `count`、`from_class_id`/`class_id`、`source`、原因和示例）、`strategy_trial`（任务级策略参数、样本指纹、进度/结果、修订与反馈统计）。**修订覆盖**：图片人工整图保存、PATCH、删除/恢复、worker 自动回写、丢弃任务结果、对比采用、导入激活，以及 Agent/质量删除等写入口；视频自动轨道替换、交互新增轨道、逐帧保存、轨道改类/验证/删除/恢复。修订记录与标注变更在同一 SQLite 事务内提交，保留既有 `manual/edited/verified/imported` 保护语义。**语义差异与反馈**：按稳定 id（同一行/track_id）或 bbox IoU≥0.5 贪心匹配生成新增、删除、串类、边界修改、框修改和未变化计数；人工来源（保存/逐帧编辑/删除/恢复/对比采用）派生 `missed_detection`、`false_positive`、`class_confusion`、`boundary_adjust`、`box_adjust` 聚合反馈，自动回写/丢弃任务结果/导入/质量去重默认不派生人工反馈；复核 `accepted/fixed/ignored` 写入 `confirmed/marked_fixed/ignored` 反馈（`source=review`，不伪造内容修订）。标注保存/PATCH/删除/恢复、复核与视频帧编辑/轨道 PATCH/删除/恢复 API 增加可选 `reason_code`/`note`（向后兼容，前端暂不展示）。**策略账本**：任务创建/完成/取消/丢弃/状态轮询时同步 `strategy_trial`，记录规范化策略参数、校验后的样本数量/指纹/视频 id、review 状态统计、修订与反馈统计。**读取与评测**：只提供内部查询函数与 `scripts/annotation_feedback_report.py`（文本/JSON，支持项目/任务/媒体/时间过滤与 `--refresh-trials`），不新增公开 API/前端界面；固定回归评测沿用 `scripts/bench_regression.py`，`scripts/bench_metrics.py::feedback_metrics` 增加修正构成、复核接受率/修正率等口径。**边界**：快照只存逻辑标注（bbox/polygon/source/model/prompt 等），不复制 mask 像素；视频自动轨道替换只存轨道摘要；像素级回滚、规则自动生成和 ChangeSet 留待阶段 1+；导入激活按项目级摘要事件记录（不复制逐图大快照） |
+
 ---
 
 ## 4. 非目标
@@ -323,6 +329,7 @@ Annotate_ag 面向需要批量做图像标注、但又不想完全依赖人工�
 | 回归评测 | `scripts/bench_regression.py` 能构建固定 2000 张清单（含 LLVIP VOC GT）、跑纯 SAM3 基线、走 Agent 计划确认跑 9 类，并把 9 类指标 + 变更/状态写入 `data/benchmarks/<run_id>/`；2026-12-14 当前 Agent 全量跑通（`20261214-142004_agent`，状态 improved） |
 | 续跑与状态 | 中断后用 `--reuse-project --skip-existing` 续跑，任务按「类别 + 图片集」复用；状态含 improved/mixed/ok/regression，精确率降 ≥0.05、修正率升 ≥0.02 也视为 regression |
 | 人工修正率 | 按实例匹配 IoU≥0.5、完全正确≥0.9 估算 (补标+删除+微调)/(GT+误检)，作为人工成本上限 |
+| 修订与反馈 | 图片人工保存/PATCH/删除恢复、worker 回写、丢弃任务、对比采用、导入激活及视频帧编辑/轨道操作均能查到修订与前后差异；人工保存/帧编辑/复核产生按 kind 聚合的反馈；人工标注保护、任务与导出流程无回归 |
 
 ### 6.2 质量基线（历史评测，非回归基线）
 

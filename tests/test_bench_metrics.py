@@ -352,3 +352,27 @@ def test_load_voc_gt_maps_names_and_scales(tmp_path):
     assert len(out) == 1
     assert out[0].class_name == "person"
     assert out[0].bbox == pytest.approx((32.0, 50.0, 64.0, 150.0))
+
+
+def test_feedback_metrics_mix_and_review_rates():
+    out = bm.feedback_metrics({
+        "missed_detection": 3,
+        "false_positive": 1,
+        "class_confusion": 2,
+        "boundary_adjust": 2,
+        "box_adjust": 2,
+        "confirmed": 6,
+        "marked_fixed": 3,
+        "ignored": 1,
+        "note": 4,
+    })
+    assert out["total"] == 24
+    assert out["corrections"] == 10
+    assert out["review_actions"] == 10
+    assert out["correction_mix"]["missed_detection"] == pytest.approx(0.3)
+    assert out["correction_mix"]["class_confusion"] == pytest.approx(0.2)
+    assert out["review_accept_rate"] == pytest.approx(0.6)
+    assert out["review_fix_rate"] == pytest.approx(0.3)
+    empty = bm.feedback_metrics({})
+    assert empty["corrections"] == 0
+    assert empty["review_accept_rate"] is None

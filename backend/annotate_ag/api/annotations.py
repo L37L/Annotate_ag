@@ -45,6 +45,9 @@ class ReplaceIn(BaseModel):
     # 比 expected_version 可靠——任务写入/人工修改都会改变指纹。
     expected_fingerprint: str | None = None
     expected_version: int | None = None    # 兼容旧客户端
+    # 阶段 0：可选人工原因（前端暂不强制/不展示，供未来原因标签和数据分析）
+    reason_code: str = ""
+    note: str = ""
 
 
 class PatchIn(BaseModel):
@@ -53,6 +56,8 @@ class PatchIn(BaseModel):
     polygon: list[list[float]] | None = None
     score: float | None = None
     expected_version: int | None = None
+    reason_code: str = ""
+    note: str = ""
 
 
 @router.get("/images/{image_id}/annotations")
@@ -172,7 +177,15 @@ def replace_annotations(image_id: int, body: ReplaceIn) -> dict:
                 "fingerprint": current_fp,
             }
 
-        n = repo.replace_annotations(image_id, items)
+        n = repo.replace_annotations(
+            image_id, items,
+            revision_meta={
+                "operation": "manual_save",
+                "actor": "api",
+                "reason_code": body.reason_code,
+                "note": body.note,
+            },
+        )
 
         # 只有真的改动了标注，才把这张图的待复核项标为已修正
         repo.resolve_pending_reviews(image_id)
@@ -213,7 +226,12 @@ def patch_annotation(annotation_id: int, body: PatchIn) -> dict:
     fields["source"] = "manual"
 
     ok, reason = repo.update_annotation(
-        annotation_id, expected_version=body.expected_version, **fields
+        annotation_id, expected_version=body.expected_version,
+        revision_meta={
+            "operation": "patch", "actor": "api",
+            "reason_code": body.reason_code, "note": body.note,
+        },
+        **fields,
     )
     if not ok:
         status = 409 if "版本冲突" in reason else 404
@@ -222,16 +240,28 @@ def patch_annotation(annotation_id: int, body: PatchIn) -> dict:
 
 
 @router.delete("/annotations/{annotation_id}")
-def delete_annotation(annotation_id: int) -> dict:
+def delete_annotation(annotation_id: int, reason_code: str = "", note: str = "") -> dict:
     """软删除（可撤销）。"""
-    if not repo.soft_delete_annotation(annotation_id):
+    if not repo.soft_delete_annotation(
+        annotation_id,
+        revision_meta={
+            "operation": "delete", "actor": "api",
+            "reason_code": reason_code, "note": note,
+        },
+    ):
         raise HTTPException(status_code=404, detail="标注不存在")
     return {"ok": True}
 
 
 @router.post("/annotations/{annotation_id}/restore")
-def restore_annotation(annotation_id: int) -> dict:
-    if not repo.restore_annotation(annotation_id):
+def restore_annotation(annotation_id: int, reason_code: str = "", note: str = "") -> dict:
+    if not repo.restore_annotation(
+        annotation_id,
+        revision_meta={
+            "operation": "restore", "actor": "api",
+            "reason_code": reason_code, "note": note,
+        },
+    ):
         raise HTTPException(status_code=404, detail="标注不存在")
     return {"ok": True}
 
